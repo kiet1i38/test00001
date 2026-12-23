@@ -5,6 +5,7 @@ description = "Terminal messenger client with pluggable demo and native-protocol
 requires-python = ">=3.11"
 dependencies = [
     "textual>=6",
+    "playwright>=1.40",
 ]
 
 [project.scripts]
