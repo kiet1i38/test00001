@@ -163,33 +163,40 @@ func cacheConfirmedRequestedDirectThread(cache *messageCache, ec *encryptedClien
 	if name == "" {
 		return errRequestedDirectName
 	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if err := validateRequestedDirectThreadCacheLocked(cache, threadKey, jid); err != nil {
-		return err
-	}
-	if err := validateRequestedDirectClient(ec, jid); err != nil {
-		return err
-	}
+	err := func() error {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if err := validateRequestedDirectThreadCacheLocked(cache, threadKey, jid); err != nil {
+			return err
+		}
+		if err := validateRequestedDirectClient(ec, jid); err != nil {
+			return err
+		}
 
-	var snippet, folder string
-	var activity, snippetSender int64
-	if existing := cache.threads[jid]; existing != nil {
-		snippet = existing.snippet
-		folder = existing.folder
-		activity = existing.activity
-		snippetSender = existing.snippetSender
+		var snippet, folder string
+		var activity, snippetSender int64
+		if existing := cache.threads[jid]; existing != nil {
+			snippet = existing.snippet
+			folder = existing.folder
+			activity = existing.activity
+			snippetSender = existing.snippetSender
+		}
+		cache.putContactLocked(jid, name)
+		cache.upsertThreadLocked(threadKey, name, snippet, folder, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, activity, snippetSender)
+		cache.boundThreadsLocked()
+		thread := cache.threads[jid]
+		if cache.threadAliases[threadKey] != jid || thread == nil || thread.id != jid ||
+			thread.lightspeedID != threadKey || thread.name != name || thread.groupHint ||
+			thread.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE || !thread.encrypted {
+			return errors.New("encrypted direct lookup could not cache the confirmed thread")
+		}
+		ec.SetGroup(jid, false)
+		return nil
+	}()
+	if err != nil {
+		return err
 	}
-	cache.putContactLocked(jid, name)
-	cache.upsertThreadLocked(threadKey, name, snippet, folder, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, activity, snippetSender)
-	cache.boundThreadsLocked()
-	thread := cache.threads[jid]
-	if cache.threadAliases[threadKey] != jid || thread == nil || thread.id != jid ||
-		thread.lightspeedID != threadKey || thread.name != name || thread.groupHint ||
-		thread.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE || !thread.encrypted {
-		return errors.New("encrypted direct lookup could not cache the confirmed thread")
-	}
-	ec.SetGroup(jid, false)
+	cache.flush()
 	return nil
 }
 
@@ -352,33 +359,40 @@ func cacheConfirmedRequestedDirect(cache *messageCache, ec *encryptedClient, id 
 	if cache == nil {
 		return errors.New("encrypted direct lookup requires a message cache")
 	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if err := validateRequestedDirectCacheLocked(cache, id); err != nil {
+	err := func() error {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if err := validateRequestedDirectCacheLocked(cache, id); err != nil {
+			return err
+		}
+		if err := validateRequestedDirectClient(ec, id); err != nil {
+			return err
+		}
+
+		cache.putContactLocked(id, name)
+
+		var snippet, folder string
+		var activity, snippetSender int64
+		if existing := cache.threads[id]; existing != nil {
+			snippet = existing.snippet
+			folder = existing.folder
+			activity = existing.activity
+			snippetSender = existing.snippetSender
+		}
+		cache.upsertThreadLocked(id, name, snippet, folder, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, activity, snippetSender)
+		cache.boundThreadsLocked()
+		thread := cache.threads[id]
+		if thread == nil || thread.id != id || thread.lightspeedID != id || thread.name != name ||
+			thread.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE || !thread.encrypted {
+			return errors.New("encrypted direct lookup could not cache the confirmed contact")
+		}
+		ec.SetGroup(id, false)
+		return nil
+	}()
+	if err != nil {
 		return err
 	}
-	if err := validateRequestedDirectClient(ec, id); err != nil {
-		return err
-	}
-
-	cache.putContactLocked(id, name)
-
-	var snippet, folder string
-	var activity, snippetSender int64
-	if existing := cache.threads[id]; existing != nil {
-		snippet = existing.snippet
-		folder = existing.folder
-		activity = existing.activity
-		snippetSender = existing.snippetSender
-	}
-	cache.upsertThreadLocked(id, name, snippet, folder, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, activity, snippetSender)
-	cache.boundThreadsLocked()
-	thread := cache.threads[id]
-	if thread == nil || thread.id != id || thread.lightspeedID != id || thread.name != name ||
-		thread.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE || !thread.encrypted {
-		return errors.New("encrypted direct lookup could not cache the confirmed contact")
-	}
-	ec.SetGroup(id, false)
+	cache.flush()
 	return nil
 }
 

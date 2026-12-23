@@ -94,31 +94,38 @@ func cacheConfirmedRequestedGroup(cache *messageCache, ec *encryptedClient, id i
 	if cache == nil {
 		return errors.New("encrypted group lookup requires a message cache")
 	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if err := validateRequestedGroupCacheLocked(cache, id); err != nil {
-		return err
-	}
-	if err := validateRequestedGroupClient(ec, id, requested); err != nil {
-		return err
-	}
+	err := func() error {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if err := validateRequestedGroupCacheLocked(cache, id); err != nil {
+			return err
+		}
+		if err := validateRequestedGroupClient(ec, id, requested); err != nil {
+			return err
+		}
 
-	var snippet, folder string
-	var activity, snippetSender int64
-	if existing := cache.threads[id]; existing != nil {
-		snippet = existing.snippet
-		folder = existing.folder
-		activity = existing.activity
-		snippetSender = existing.snippetSender
+		var snippet, folder string
+		var activity, snippetSender int64
+		if existing := cache.threads[id]; existing != nil {
+			snippet = existing.snippet
+			folder = existing.folder
+			activity = existing.activity
+			snippetSender = existing.snippetSender
+		}
+		cache.upsertThreadLocked(id, title, snippet, folder, table.ENCRYPTED_OVER_WA_GROUP, activity, snippetSender)
+		cache.boundThreadsLocked()
+		thread := cache.threads[id]
+		if thread == nil || thread.id != id || thread.lightspeedID != id || thread.name != title ||
+			thread.threadType != table.ENCRYPTED_OVER_WA_GROUP || !thread.encrypted {
+			return errors.New("encrypted group lookup could not cache the confirmed group")
+		}
+		ec.SetGroup(id, true)
+		return nil
+	}()
+	if err != nil {
+		return err
 	}
-	cache.upsertThreadLocked(id, title, snippet, folder, table.ENCRYPTED_OVER_WA_GROUP, activity, snippetSender)
-	cache.boundThreadsLocked()
-	thread := cache.threads[id]
-	if thread == nil || thread.id != id || thread.lightspeedID != id || thread.name != title ||
-		thread.threadType != table.ENCRYPTED_OVER_WA_GROUP || !thread.encrypted {
-		return errors.New("encrypted group lookup could not cache the confirmed group")
-	}
-	ec.SetGroup(id, true)
+	cache.flush()
 	return nil
 }
 

@@ -94,6 +94,7 @@ func callOpenEncrypted(
 	client *messagix.Client,
 	userID int64,
 	onMessage func(threadID, senderID int64, messageID, text string, timestampMS int64),
+	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef),
 ) (result *encryptedClient, err error) {
 	defer func() {
 		if recover() != nil {
@@ -101,7 +102,7 @@ func callOpenEncrypted(
 			err = errors.New("encrypted transport initialization panicked")
 		}
 	}()
-	return openEncrypted(ctx, client, userID, onMessage)
+	return openEncryptedWithMedia(ctx, client, userID, onMessage, onMessageWithMedia)
 }
 
 func asEncryptedTransport(client *encryptedClient) encryptedTransport {
@@ -165,11 +166,18 @@ func (a *app) start(ctx context.Context) error {
 	}
 
 	a.cache.reset(userID)
+	a.cache.openStore(userID)
+	startComplete := false
+	defer func() {
+		if !startComplete {
+			a.cache.closeStore()
+		}
+	}()
 	a.cache.ingest(initial)
 	sessionCtx, sessionCancel := context.WithCancel(a.ctx)
 	openResult := make(chan encryptedOpenResult, 1)
 	go func() {
-		encrypted, err := callOpenEncrypted(sessionCtx, client, userID, a.putEncryptedMessage)
+		encrypted, err := callOpenEncrypted(sessionCtx, client, userID, a.putEncryptedMessage, a.putEncryptedMessageWithMedia)
 		openResult <- encryptedOpenResult{client: encrypted, err: err}
 	}()
 	var encrypted *encryptedClient
@@ -193,6 +201,9 @@ func (a *app) start(ctx context.Context) error {
 		encrypted = nil
 	} else if encrypted == nil {
 		encryptedErr = errors.New("encrypted transport returned no client")
+	}
+	if encrypted != nil {
+		a.cache.restoreEncryptedAttachments(encrypted)
 	}
 	if err := ctx.Err(); err != nil {
 		sessionCancel()
@@ -242,6 +253,7 @@ func (a *app) start(ctx context.Context) error {
 		return err
 	}
 	go a.backfill(sessionCtx, client)
+	startComplete = true
 	return nil
 }
 
@@ -276,7 +288,11 @@ func (a *app) handleEvent(client *messagix.Client) messagix.EventHandler {
 }
 
 func (a *app) putEncryptedMessage(threadID, senderID int64, messageID, text string, timestampMS int64) {
-	a.cache.putEncryptedMessage(threadID, senderID, messageID, text, timestampMS)
+	a.putEncryptedMessageWithMedia(threadID, senderID, messageID, text, timestampMS, nil)
+}
+
+func (a *app) putEncryptedMessageWithMedia(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef) {
+	a.cache.putEncryptedMessage(threadID, senderID, messageID, text, timestampMS, media)
 }
 
 func (a *app) conversations() ([]conversation, error) {
@@ -339,13 +355,16 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 	if !started || client == nil {
 		return nil, errors.New("native helper is not started; send a start request first")
 	}
-	if !a.cache.hasMessages(threadID) {
+	if a.claimHistoryOpen(threadID) {
 		tbl, err := client.ExecuteTasks(ctx, &socket.CreateThreadTask{
 			ThreadFBID: thread.lightspeedID,
 			SyncGroup:  syncGroupFor(thread.threadType),
 		})
 		if err != nil {
-			return nil, errors.New(safeNetworkError(err, "could not load Messenger history; check the connection and retry"))
+			if !a.cache.hasMessages(threadID) {
+				return nil, errors.New(safeNetworkError(err, "could not load Messenger history; check the connection and retry"))
+			}
+			return a.cache.messages(threadID), nil
 		}
 		if tbl != nil {
 			a.cache.ingest(tbl)
@@ -526,7 +545,12 @@ func (a *app) Close() {
 		}()
 		select {
 		case <-done:
+			a.cache.closeStore()
 		case <-time.After(closeTimeout):
+			go func() {
+				<-done
+				a.cache.closeStore()
+			}()
 		}
 	})
 }

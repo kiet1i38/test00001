@@ -83,7 +83,9 @@ Text messages support Unicode, including emoji. Image attachments must be JPEG o
 
 The native helper uses `go.mau.fi/mautrix-meta` `v0.2612.0`: `messagix` `LoadMessagesPage` bootstraps the session, then LightSpeed sockets and whatsmeow handle encrypted chats.
 
-Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`; its directory is set to `0700` and the database to `0600`. Treat session, cookie, and encrypted device files as private credentials, and never commit or share them.
+Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`. The local message cache is a separate **plaintext SQLite** database at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/messages.db`, beside the encrypted device state. Their directory is set to `0700`, and the databases plus any `-wal`/`-shm` files are set to `0600`.
+
+The message cache persists contacts, thread metadata and aliases, participant nicknames, messages, and encrypted media download references. It keeps the existing bounds of 200 messages per thread, 500 threads, 256 regular attachment references, 1,024 participant nicknames, and 128 encrypted media references, and prunes persisted rows to the applicable bounds. Regular attachment CDN URLs, cookies, and tokens are not written to `messages.db`; regular attachments whose URLs are unavailable after a restart render as generic attachment messages. With the app closed, deleting `messages.db` clears the local message cache without deleting the encrypted device state. Treat session, cookie, encrypted device, and message cache files as private, and never commit or share them.
 
 ### Regional hosts and known group links
 
@@ -102,7 +104,15 @@ M_TUI_GROUP_ID='<positive-decimal-group-id>' uv run m-tui
 
 At startup, m-tui asks Messenger to confirm the group identity and title before adding it to the inbox. Invalid, unconfirmed, or conflicting identities prevent startup rather than guessing which group to use. These settings contain configuration only; do not add personal data to documentation or command examples.
 
-History is limited to what sync returns, followed by live events. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send may fail or remain unconfirmed, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
+For an encrypted direct `/e2ee/t/` link, `M_TUI_DIRECT_ID` accepts the positive decimal number from that link:
+
+```sh
+M_TUI_DIRECT_ID='<positive-decimal-direct-id>' uv run m-tui
+```
+
+This is only needed the first time the link-opened chat is added. Later starts keep that chat in the inbox through the local cache without the environment variable. Using the variable again still performs the same identity and conflict validation.
+
+History combines fresh sync and live events with the local cache, so earlier messages can reopen after a restart; each thread is still refreshed once per session. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send may fail or remain unconfirmed, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
 
 ## Testing
 

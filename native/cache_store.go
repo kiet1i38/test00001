@@ -1,0 +1,1045 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waMediaTransport"
+	"google.golang.org/protobuf/proto"
+)
+
+const cacheStoreSchemaVersion = 1
+
+type cachedThreadAlias struct {
+	threadID int64
+	hybrid   bool
+}
+
+type cachedParticipantNickname struct {
+	nickname string
+	position int
+}
+
+type cachedEncryptedAttachment struct {
+	name           string
+	image          bool
+	mediaType      whatsmeow.MediaType
+	advertisedSize uint64
+	integral       []byte
+}
+
+type cachedEncryptedAttachmentSnapshot struct {
+	cachedEncryptedAttachment
+	position int
+}
+
+type cacheSnapshot struct {
+	userID      int64
+	sequence    uint64
+	contacts    map[int64]string
+	threads     map[int64]cachedThread
+	aliases     map[int64]cachedThreadAlias
+	nicknames   map[cachedParticipantNicknameKey]cachedParticipantNickname
+	messages    map[messageRef]cachedMessage
+	attachments map[encryptedAttachmentKey]cachedEncryptedAttachmentSnapshot
+}
+
+func newCacheSnapshot(userID int64) cacheSnapshot {
+	return cacheSnapshot{
+		userID:      userID,
+		contacts:    make(map[int64]string),
+		threads:     make(map[int64]cachedThread),
+		aliases:     make(map[int64]cachedThreadAlias),
+		nicknames:   make(map[cachedParticipantNicknameKey]cachedParticipantNickname),
+		messages:    make(map[messageRef]cachedMessage),
+		attachments: make(map[encryptedAttachmentKey]cachedEncryptedAttachmentSnapshot),
+	}
+}
+
+func (s cacheSnapshot) clone() cacheSnapshot {
+	cloned := newCacheSnapshot(s.userID)
+	cloned.sequence = s.sequence
+	for id, name := range s.contacts {
+		cloned.contacts[id] = name
+	}
+	for id, thread := range s.threads {
+		cloned.threads[id] = thread
+	}
+	for id, alias := range s.aliases {
+		cloned.aliases[id] = alias
+	}
+	for key, nickname := range s.nicknames {
+		cloned.nicknames[key] = nickname
+	}
+	for key, msg := range s.messages {
+		msg.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
+		if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
+			msg.attachmentIDs = make([]string, 0)
+		}
+		cloned.messages[key] = msg
+	}
+	for key, attachment := range s.attachments {
+		attachment.integral = append([]byte(nil), attachment.integral...)
+		cloned.attachments[key] = attachment
+	}
+	return cloned
+}
+
+type cacheStore struct {
+	mu     sync.Mutex
+	db     *sql.DB
+	dbPath string
+	userID int64
+	last   cacheSnapshot
+	loaded *cacheSnapshot
+	closed bool
+}
+
+func cacheStorePath(configDir string, userID int64) string {
+	return filepath.Join(configDir, "m-tui", "encrypted", strconv.FormatInt(userID, 10), "messages.db")
+}
+
+func secureCacheStoreDirectory(configDir string, userID int64) (string, error) {
+	if userID <= 0 {
+		return "", errors.New("invalid cache account")
+	}
+	current := configDir
+	for _, part := range []string{"m-tui", "encrypted", strconv.FormatInt(userID, 10)} {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			if err = os.Mkdir(current, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+				return "", errors.New("could not create cache directory")
+			}
+			info, err = os.Lstat(current)
+		}
+		if err != nil {
+			return "", errors.New("could not inspect cache directory")
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("cache directory is not a real directory")
+		}
+		if err = os.Chmod(current, 0o700); err != nil {
+			return "", errors.New("could not secure cache directory")
+		}
+	}
+	return current, nil
+}
+
+func inspectCacheStoreFile(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("could not inspect cache file")
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return false, errors.New("cache file is not a regular file")
+	}
+	return true, nil
+}
+
+func secureCacheStoreFile(path string) error {
+	exists, err := inspectCacheStoreFile(path)
+	if err != nil || !exists {
+		return err
+	}
+	if err = os.Chmod(path, 0o600); err != nil {
+		return errors.New("could not secure cache file")
+	}
+	return nil
+}
+
+func checkCacheStoreFiles(dbPath string, secure bool) error {
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		var err error
+		if secure {
+			err = secureCacheStoreFile(path)
+		} else {
+			_, err = inspectCacheStoreFile(path)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func secureCacheStoreFiles(dbPath string) error {
+	return checkCacheStoreFiles(dbPath, true)
+}
+
+func finishCacheRows(rows *sql.Rows) error {
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+func checkCacheStoreIntegrity(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA integrity_check")
+	if err != nil {
+		return errors.New("could not check cache database")
+	}
+	defer rows.Close()
+	ok := false
+	for rows.Next() {
+		var result string
+		if err = rows.Scan(&result); err != nil {
+			return errors.New("could not read cache integrity result")
+		}
+		if result == "ok" {
+			ok = true
+		} else {
+			return errors.New("cache database failed its integrity check")
+		}
+	}
+	if err = rows.Err(); err != nil || !ok {
+		return errors.New("cache database failed its integrity check")
+	}
+	return nil
+}
+
+const cacheStoreSchema = `
+CREATE TABLE IF NOT EXISTS cache_meta (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	user_id INTEGER NOT NULL,
+	sequence INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contacts (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS threads (
+	id INTEGER PRIMARY KEY,
+	lightspeed_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	snippet TEXT NOT NULL,
+	snippet_sender INTEGER NOT NULL,
+	activity INTEGER NOT NULL,
+	folder TEXT NOT NULL,
+	thread_type INTEGER NOT NULL,
+	encrypted INTEGER NOT NULL,
+	group_hint INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS thread_aliases (
+	lightspeed_id INTEGER PRIMARY KEY,
+	thread_id INTEGER NOT NULL,
+	hybrid INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS participant_nicknames (
+	thread_id INTEGER NOT NULL,
+	contact_id INTEGER NOT NULL,
+	nickname TEXT NOT NULL,
+	position INTEGER NOT NULL,
+	PRIMARY KEY (thread_id, contact_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+	thread_id INTEGER NOT NULL,
+	id TEXT NOT NULL,
+	offline_id TEXT NOT NULL,
+	sender_id INTEGER NOT NULL,
+	text TEXT NOT NULL,
+	timestamp INTEGER NOT NULL,
+	primary_sort INTEGER NOT NULL,
+	secondary_sort INTEGER NOT NULL,
+	sequence INTEGER NOT NULL,
+	from_me INTEGER NOT NULL,
+	local INTEGER NOT NULL,
+	attachment_ids TEXT NOT NULL,
+	PRIMARY KEY (thread_id, id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_attachments (
+	thread_id INTEGER NOT NULL,
+	message_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	image INTEGER NOT NULL,
+	media_type TEXT NOT NULL,
+	advertised_size INTEGER NOT NULL,
+	integral BLOB NOT NULL,
+	position INTEGER NOT NULL,
+	PRIMARY KEY (thread_id, message_id)
+);
+`
+
+func openCacheStore(userID int64) (*cacheStore, error) {
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, errors.New("could not find user config directory")
+	}
+	accountDir, err := secureCacheStoreDirectory(configDir, userID)
+	if err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(accountDir, "messages.db")
+	if err = checkCacheStoreFiles(dbPath, false); err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite3", encryptedSQLiteDSN(dbPath))
+	if err != nil {
+		return nil, errors.New("could not open cache database")
+	}
+	db.SetMaxOpenConns(1)
+	closeWithError := func(err error) (*cacheStore, error) {
+		_ = db.Close()
+		return nil, err
+	}
+	if err = db.Ping(); err != nil {
+		return closeWithError(errors.New("could not open cache database"))
+	}
+	var version int
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return closeWithError(errors.New("could not read cache schema version"))
+	}
+	if version != 0 && version != cacheStoreSchemaVersion {
+		return closeWithError(errors.New("unsupported cache schema version"))
+	}
+	var tableCount int
+	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").Scan(&tableCount); err != nil {
+		return closeWithError(errors.New("could not inspect cache schema"))
+	}
+	if version == 0 && tableCount != 0 {
+		return closeWithError(errors.New("unversioned cache database is not empty"))
+	}
+	if version == cacheStoreSchemaVersion {
+		if err = checkCacheStoreIntegrity(db); err != nil {
+			return closeWithError(err)
+		}
+	} else {
+		if _, err = db.Exec(cacheStoreSchema); err != nil {
+			return closeWithError(errors.New("could not initialize cache schema"))
+		}
+		if _, err = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
+			return closeWithError(errors.New("could not version cache schema"))
+		}
+		if _, err = db.Exec("INSERT INTO cache_meta (id, user_id, sequence) VALUES (1, ?, 0)", userID); err != nil {
+			return closeWithError(errors.New("could not initialize cache metadata"))
+		}
+	}
+	store := &cacheStore{db: db, dbPath: dbPath, userID: userID}
+	if _, err = store.load(); err != nil {
+		return closeWithError(errors.New("could not load cache database"))
+	}
+	if err = secureCacheStoreFiles(dbPath); err != nil {
+		return closeWithError(err)
+	}
+	return store, nil
+}
+
+func cacheUint64(value uint64) (int64, error) {
+	if value > math.MaxInt64 {
+		return 0, errors.New("cache integer is too large")
+	}
+	return int64(value), nil
+}
+
+func (s *cacheStore) load() (cacheSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.db == nil {
+		return cacheSnapshot{}, errors.New("cache store is closed")
+	}
+	if s.loaded != nil {
+		return s.loaded.clone(), nil
+	}
+	snapshot := newCacheSnapshot(s.userID)
+	var storedUserID int64
+	var sequence int64
+	if err := s.db.QueryRow("SELECT user_id, sequence FROM cache_meta WHERE id = 1").Scan(&storedUserID, &sequence); err != nil {
+		return cacheSnapshot{}, errors.New("could not load cache metadata")
+	}
+	if storedUserID != s.userID || sequence < 0 {
+		return cacheSnapshot{}, errors.New("cache account metadata is invalid")
+	}
+	snapshot.sequence = uint64(sequence)
+
+	rows, err := s.db.Query("SELECT id, name FROM contacts")
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cache contacts")
+	}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err = rows.Scan(&id, &name); err != nil || id <= 0 || name == "" {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached contact")
+		}
+		snapshot.contacts[id] = name
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading contacts")
+	}
+
+	rows, err = s.db.Query(`SELECT id, lightspeed_id, name, snippet, snippet_sender, activity, folder,
+		thread_type, encrypted, group_hint FROM threads`)
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cached threads")
+	}
+	for rows.Next() {
+		var thread cachedThread
+		var threadType int64
+		if err = rows.Scan(&thread.id, &thread.lightspeedID, &thread.name, &thread.snippet,
+			&thread.snippetSender, &thread.activity, &thread.folder, &threadType,
+			&thread.encrypted, &thread.groupHint); err != nil || thread.id == 0 {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached thread")
+		}
+		thread.threadType = table.ThreadType(threadType)
+		snapshot.threads[thread.id] = thread
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading threads")
+	}
+
+	rows, err = s.db.Query("SELECT lightspeed_id, thread_id, hybrid FROM thread_aliases")
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cached aliases")
+	}
+	for rows.Next() {
+		var lightspeedID int64
+		var alias cachedThreadAlias
+		if err = rows.Scan(&lightspeedID, &alias.threadID, &alias.hybrid); err != nil || lightspeedID <= 0 || alias.threadID <= 0 {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached alias")
+		}
+		snapshot.aliases[lightspeedID] = alias
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading aliases")
+	}
+
+	rows, err = s.db.Query("SELECT thread_id, contact_id, nickname, position FROM participant_nicknames")
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cached nicknames")
+	}
+	for rows.Next() {
+		var key cachedParticipantNicknameKey
+		var nickname cachedParticipantNickname
+		if err = rows.Scan(&key.threadID, &key.contactID, &nickname.nickname, &nickname.position); err != nil ||
+			key.threadID <= 0 || key.contactID <= 0 || nickname.nickname == "" || nickname.position < 0 {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached nickname")
+		}
+		snapshot.nicknames[key] = nickname
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading nicknames")
+	}
+
+	rows, err = s.db.Query(`SELECT thread_id, id, offline_id, sender_id, text, timestamp, primary_sort,
+		secondary_sort, sequence, from_me, local, attachment_ids FROM messages`)
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cached messages")
+	}
+	for rows.Next() {
+		var key messageRef
+		var msg cachedMessage
+		var msgSequence int64
+		var attachmentJSON []byte
+		if err = rows.Scan(&key.threadID, &msg.id, &msg.offlineID, &msg.senderID, &msg.text,
+			&msg.timestamp, &msg.primary, &msg.secondary, &msgSequence, &msg.fromMe, &msg.local,
+			&attachmentJSON); err != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached message")
+		}
+		key.id = msg.id
+		msg.threadID = key.threadID
+		if key.threadID == 0 || msg.id == "" || msgSequence < 0 || json.Unmarshal(attachmentJSON, &msg.attachmentIDs) != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached message")
+		}
+		msg.sequence = uint64(msgSequence)
+		snapshot.messages[key] = msg
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading messages")
+	}
+
+	rows, err = s.db.Query(`SELECT thread_id, message_id, name, image, media_type, advertised_size,
+		integral, position FROM encrypted_attachments`)
+	if err != nil {
+		return cacheSnapshot{}, errors.New("could not load cached attachments")
+	}
+	for rows.Next() {
+		var key encryptedAttachmentKey
+		var attachment cachedEncryptedAttachmentSnapshot
+		var mediaType string
+		var advertisedSize int64
+		if err = rows.Scan(&key.threadID, &key.messageID, &attachment.name, &attachment.image,
+			&mediaType, &advertisedSize, &attachment.integral, &attachment.position); err != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached attachment")
+		}
+		attachment.mediaType = whatsmeow.MediaType(mediaType)
+		integral := &waMediaTransport.WAMediaTransport_Integral{}
+		if key.threadID <= 0 || key.messageID == "" || mediaType == "" || advertisedSize < 0 ||
+			uint64(advertisedSize) > uint64(maxMediaSize) || attachment.position < 0 || len(attachment.integral) == 0 ||
+			proto.Unmarshal(attachment.integral, integral) != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached attachment")
+		}
+		attachment.advertisedSize = uint64(advertisedSize)
+		snapshot.attachments[key] = attachment
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return cacheSnapshot{}, errors.New("could not finish loading attachments")
+	}
+	s.last = snapshot.clone()
+	loaded := snapshot.clone()
+	s.loaded = &loaded
+	return snapshot, nil
+}
+
+func cachedMessagesEqual(a, b cachedMessage) bool {
+	if a.id != b.id || a.offlineID != b.offlineID || a.threadID != b.threadID ||
+		a.senderID != b.senderID || a.text != b.text || a.timestamp != b.timestamp ||
+		a.primary != b.primary || a.secondary != b.secondary || a.sequence != b.sequence ||
+		a.fromMe != b.fromMe || a.local != b.local || len(a.attachmentIDs) != len(b.attachmentIDs) {
+		return false
+	}
+	for i := range a.attachmentIDs {
+		if a.attachmentIDs[i] != b.attachmentIDs[i] {
+			return false
+		}
+	}
+	return (a.attachmentIDs == nil) == (b.attachmentIDs == nil)
+}
+
+func cachedAttachmentsEqual(a, b cachedEncryptedAttachmentSnapshot) bool {
+	if a.name != b.name || a.image != b.image || a.mediaType != b.mediaType ||
+		a.advertisedSize != b.advertisedSize || a.position != b.position || len(a.integral) != len(b.integral) {
+		return false
+	}
+	for i := range a.integral {
+		if a.integral[i] != b.integral[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *cacheStore) apply(snapshot cacheSnapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.db == nil {
+		return errors.New("cache store is closed")
+	}
+	if snapshot.userID != s.userID {
+		return errors.New("cache account changed")
+	}
+	if err := checkCacheStoreFiles(s.dbPath, false); err != nil {
+		return err
+	}
+	sequence, err := cacheUint64(snapshot.sequence)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return errors.New("could not begin cache transaction")
+	}
+	defer tx.Rollback()
+	if s.last.userID != snapshot.userID || s.last.sequence != snapshot.sequence {
+		if _, err = tx.Exec("UPDATE cache_meta SET user_id = ?, sequence = ? WHERE id = 1", snapshot.userID, sequence); err != nil {
+			return errors.New("could not save cache metadata")
+		}
+	}
+	for id := range s.last.contacts {
+		if _, ok := snapshot.contacts[id]; !ok {
+			if _, err = tx.Exec("DELETE FROM contacts WHERE id = ?", id); err != nil {
+				return errors.New("could not delete cached contact")
+			}
+		}
+	}
+	for id, name := range snapshot.contacts {
+		if previous, ok := s.last.contacts[id]; !ok || previous != name {
+			if _, err = tx.Exec(`INSERT INTO contacts (id, name) VALUES (?, ?)
+				ON CONFLICT(id) DO UPDATE SET name = excluded.name`, id, name); err != nil {
+				return errors.New("could not save cached contact")
+			}
+		}
+	}
+	for id := range s.last.threads {
+		if _, ok := snapshot.threads[id]; !ok {
+			if _, err = tx.Exec("DELETE FROM threads WHERE id = ?", id); err != nil {
+				return errors.New("could not delete cached thread")
+			}
+		}
+	}
+	for id, thread := range snapshot.threads {
+		if previous, ok := s.last.threads[id]; !ok || previous != thread {
+			if _, err = tx.Exec(`INSERT INTO threads (id, lightspeed_id, name, snippet, snippet_sender,
+				activity, folder, thread_type, encrypted, group_hint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET lightspeed_id = excluded.lightspeed_id, name = excluded.name,
+				snippet = excluded.snippet, snippet_sender = excluded.snippet_sender, activity = excluded.activity,
+				folder = excluded.folder, thread_type = excluded.thread_type, encrypted = excluded.encrypted,
+				group_hint = excluded.group_hint`, thread.id, thread.lightspeedID, thread.name, thread.snippet,
+				thread.snippetSender, thread.activity, thread.folder, int64(thread.threadType), thread.encrypted, thread.groupHint); err != nil {
+				return errors.New("could not save cached thread")
+			}
+		}
+	}
+	for id := range s.last.aliases {
+		if _, ok := snapshot.aliases[id]; !ok {
+			if _, err = tx.Exec("DELETE FROM thread_aliases WHERE lightspeed_id = ?", id); err != nil {
+				return errors.New("could not delete cached alias")
+			}
+		}
+	}
+	for id, alias := range snapshot.aliases {
+		if previous, ok := s.last.aliases[id]; !ok || previous != alias {
+			if _, err = tx.Exec(`INSERT INTO thread_aliases (lightspeed_id, thread_id, hybrid) VALUES (?, ?, ?)
+				ON CONFLICT(lightspeed_id) DO UPDATE SET thread_id = excluded.thread_id, hybrid = excluded.hybrid`,
+				id, alias.threadID, alias.hybrid); err != nil {
+				return errors.New("could not save cached alias")
+			}
+		}
+	}
+	for key := range s.last.nicknames {
+		if _, ok := snapshot.nicknames[key]; !ok {
+			if _, err = tx.Exec("DELETE FROM participant_nicknames WHERE thread_id = ? AND contact_id = ?", key.threadID, key.contactID); err != nil {
+				return errors.New("could not delete cached nickname")
+			}
+		}
+	}
+	for key, nickname := range snapshot.nicknames {
+		if previous, ok := s.last.nicknames[key]; !ok || previous != nickname {
+			if _, err = tx.Exec(`INSERT INTO participant_nicknames (thread_id, contact_id, nickname, position)
+				VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, contact_id) DO UPDATE SET
+				nickname = excluded.nickname, position = excluded.position`, key.threadID, key.contactID,
+				nickname.nickname, nickname.position); err != nil {
+				return errors.New("could not save cached nickname")
+			}
+		}
+	}
+	for key := range s.last.messages {
+		if _, ok := snapshot.messages[key]; !ok {
+			if _, err = tx.Exec("DELETE FROM messages WHERE thread_id = ? AND id = ?", key.threadID, key.id); err != nil {
+				return errors.New("could not delete cached message")
+			}
+		}
+	}
+	for key, msg := range snapshot.messages {
+		previous, exists := s.last.messages[key]
+		if exists && cachedMessagesEqual(previous, msg) {
+			continue
+		}
+		msgSequence, sequenceErr := cacheUint64(msg.sequence)
+		if sequenceErr != nil {
+			return sequenceErr
+		}
+		attachmentJSON, marshalErr := json.Marshal(msg.attachmentIDs)
+		if marshalErr != nil {
+			return errors.New("could not encode cached attachment IDs")
+		}
+		if _, err = tx.Exec(`INSERT INTO messages (thread_id, id, offline_id, sender_id, text, timestamp,
+			primary_sort, secondary_sort, sequence, from_me, local, attachment_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(thread_id, id) DO UPDATE SET offline_id = excluded.offline_id, sender_id = excluded.sender_id,
+			text = excluded.text, timestamp = excluded.timestamp, primary_sort = excluded.primary_sort,
+			secondary_sort = excluded.secondary_sort, sequence = excluded.sequence, from_me = excluded.from_me,
+			local = excluded.local, attachment_ids = excluded.attachment_ids`, key.threadID, msg.id, msg.offlineID,
+			msg.senderID, msg.text, msg.timestamp, msg.primary, msg.secondary, msgSequence, msg.fromMe, msg.local,
+			string(attachmentJSON)); err != nil {
+			return errors.New("could not save cached message")
+		}
+	}
+	for key := range s.last.attachments {
+		if _, ok := snapshot.attachments[key]; !ok {
+			if _, err = tx.Exec("DELETE FROM encrypted_attachments WHERE thread_id = ? AND message_id = ?", key.threadID, key.messageID); err != nil {
+				return errors.New("could not delete cached attachment")
+			}
+		}
+	}
+	for key, attachment := range snapshot.attachments {
+		previous, exists := s.last.attachments[key]
+		if exists && cachedAttachmentsEqual(previous, attachment) {
+			continue
+		}
+		advertisedSize, sizeErr := cacheUint64(attachment.advertisedSize)
+		if sizeErr != nil || attachment.mediaType == "" || len(attachment.integral) == 0 {
+			return errors.New("invalid encrypted attachment snapshot")
+		}
+		if _, err = tx.Exec(`INSERT INTO encrypted_attachments (thread_id, message_id, name, image, media_type,
+			advertised_size, integral, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(thread_id, message_id) DO UPDATE SET name = excluded.name, image = excluded.image,
+			media_type = excluded.media_type, advertised_size = excluded.advertised_size,
+			integral = excluded.integral, position = excluded.position`, key.threadID, key.messageID, attachment.name,
+			attachment.image, string(attachment.mediaType), advertisedSize, attachment.integral, attachment.position); err != nil {
+			return errors.New("could not save cached attachment")
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.New("could not commit cache transaction")
+	}
+	s.last = snapshot.clone()
+	s.loaded = nil
+	return secureCacheStoreFiles(s.dbPath)
+}
+
+func (s *cacheStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.loaded = nil
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
+func (c *messageCache) snapshot() cacheSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	snapshot := newCacheSnapshot(c.selfID)
+	snapshot.sequence = c.sequence
+	for id, name := range c.contacts {
+		snapshot.contacts[id] = name
+	}
+	for id, thread := range c.threads {
+		if thread != nil {
+			snapshot.threads[id] = *thread
+		}
+	}
+	for id, threadID := range c.threadAliases {
+		_, hybrid := c.hybridThreadAliases[id]
+		snapshot.aliases[id] = cachedThreadAlias{threadID: threadID, hybrid: hybrid}
+	}
+	orderedNicknames := make([]cachedParticipantNicknameKey, 0, len(c.participantNicknames))
+	seenNicknames := make(map[cachedParticipantNicknameKey]struct{}, len(c.participantNicknames))
+	for _, key := range c.participantNicknameOrder {
+		if _, ok := c.participantNicknames[key]; !ok {
+			continue
+		}
+		if _, duplicate := seenNicknames[key]; duplicate {
+			continue
+		}
+		seenNicknames[key] = struct{}{}
+		orderedNicknames = append(orderedNicknames, key)
+	}
+	remainingNicknames := make([]cachedParticipantNicknameKey, 0)
+	for key := range c.participantNicknames {
+		if _, ok := seenNicknames[key]; !ok {
+			remainingNicknames = append(remainingNicknames, key)
+		}
+	}
+	sort.Slice(remainingNicknames, func(i, j int) bool {
+		if remainingNicknames[i].threadID != remainingNicknames[j].threadID {
+			return remainingNicknames[i].threadID < remainingNicknames[j].threadID
+		}
+		return remainingNicknames[i].contactID < remainingNicknames[j].contactID
+	})
+	orderedNicknames = append(orderedNicknames, remainingNicknames...)
+	for position, key := range orderedNicknames {
+		snapshot.nicknames[key] = cachedParticipantNickname{nickname: c.participantNicknames[key], position: position}
+	}
+	for threadID, messages := range c.messagesByThread {
+		for id, msg := range messages {
+			if msg == nil {
+				continue
+			}
+			cloned := *msg
+			cloned.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
+			if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
+				cloned.attachmentIDs = make([]string, 0)
+			}
+			snapshot.messages[messageRef{threadID: threadID, id: id}] = cloned
+		}
+	}
+	orderedAttachments := make([]encryptedAttachmentKey, 0, len(c.encryptedAttachments))
+	seenAttachments := make(map[encryptedAttachmentKey]struct{}, len(c.encryptedAttachments))
+	for _, key := range c.encryptedAttachmentOrder {
+		if _, ok := c.encryptedAttachments[key]; !ok {
+			continue
+		}
+		if _, duplicate := seenAttachments[key]; duplicate {
+			continue
+		}
+		seenAttachments[key] = struct{}{}
+		orderedAttachments = append(orderedAttachments, key)
+	}
+	remainingAttachments := make([]encryptedAttachmentKey, 0)
+	for key := range c.encryptedAttachments {
+		if _, ok := seenAttachments[key]; !ok {
+			remainingAttachments = append(remainingAttachments, key)
+		}
+	}
+	sort.Slice(remainingAttachments, func(i, j int) bool {
+		if remainingAttachments[i].threadID != remainingAttachments[j].threadID {
+			return remainingAttachments[i].threadID < remainingAttachments[j].threadID
+		}
+		return remainingAttachments[i].messageID < remainingAttachments[j].messageID
+	})
+	orderedAttachments = append(orderedAttachments, remainingAttachments...)
+	for position, key := range orderedAttachments {
+		attachment := c.encryptedAttachments[key]
+		attachment.integral = append([]byte(nil), attachment.integral...)
+		snapshot.attachments[key] = cachedEncryptedAttachmentSnapshot{cachedEncryptedAttachment: attachment, position: position}
+	}
+	return snapshot
+}
+
+func (c *messageCache) boundRestoredRegularAttachmentIDsLocked() {
+	total := 0
+	ordered := make([]*cachedMessage, 0)
+	for _, messages := range c.messagesByThread {
+		for _, msg := range messages {
+			total += len(msg.attachmentIDs)
+			ordered = append(ordered, msg)
+		}
+	}
+	if total <= maxCachedAttachments {
+		return
+	}
+	sort.Slice(ordered, func(i, j int) bool { return messageLess(ordered[i], ordered[j]) })
+	for _, msg := range ordered {
+		hadAttachments := len(msg.attachmentIDs) > 0
+		for len(msg.attachmentIDs) > 0 && total > maxCachedAttachments {
+			msg.attachmentIDs = msg.attachmentIDs[1:]
+			total--
+		}
+		if hadAttachments && msg.text == "" && len(msg.attachmentIDs) == 0 {
+			c.removeMessageLocked(msg.threadID, msg.id)
+		}
+		if total <= maxCachedAttachments {
+			return
+		}
+	}
+}
+
+func (c *messageCache) restoreSnapshotLocked(snapshot cacheSnapshot) {
+	c.selfID = snapshot.userID
+	c.contacts = make(map[int64]string, len(snapshot.contacts))
+	for id, name := range snapshot.contacts {
+		c.contacts[id] = name
+	}
+	c.threads = make(map[int64]*cachedThread, len(snapshot.threads))
+	for id, thread := range snapshot.threads {
+		cloned := thread
+		c.threads[id] = &cloned
+	}
+	c.threadAliases = make(map[int64]int64, len(snapshot.aliases))
+	c.hybridThreadAliases = make(map[int64]int64)
+	for id, alias := range snapshot.aliases {
+		c.threadAliases[id] = alias.threadID
+		if alias.hybrid {
+			c.hybridThreadAliases[id] = alias.threadID
+		}
+	}
+	c.messagesByThread = make(map[int64]map[string]*cachedMessage)
+	orderedMessages := make([]cachedMessage, 0, len(snapshot.messages))
+	for _, msg := range snapshot.messages {
+		orderedMessages = append(orderedMessages, msg)
+	}
+	sort.Slice(orderedMessages, func(i, j int) bool {
+		if orderedMessages[i].sequence != orderedMessages[j].sequence {
+			return orderedMessages[i].sequence < orderedMessages[j].sequence
+		}
+		if orderedMessages[i].threadID != orderedMessages[j].threadID {
+			return orderedMessages[i].threadID < orderedMessages[j].threadID
+		}
+		return orderedMessages[i].id < orderedMessages[j].id
+	})
+	var maxSequence uint64
+	for _, msg := range orderedMessages {
+		cloned := msg
+		cloned.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
+		if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
+			cloned.attachmentIDs = make([]string, 0)
+		}
+		if c.messagesByThread[cloned.threadID] == nil {
+			c.messagesByThread[cloned.threadID] = make(map[string]*cachedMessage)
+		}
+		c.messagesByThread[cloned.threadID][cloned.id] = &cloned
+		if cloned.sequence > maxSequence {
+			maxSequence = cloned.sequence
+		}
+	}
+	for threadID := range c.messagesByThread {
+		c.boundMessagesLocked(threadID)
+	}
+	c.boundRestoredRegularAttachmentIDsLocked()
+	c.messageThreads = make(map[string]int64)
+	c.offlineMessages = make(map[string]messageRef)
+	for _, restored := range orderedMessages {
+		msg := c.messagesByThread[restored.threadID][restored.id]
+		if msg == nil {
+			continue
+		}
+		c.messageThreads[msg.id] = msg.threadID
+		if msg.offlineID != "" {
+			c.offlineMessages[msg.offlineID] = messageRef{threadID: msg.threadID, id: msg.id}
+		}
+	}
+	c.participantNicknames = make(map[cachedParticipantNicknameKey]string, len(snapshot.nicknames))
+	c.participantNicknameOrder = nil
+	orderedNicknames := make([]cachedParticipantNicknameKey, 0, len(snapshot.nicknames))
+	for key := range snapshot.nicknames {
+		orderedNicknames = append(orderedNicknames, key)
+	}
+	sort.Slice(orderedNicknames, func(i, j int) bool {
+		a, b := snapshot.nicknames[orderedNicknames[i]], snapshot.nicknames[orderedNicknames[j]]
+		if a.position != b.position {
+			return a.position < b.position
+		}
+		if orderedNicknames[i].threadID != orderedNicknames[j].threadID {
+			return orderedNicknames[i].threadID < orderedNicknames[j].threadID
+		}
+		return orderedNicknames[i].contactID < orderedNicknames[j].contactID
+	})
+	for _, key := range orderedNicknames {
+		nickname := snapshot.nicknames[key]
+		c.participantNicknames[key] = nickname.nickname
+		c.participantNicknameOrder = append(c.participantNicknameOrder, key)
+	}
+	c.boundParticipantNicknamesLocked()
+	c.encryptedAttachments = make(map[encryptedAttachmentKey]cachedEncryptedAttachment, len(snapshot.attachments))
+	c.encryptedAttachmentOrder = nil
+	orderedAttachments := make([]encryptedAttachmentKey, 0, len(snapshot.attachments))
+	for key := range snapshot.attachments {
+		orderedAttachments = append(orderedAttachments, key)
+	}
+	sort.Slice(orderedAttachments, func(i, j int) bool {
+		a, b := snapshot.attachments[orderedAttachments[i]], snapshot.attachments[orderedAttachments[j]]
+		if a.position != b.position {
+			return a.position < b.position
+		}
+		if orderedAttachments[i].threadID != orderedAttachments[j].threadID {
+			return orderedAttachments[i].threadID < orderedAttachments[j].threadID
+		}
+		return orderedAttachments[i].messageID < orderedAttachments[j].messageID
+	})
+	for _, key := range orderedAttachments {
+		attachment := snapshot.attachments[key].cachedEncryptedAttachment
+		attachment.integral = append([]byte(nil), attachment.integral...)
+		c.encryptedAttachments[key] = attachment
+		c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder, key)
+	}
+	c.boundEncryptedAttachmentsLocked()
+	c.boundThreadsLocked()
+	c.sequence = snapshot.sequence
+	if c.sequence < maxSequence {
+		c.sequence = maxSequence
+	}
+}
+
+func (c *messageCache) warnCache() {
+	c.warnOnce.Do(func() {
+		log.Print("m-tui: local message cache unavailable; continuing in memory")
+	})
+}
+
+func (c *messageCache) openStore(userID int64) {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	store, err := openCacheStore(userID)
+	if err != nil {
+		c.warnCache()
+		return
+	}
+	snapshot, err := store.load()
+	if err != nil {
+		_ = store.Close()
+		c.warnCache()
+		return
+	}
+	c.mu.Lock()
+	c.restoreSnapshotLocked(snapshot)
+	c.mu.Unlock()
+	c.store = store
+}
+
+func (c *messageCache) flushLocked() {
+	if c.store == nil {
+		return
+	}
+	snapshot := c.snapshot()
+	if err := c.store.apply(snapshot); err != nil {
+		c.warnCache()
+	}
+}
+
+func (c *messageCache) flush() {
+	if c == nil {
+		return
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	c.flushLocked()
+}
+
+func (c *messageCache) closeStore() {
+	if c == nil {
+		return
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if c.store == nil {
+		return
+	}
+	c.flushLocked()
+	if err := c.store.Close(); err != nil {
+		c.warnCache()
+	}
+	c.store = nil
+}
+
+func makeCachedEncryptedAttachment(ref *mediaRef) (cachedEncryptedAttachment, bool) {
+	if ref == nil || ref.integral == nil || ref.mediaType == "" || ref.advertisedSize > uint64(maxMediaSize) {
+		return cachedEncryptedAttachment{}, false
+	}
+	integral, err := proto.Marshal(ref.integral)
+	if err != nil || len(integral) == 0 {
+		return cachedEncryptedAttachment{}, false
+	}
+	return cachedEncryptedAttachment{
+		name: ref.Name, image: ref.Image, mediaType: ref.mediaType,
+		advertisedSize: ref.advertisedSize, integral: integral,
+	}, true
+}
+
+func (c *messageCache) restoreEncryptedAttachments(ec *encryptedClient) {
+	if c == nil || ec == nil {
+		return
+	}
+	c.mu.RLock()
+	keys := append([]encryptedAttachmentKey(nil), c.encryptedAttachmentOrder...)
+	attachments := make(map[encryptedAttachmentKey]cachedEncryptedAttachment, len(c.encryptedAttachments))
+	for key, attachment := range c.encryptedAttachments {
+		attachment.integral = append([]byte(nil), attachment.integral...)
+		attachments[key] = attachment
+	}
+	c.mu.RUnlock()
+	for _, key := range keys {
+		attachment, ok := attachments[key]
+		if !ok {
+			continue
+		}
+		integral := &waMediaTransport.WAMediaTransport_Integral{}
+		if proto.Unmarshal(attachment.integral, integral) != nil {
+			continue
+		}
+		ec.storeEncryptedAttachment(key.threadID, key.messageID, &mediaRef{
+			Name: attachment.name, Image: attachment.image, integral: integral,
+			mediaType: attachment.mediaType, advertisedSize: attachment.advertisedSize,
+		})
+	}
+}

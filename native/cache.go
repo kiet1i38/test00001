@@ -71,7 +71,10 @@ type threadSnapshot struct {
 }
 
 type messageCache struct {
-	mu sync.RWMutex
+	mu        sync.RWMutex
+	persistMu sync.Mutex
+	store     *cacheStore
+	warnOnce  sync.Once
 
 	selfID                   int64
 	contacts                 map[int64]string
@@ -85,6 +88,8 @@ type messageCache struct {
 	attachmentOrder          []cachedRegularAttachmentKey
 	participantNicknames     map[cachedParticipantNicknameKey]string
 	participantNicknameOrder []cachedParticipantNicknameKey
+	encryptedAttachments     map[encryptedAttachmentKey]cachedEncryptedAttachment
+	encryptedAttachmentOrder []encryptedAttachmentKey
 	sequence                 uint64
 	now                      func() time.Time
 }
@@ -100,11 +105,20 @@ func newMessageCache() *messageCache {
 		hybridThreadAliases:  make(map[int64]int64),
 		attachmentsByID:      make(map[cachedRegularAttachmentKey]regularAttachment),
 		participantNicknames: make(map[cachedParticipantNicknameKey]string),
+		encryptedAttachments: make(map[encryptedAttachmentKey]cachedEncryptedAttachment),
 		now:                  time.Now,
 	}
 }
 
 func (c *messageCache) reset(selfID int64) {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if c.store != nil {
+		c.flushLocked()
+		_ = c.store.Close()
+		c.store = nil
+	}
+	c.warnOnce = sync.Once{}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.selfID = selfID
@@ -119,6 +133,8 @@ func (c *messageCache) reset(selfID int64) {
 	c.attachmentOrder = nil
 	c.participantNicknames = make(map[cachedParticipantNicknameKey]string)
 	c.participantNicknameOrder = nil
+	c.encryptedAttachments = make(map[encryptedAttachmentKey]cachedEncryptedAttachment)
+	c.encryptedAttachmentOrder = nil
 	c.sequence = 0
 }
 
@@ -192,7 +208,6 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	attachmentsByMessage := make(map[messageRef][]regularAttachment)
 	for _, attachment := range regularAttachments(tbl) {
@@ -356,6 +371,8 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 		deleteThreadIfInactive(del.ThreadKey)
 	}
 	c.boundThreadsLocked()
+	c.mu.Unlock()
+	c.flush()
 }
 
 func (c *messageCache) putContactLocked(id int64, name string) {
@@ -489,6 +506,7 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 		return
 	}
 	c.migrateParticipantNicknamesLocked(oldID, newID)
+	c.migrateEncryptedAttachmentsLocked(oldID, newID)
 	if thread := c.threads[oldID]; thread != nil {
 		delete(c.threads, oldID)
 		thread.id = newID
@@ -533,7 +551,94 @@ func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlin
 	}
 }
 
-func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text string, timestamp int64) {
+func (c *messageCache) compactEncryptedAttachmentOrderLocked() {
+	order := c.encryptedAttachmentOrder[:0]
+	seen := make(map[encryptedAttachmentKey]struct{}, len(order))
+	for _, key := range c.encryptedAttachmentOrder {
+		if _, exists := c.encryptedAttachments[key]; !exists {
+			continue
+		}
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		order = append(order, key)
+	}
+	c.encryptedAttachmentOrder = order
+}
+
+func (c *messageCache) boundEncryptedAttachmentsLocked() {
+	for len(c.encryptedAttachments) > maxEncryptedAttachments && len(c.encryptedAttachmentOrder) > 0 {
+		oldest := c.encryptedAttachmentOrder[0]
+		c.encryptedAttachmentOrder = c.encryptedAttachmentOrder[1:]
+		delete(c.encryptedAttachments, oldest)
+	}
+}
+
+func (c *messageCache) putEncryptedAttachmentLocked(threadID int64, messageID string, attachment cachedEncryptedAttachment) {
+	if threadID <= 0 || messageID == "" {
+		return
+	}
+	key := encryptedAttachmentKey{threadID: threadID, messageID: messageID}
+	if c.encryptedAttachments == nil {
+		c.encryptedAttachments = make(map[encryptedAttachmentKey]cachedEncryptedAttachment)
+	}
+	if _, exists := c.encryptedAttachments[key]; !exists {
+		c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder, key)
+	}
+	attachment.integral = append([]byte(nil), attachment.integral...)
+	c.encryptedAttachments[key] = attachment
+	c.boundEncryptedAttachmentsLocked()
+}
+
+func (c *messageCache) deleteEncryptedAttachmentLocked(key encryptedAttachmentKey) {
+	delete(c.encryptedAttachments, key)
+	for i := 0; i < len(c.encryptedAttachmentOrder); i++ {
+		if c.encryptedAttachmentOrder[i] == key {
+			c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder[:i], c.encryptedAttachmentOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
+func (c *messageCache) rekeyEncryptedAttachmentLocked(threadID int64, oldID, newID string) {
+	if oldID == newID {
+		return
+	}
+	oldKey := encryptedAttachmentKey{threadID: threadID, messageID: oldID}
+	attachment, ok := c.encryptedAttachments[oldKey]
+	if !ok {
+		return
+	}
+	newKey := encryptedAttachmentKey{threadID: threadID, messageID: newID}
+	c.deleteEncryptedAttachmentLocked(oldKey)
+	if _, exists := c.encryptedAttachments[newKey]; !exists {
+		c.encryptedAttachments[newKey] = attachment
+		c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder, newKey)
+	}
+}
+
+func (c *messageCache) migrateEncryptedAttachmentsLocked(oldID, newID int64) {
+	for key, attachment := range c.encryptedAttachments {
+		if key.threadID != oldID {
+			continue
+		}
+		delete(c.encryptedAttachments, key)
+		migrated := encryptedAttachmentKey{threadID: newID, messageID: key.messageID}
+		if _, exists := c.encryptedAttachments[migrated]; !exists {
+			c.encryptedAttachments[migrated] = attachment
+		}
+	}
+	for i, key := range c.encryptedAttachmentOrder {
+		if key.threadID == oldID {
+			c.encryptedAttachmentOrder[i].threadID = newID
+		}
+	}
+	c.compactEncryptedAttachmentOrderLocked()
+	c.boundEncryptedAttachmentsLocked()
+}
+
+func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text string, timestamp int64, media ...*mediaRef) {
 	if threadID <= 0 || text == "" {
 		return
 	}
@@ -541,9 +646,14 @@ func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text st
 		digest := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%d\x00%d\x00%s", threadID, senderID, timestamp, text)))
 		id = fmt.Sprintf("encrypted-%x", digest)
 	}
+	var attachment cachedEncryptedAttachment
+	hasAttachment := false
+	if len(media) > 0 {
+		attachment, hasAttachment = makeCachedEncryptedAttachment(media[0])
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if thread := c.threads[threadID]; thread != nil && !thread.encrypted {
+		c.mu.Unlock()
 		return
 	}
 	if timestamp <= 0 {
@@ -566,7 +676,12 @@ func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text st
 	if !rekeyed {
 		c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, true, false)
 	}
+	if hasAttachment {
+		c.putEncryptedAttachmentLocked(threadID, id, attachment)
+	}
 	c.boundThreadsLocked()
+	c.mu.Unlock()
+	c.flush()
 }
 
 func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string, timestamp int64) bool {
@@ -604,6 +719,7 @@ func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string
 	if candidate.offlineID != "" {
 		delete(c.offlineMessages, candidate.offlineID)
 	}
+	c.rekeyEncryptedAttachmentLocked(threadID, candidate.id, id)
 	candidate.id = id
 	candidate.offlineID = ""
 	candidate.local = false
@@ -760,9 +876,9 @@ func (c *messageCache) regularAttachment(threadID int64, attachmentID string) (r
 
 func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, timestamp int64, local bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	thread := c.threads[threadID]
 	if thread == nil {
+		c.mu.Unlock()
 		return
 	}
 	c.putMessageLocked(threadID, id, offlineID, c.selfID, text, timestamp, timestamp, 0, true, local, false, false)
@@ -771,6 +887,8 @@ func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, t
 		thread.snippetSender = c.selfID
 		thread.activity = timestamp
 	}
+	c.mu.Unlock()
+	c.flush()
 }
 
 func (c *messageCache) replaceOptimisticLocked(offlineID, newID string) {
@@ -794,6 +912,7 @@ func (c *messageCache) replaceOptimisticLocked(offlineID, newID string) {
 	}
 	delete(messages, ref.id)
 	delete(c.messageThreads, ref.id)
+	c.rekeyEncryptedAttachmentLocked(ref.threadID, ref.id, newID)
 	old.id = newID
 	old.local = false
 	for _, attachmentID := range old.attachmentIDs {
@@ -814,6 +933,7 @@ func (c *messageCache) removeMessageLocked(threadID int64, id string) {
 	if msg == nil {
 		return
 	}
+	c.deleteEncryptedAttachmentLocked(encryptedAttachmentKey{threadID: threadID, messageID: id})
 	for _, attachmentID := range msg.attachmentIDs {
 		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
 	}
@@ -842,12 +962,16 @@ func (c *messageCache) deleteThreadLocked(lightspeedID int64) {
 		}
 		delete(c.messagesByThread, threadID)
 	}
+	for key, mappedID := range c.threadAliases {
+		if key == id || key == lightspeedID || mappedID == id || mappedID == lightspeedID {
+			delete(c.threadAliases, key)
+		}
+	}
 	for key, mappedID := range c.hybridThreadAliases {
 		if key == id || key == lightspeedID || mappedID == id || mappedID == lightspeedID {
 			delete(c.hybridThreadAliases, key)
 		}
 	}
-	delete(c.threadAliases, lightspeedID)
 }
 
 func messageLess(a, b *cachedMessage) bool {
@@ -1048,10 +1172,16 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 			})
 			emittedAttachment = true
 		}
-		if !emittedAttachment && (len(msg.attachmentIDs) == 0 || msg.text != "") {
-			pending = append(pending, pendingMessage{
-				item: message{Sender: sender, Text: msg.text}, messageID: msg.id,
-			})
+		if !emittedAttachment {
+			text := msg.text
+			if text == "" && len(msg.attachmentIDs) > 0 {
+				text = "Shared an attachment"
+			}
+			if text != "" || len(msg.attachmentIDs) == 0 {
+				pending = append(pending, pendingMessage{
+					item: message{Sender: sender, Text: text}, messageID: msg.id,
+				})
+			}
 		}
 	}
 	c.mu.RUnlock()

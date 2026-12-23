@@ -35,11 +35,12 @@ type encryptedAttachmentKey struct {
 }
 
 type encryptedClient struct {
-	client      *whatsmeow.Client
-	deviceStore *sqlstore.Container
-	onMessage   func(threadID, senderID int64, messageID, text string, timestampMS int64)
-	cancel      context.CancelFunc
-	runCtx      context.Context
+	client             *whatsmeow.Client
+	deviceStore        *sqlstore.Container
+	onMessage          func(threadID, senderID int64, messageID, text string, timestampMS int64)
+	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef)
+	cancel             context.CancelFunc
+	runCtx             context.Context
 
 	lifecycleMu sync.RWMutex
 	closed      bool
@@ -61,6 +62,16 @@ func openEncrypted(
 	client *messagix.Client,
 	userID int64,
 	onMessage func(threadID, senderID int64, messageID, text string, timestampMS int64),
+) (*encryptedClient, error) {
+	return openEncryptedWithMedia(ctx, client, userID, onMessage, nil)
+}
+
+func openEncryptedWithMedia(
+	ctx context.Context,
+	client *messagix.Client,
+	userID int64,
+	onMessage func(threadID, senderID int64, messageID, text string, timestampMS int64),
+	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef),
 ) (result *encryptedClient, retErr error) {
 	if ctx == nil {
 		return nil, errors.New("open encrypted client with nil context")
@@ -71,7 +82,7 @@ func openEncrypted(
 	if userID <= 0 {
 		return nil, errors.New("invalid encrypted account ID")
 	}
-	if onMessage == nil {
+	if onMessage == nil && onMessageWithMedia == nil {
 		return nil, errors.New("open encrypted client with nil message callback")
 	}
 	if err := ctx.Err(); err != nil {
@@ -124,15 +135,16 @@ func openEncrypted(
 	}()
 
 	result = &encryptedClient{
-		client:          waClient,
-		deviceStore:     deviceStore,
-		onMessage:       onMessage,
-		cancel:          cancel,
-		runCtx:          runCtx,
-		threads:         make(map[int64]waTypes.JID),
-		groupSettings:   make(map[int64]bool),
-		threadConflicts: make(map[int64]struct{}),
-		attachments:     make(map[encryptedAttachmentKey]*mediaRef),
+		client:             waClient,
+		deviceStore:        deviceStore,
+		onMessage:          onMessage,
+		onMessageWithMedia: onMessageWithMedia,
+		cancel:             cancel,
+		runCtx:             runCtx,
+		threads:            make(map[int64]waTypes.JID),
+		groupSettings:      make(map[int64]bool),
+		threadConflicts:    make(map[int64]struct{}),
+		attachments:        make(map[encryptedAttachmentKey]*mediaRef),
 	}
 	waClient.AddEventHandler(result.handleEvent)
 	stopBootstrapCancel := context.AfterFunc(ctx, cancel)
@@ -517,8 +529,19 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 	if !ok || evt == nil || ec == nil {
 		return
 	}
-	converted, err := ec.acceptEvent(evt)
-	if err != nil || ec.isClosed() || ec.onMessage == nil {
+	converted, media, err := ec.acceptEvent(evt)
+	if err != nil || ec.isClosed() || (ec.onMessage == nil && ec.onMessageWithMedia == nil) {
+		return
+	}
+	if ec.onMessageWithMedia != nil {
+		ec.onMessageWithMedia(
+			converted.threadID,
+			converted.senderID,
+			converted.messageID,
+			converted.text,
+			converted.timestampMS,
+			media,
+		)
 		return
 	}
 	ec.onMessage(
@@ -530,21 +553,21 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 	)
 }
 
-func (ec *encryptedClient) acceptEvent(evt *events.FBMessage) (encryptedIncomingMessage, error) {
+func (ec *encryptedClient) acceptEvent(evt *events.FBMessage) (encryptedIncomingMessage, *mediaRef, error) {
 	done, err := ec.beginEvent()
 	if err != nil {
-		return encryptedIncomingMessage{}, err
+		return encryptedIncomingMessage{}, nil, err
 	}
 	defer done()
 	converted, media, err := convertEncryptedIncomingMessage(evt)
 	if err != nil {
-		return encryptedIncomingMessage{}, err
+		return encryptedIncomingMessage{}, nil, err
 	}
 	ec.rememberEncryptedThread(evt.Info.Chat)
 	if media != nil {
 		ec.storeEncryptedAttachment(converted.threadID, converted.messageID, media)
 	}
-	return converted, nil
+	return converted, media, nil
 }
 
 func (ec *encryptedClient) rememberEncryptedThread(chat waTypes.JID) {

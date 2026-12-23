@@ -314,35 +314,41 @@ func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *eve
 	if pending == nil {
 		return nil
 	}
+	key := encryptedAttachmentKey{threadID: pending.threadID, messageID: pending.messageID}
+	decoder.attachmentsMu.RLock()
+	ref := decoder.attachments[key]
+	decoder.attachmentsMu.RUnlock()
 	if a == nil || a.cache == nil || !a.cache.putEncryptedHistoryMessage(
 		pending.threadID,
 		pending.senderID,
 		pending.messageID,
 		pending.text,
 		pending.timestampMS,
+		ref,
 	) {
 		return nil
 	}
 
 	encrypted.rememberEncryptedThread(evt.Info.Chat)
-	key := encryptedAttachmentKey{threadID: pending.threadID, messageID: pending.messageID}
-	decoder.attachmentsMu.RLock()
-	ref := decoder.attachments[key]
-	decoder.attachmentsMu.RUnlock()
 	if ref != nil {
 		encrypted.storeEncryptedAttachment(key.threadID, key.messageID, ref)
 	}
 	return nil
 }
 
-func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, text string, timestamp int64) bool {
+func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, text string, timestamp int64, media ...*mediaRef) bool {
 	if c == nil || threadID <= 0 || senderID <= 0 || id == "" || text == "" {
 		return false
 	}
+	var attachment cachedEncryptedAttachment
+	hasAttachment := false
+	if len(media) > 0 {
+		attachment, hasAttachment = makeCachedEncryptedAttachment(media[0])
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	thread := c.threads[threadID]
 	if thread == nil || !thread.encrypted || c.messagesByThread[threadID][id] != nil {
+		c.mu.Unlock()
 		return false
 	}
 	if timestamp <= 0 {
@@ -350,11 +356,16 @@ func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, 
 	}
 	fromMe := c.selfID != 0 && senderID == c.selfID
 	c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, false, false)
+	if hasAttachment {
+		c.putEncryptedAttachmentLocked(threadID, id, attachment)
+	}
 	if timestamp > thread.activity {
 		thread.activity = timestamp
 		thread.snippet = text
 		thread.snippetSender = senderID
 	}
 	c.boundThreadsLocked()
+	c.mu.Unlock()
+	c.flush()
 	return true
 }
