@@ -89,6 +89,14 @@ Clicking a message selects it. Typing a printable character while the message ar
 
 Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. Regular-chat unsend removes the message from the local cache.
 
+### Loading older messages
+
+Older messages load only on explicit user action, never automatically when a chat opens. Scroll the mouse wheel up, press PageUp or Home while the message view is already at the top, or press Up when the oldest message is selected (or in an empty chat with the message view focused). One request runs at a time per chat; after each request finishes, a new scroll or key press is needed before another starts.
+
+A status row above the message list shows `Loading older messages…` while a request runs, `Start of conversation` when no older messages remain, or a short error with `scroll up to retry`. An empty chat shows `Scroll up to load messages`. When older messages are prepended, the message that was at the top stays at the same screen row, and the current selection and composer draft are preserved.
+
+For encrypted chats, the first history request may ask for your 6-digit Messenger PIN. This is needed once on this computer to register the device for encrypted history. The PIN dialog masks the input, accepts digits only, and never logs, stores, or displays the PIN. One Enter sends exactly one restore attempt; the PIN is never resent automatically. If the PIN is wrong, the dialog shows the attempts remaining. If no attempts remain, the account must be fixed in Messenger before history can load here.
+
 ### Inline media
 
 Photos and videos appear directly in the message list. Images are rendered with the best available terminal graphics protocol (kitty/TGP on Ghostty, sixel where supported, coloured half-blocks otherwise). Videos and animated GIFs show a poster frame with a `▶ video m:ss, press o to play` hint.

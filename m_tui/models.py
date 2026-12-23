@@ -49,6 +49,24 @@ class Message:
     attachment_size: int = 0
 
 
+@dataclass
+class HistoryResult:
+    """Result of a load_history request."""
+
+    status: str  # "loaded" | "end" | "pin_required" | "restore_pending" | "unavailable"
+    added: int = 0
+    reason: str = ""
+
+
+@dataclass
+class RestoreResult:
+    """Result of a restore_history request."""
+
+    status: str  # "done" | "already_done" | "wrong_pin" | "locked" | "invalid_pin" | "unavailable"
+    attempts_remaining: int | None = None
+    reason: str = ""
+
+
 class BackendError(Exception):
     """Base class for backend failures with messages safe to show the user."""
 
@@ -98,6 +116,14 @@ class Backend(Protocol):
 
     async def download(self, thread_id: str, attachment_id: str, path: str) -> None:
         """Download an attachment from a conversation to a local file."""
+        ...
+
+    async def load_history(self, thread_id: str) -> HistoryResult:
+        """Load one page of older messages for a conversation."""
+        ...
+
+    async def restore_history(self, pin: str | None = None) -> RestoreResult:
+        """Restore encrypted history enrollment, optionally with a PIN."""
         ...
 
     async def close(self) -> None:

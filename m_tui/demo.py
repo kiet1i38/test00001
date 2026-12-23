@@ -10,7 +10,16 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import BackendClosedError, BackendError, Conversation, Message, Reaction, ReplyTo
+from .models import (
+    BackendClosedError,
+    BackendError,
+    Conversation,
+    HistoryResult,
+    Message,
+    Reaction,
+    ReplyTo,
+    RestoreResult,
+)
 
 YOU = "You"
 
@@ -143,10 +152,13 @@ def _sniff_image(data: bytes) -> str | None:
 class _Thread:
     conversation: Conversation
     messages: list[Message] = field(default_factory=list)
+    older_pages: list[list[Message]] = field(default_factory=list)
     attachments: dict[str, bytes] = field(default_factory=dict)
     reactions: dict[str, dict[str, str]] = field(default_factory=dict)
     _attachment_counter: int = 0
     _message_counter: int = 0
+    history_page: int = 0
+    pin_required: bool = False
 
     def next_attachment_id(self) -> str:
         self._attachment_counter += 1
@@ -158,7 +170,7 @@ class _Thread:
 
 
 def _seed_threads() -> dict[str, _Thread]:
-    seeds: list[tuple[Conversation, list[tuple[str, str]]]] = [
+    seeds: list[tuple[Conversation, list[tuple[str, str]], list[list[tuple[str, str]]]]] = [
         (
             Conversation("alice", "Alice Nguyen", "See you at 5 then!"),
             [
@@ -167,6 +179,19 @@ def _seed_threads() -> dict[str, _Thread]:
                 ("Alice Nguyen", "Perfect. That new place on 5th?"),
                 (YOU, "Yep, I'll book a table for two."),
                 ("Alice Nguyen", "See you at 5 then!"),
+            ],
+            [
+                [
+                    ("Alice Nguyen", "Long time no chat! How have you been?"),
+                    (YOU, "Been good! Work is keeping me busy."),
+                    ("Alice Nguyen", "Same here. We should catch up properly soon."),
+                ],
+                [
+                    ("Alice Nguyen", "Do you remember that trip we planned?"),
+                    (YOU, "Of course! We never actually booked it though."),
+                    ("Alice Nguyen", "We should fix that this year."),
+                    (YOU, "Agreed. Let's pick a weekend next month."),
+                ],
             ],
         ),
         (
@@ -177,6 +202,18 @@ def _seed_threads() -> dict[str, _Thread]:
                 ("Bob Martins", "Right? Tests are green across the board."),
                 (YOU, "Then let's tag the release tomorrow morning."),
                 ("Bob Martins", "Shipping Friday, then we celebrate."),
+            ],
+            [
+                [
+                    ("Bob Martins", "Hey, got a minute to review my PR?"),
+                    (YOU, "Sure, send it over."),
+                    ("Bob Martins", "Thanks! It's the refactor we talked about."),
+                ],
+                [
+                    (YOU, "Left some comments on the PR."),
+                    ("Bob Martins", "Addressed them all, PTAL."),
+                    (YOU, "LGTM. Merging now."),
+                ],
             ],
         ),
         (
@@ -189,14 +226,44 @@ def _seed_threads() -> dict[str, _Thread]:
                 (YOU, "I'll be there around 6."),
                 ("Mom", "Dinner at mine on Sunday"),
             ],
+            [
+                [
+                    ("Mom", "How was your week?"),
+                    (YOU, "Busy but good. How about you?"),
+                    ("Dad", "Same old, same old."),
+                ],
+                [
+                    ("Sis", "I found some old photo albums!"),
+                    ("Mom", "Bring them on Sunday, we'll look through them."),
+                    (YOU, "That sounds fun. I'll bring snacks."),
+                ],
+            ],
         ),
         (
-            Conversation("design", "Design crew", "Marta: new mockups are up"),
+            Conversation("design", "Design crew", "Marta: new mockups are up", encrypted=True),
             [
                 ("Marta", "new mockups are up in the shared folder"),
                 ("Jonas", "The onboarding flow looks so much cleaner now."),
                 (YOU, "Agreed. Left two comments on the settings screen."),
                 ("Marta", "Addressed them, take another look when you can."),
+            ],
+            [
+                [
+                    ("Marta", "Welcome to the design crew channel!"),
+                    ("Jonas", "Excited to work with everyone here."),
+                    (YOU, "Same! Looking forward to it."),
+                ],
+                [
+                    ("Marta", "First project: redesign the settings page."),
+                    ("Jonas", "I'll start on the wireframes."),
+                    (YOU, "I can help with the content audit."),
+                    ("Marta", "Perfect. Let's sync on Thursday."),
+                ],
+                [
+                    ("Jonas", "Wireframes are ready for review."),
+                    ("Marta", "Taking a look now."),
+                    (YOU, "Left initial thoughts in the doc."),
+                ],
             ],
         ),
         (
@@ -206,11 +273,22 @@ def _seed_threads() -> dict[str, _Thread]:
                 (YOU, "Anytime. Same time next week?"),
                 ("Dave K", "Works for me. I'll bring coffee."),
             ],
+            [],
+        ),
+        (
+            Conversation("empty", "Empty Chat", "No messages yet"),
+            [],
+            [
+                [
+                    ("Sam", "Hi! This is the first message in this chat."),
+                    (YOU, "Hello! Great to be here."),
+                ],
+            ],
         ),
     ]
     threads: dict[str, _Thread] = {}
-    for conversation, messages in seeds:
-        threads[conversation.id] = _Thread(
+    for conversation, messages, older_pages in seeds:
+        thread = _Thread(
             conversation=conversation,
             messages=[
                 Message(
@@ -221,7 +299,21 @@ def _seed_threads() -> dict[str, _Thread]:
                 )
                 for position, (sender, text) in enumerate(messages, start=1)
             ],
+            older_pages=[
+                [
+                    Message(
+                        sender=sender,
+                        text=text,
+                        id=f"{conversation.id}-old-{page_idx}-{position}",
+                        from_me=sender == YOU,
+                    )
+                    for position, (sender, text) in enumerate(page, start=1)
+                ]
+                for page_idx, page in enumerate(older_pages, start=1)
+            ],
+            pin_required=conversation.encrypted,
         )
+        threads[conversation.id] = thread
 
     # Add demo media to the design thread: a realistic photo, a short MP4
     # (when ffmpeg is available), and an animated GIF. Generated lazily so
@@ -280,11 +372,16 @@ def _seed_threads() -> dict[str, _Thread]:
 class DemoBackend:
     """In-memory backend serving seeded chats; outgoing messages get sender 'You'."""
 
+    DEMO_PIN = "123456"
+    MAX_PIN_ATTEMPTS = 3
+
     def __init__(self) -> None:
         self._threads: dict[str, _Thread] = _seed_threads()
         self._started = False
         self._closed = False
         self._total_attachment_bytes = 0
+        self._restore_attempts = 0
+        self._history_pin_verified = False
 
     def _ensure_running(self) -> None:
         if self._closed or not self._started:
@@ -486,6 +583,34 @@ class DemoBackend:
             os.write(fd, data)
         finally:
             os.close(fd)
+
+    async def load_history(self, thread_id: str) -> HistoryResult:
+        self._ensure_running()
+        thread = self._threads.get(thread_id)
+        if thread is None:
+            raise KeyError(f"unknown conversation: {thread_id!r}")
+        if thread.pin_required and not self._history_pin_verified:
+            return HistoryResult(status="pin_required")
+        if thread.history_page >= len(thread.older_pages):
+            return HistoryResult(status="end")
+        page = thread.older_pages[thread.history_page]
+        thread.history_page += 1
+        thread.messages = list(page) + thread.messages
+        return HistoryResult(status="loaded", added=len(page))
+
+    async def restore_history(self, pin: str | None = None) -> RestoreResult:
+        self._ensure_running()
+        if pin is None:
+            # Resume a pending setup; the demo has nothing pending.
+            return RestoreResult(status="done")
+        if pin != self.DEMO_PIN:
+            self._restore_attempts += 1
+            remaining = max(0, self.MAX_PIN_ATTEMPTS - self._restore_attempts)
+            if remaining == 0:
+                return RestoreResult(status="locked", attempts_remaining=0)
+            return RestoreResult(status="wrong_pin", attempts_remaining=remaining)
+        self._history_pin_verified = True
+        return RestoreResult(status="done")
 
     async def close(self) -> None:
         self._closed = True

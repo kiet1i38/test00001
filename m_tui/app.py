@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from textual.widgets import Input, Label, ListItem, ListView, Static
 from textual_image.widget import Image as _StockImageWidget
 from PIL import Image as PILImage
 
-from .actions import ConfirmUnsendDialog, EmojiPicker, TransferDialog
+from .actions import ConfirmUnsendDialog, EmojiPicker, PinDialog, TransferDialog
 from .inline_video import InlineVideoController, InlineVideoWidget
 from .media import (
     MAX_AUTO_DOWNLOAD_BYTES,
@@ -43,7 +44,14 @@ from .media import (
     store_in_cache,
     write_mpv_input_conf,
 )
-from .models import Backend, Conversation, Message, ReplyTo
+from .models import (
+    Backend,
+    Conversation,
+    HistoryResult,
+    Message,
+    ReplyTo,
+    RestoreResult,
+)
 
 
 def _kitty_graphics_supported() -> bool:
@@ -529,6 +537,14 @@ class ConversationView(VerticalScroll):
 
     can_focus = True
 
+    # Minimum seconds between wheel events before one may trigger a history
+    # load.  Updated on every wheel event so a long spin yields one request.
+    HISTORY_WHEEL_THROTTLE = 0.4
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self._last_wheel_time = 0.0
+
     @property
     def is_pinned(self) -> bool:
         """True while the view follows the newest message."""
@@ -542,6 +558,72 @@ class ConversationView(VerticalScroll):
     async def _on_click(self, event: events.Click) -> None:
         if event.widget is self:
             self.focus()
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Wheel up at the very top may trigger older-message loading.
+
+        Plain (non-async) method: Textual dispatches the handler of every
+        class in the MRO, so the base scroll behavior still runs.  Calling
+        super() here would scroll twice and can crash when the base handler
+        is not awaitable.
+        """
+        now = time.monotonic()
+        previous = self._last_wheel_time
+        self._last_wheel_time = now
+        if now - previous > self.HISTORY_WHEEL_THROTTLE and self.scroll_offset.y <= 0:
+            handler = getattr(self.app, "_trigger_history_load", None)
+            if handler is not None:
+                handler()
+                return
+        # Any other wheel-up is the user scrolling: release the hold.
+        release = getattr(self.app, "_release_history_hold", None)
+        if release is not None:
+            release()
+
+    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Track wheel-down too: every wheel event resets the throttle."""
+        self._last_wheel_time = time.monotonic()
+        release = getattr(self.app, "_release_history_hold", None)
+        if release is not None:
+            release()
+
+    def _size_updated(
+        self,
+        size: Size,
+        virtual_size: Size,
+        container_size: Size,
+        layout: bool = True,
+    ) -> bool:
+        """Re-apply the history hold when virtual_size changes.
+
+        Photos loading above the viewport grow virtual_size without going
+        through _render_messages.  The apply runs synchronously after
+        super(): virtual_size and widget virtual_region are current here.
+        """
+        changed = super()._size_updated(size, virtual_size, container_size, layout)
+        if changed:
+            handler = getattr(self.app, "_on_history_layout_changed", None)
+            if handler is not None:
+                handler()
+        return changed
+
+    def watch_virtual_size(self, old_value: Size, new_value: Size) -> None:
+        """Synchronously shift scroll_y when content above the viewport grows.
+
+        Fires when virtual_size is set during layout, before the compositor
+        update and paint.  When a history hold is active, growth from
+        prepended messages or photos loading above shifts everything down;
+        adjusting scroll_y here keeps the held widget at the same screen row
+        in the same paint cycle, without waiting for a deferred callback.
+        The deferred _apply_history_hold still runs afterwards to fine-tune
+        using exact widget positions.
+        """
+        delta = new_value.height - old_value.height
+        if delta == 0:
+            return
+        handler = getattr(self.app, "_on_history_virtual_size_changed", None)
+        if handler is not None:
+            handler(delta)
 
 
 class ComposerInput(Input):
@@ -742,6 +824,12 @@ class MessengerApp(App[None]):
         height: 2; padding: 1 2 0 2; color: #e6f4f3; text-style: bold;
         overflow: hidden; text-overflow: ellipsis;
     }
+    #history-status {
+        height: auto; min-height: 0; max-height: 2; padding: 0 2;
+        color: #86aeb2; overflow: hidden; text-overflow: ellipsis;
+    }
+    #history-status.-loading { color: #5eead4; }
+    #history-status.-error { color: #fecdd3; }
     #conversation {
         height: 1fr; min-height: 0; margin: 0 1; padding: 1 1;
         background: #0a1b20; color: #d7e6e8; border: round #28545a;
@@ -905,6 +993,15 @@ class MessengerApp(App[None]):
         self._inline_pending_resize: tuple | None = None
         self._inline_missing_mpv_notified = False
 
+        # -- older-message history state -----------------------------------
+        self._history_loading: set[str] = set()
+        self._history_exhausted: set[str] = set()
+        self._history_error: dict[str, str] = {}
+        self._history_generation = 0
+        # thread_id -> (widget_key, row_offset_within_viewport)
+        self._history_hold: dict[str, tuple[tuple[str, str, int], int]] = {}
+        self._last_history_key_time = 0.0
+
     def compose(self) -> ComposeResult:
         inbox_heading = "INBOX (DEMO)" if self.demo else "INBOX"
         yield Horizontal(
@@ -920,6 +1017,7 @@ class MessengerApp(App[None]):
             ),
             Vertical(
                 Static(Text("No conversation open"), id="chat-title"),
+                Static(Text(""), id="history-status", markup=False),
                 ConversationView(id="conversation"),
                 Static(Text(""), id="reply-bar", markup=False),
                 ComposerInput(
@@ -1750,6 +1848,7 @@ class MessengerApp(App[None]):
                             best_y = widget_y
                             target_id = mid
                     break
+        self._release_history_hold()
         self._message_cursor_thread_id = self._selected_id
         self._message_cursor_id = target_id
         self._album_cursor[target_id] = 0
@@ -1785,7 +1884,13 @@ class MessengerApp(App[None]):
         if new_index >= len(message_ids):
             self._exit_message_selection()
             return
-        new_index = max(0, new_index)
+        if new_index < 0:
+            # Up at the oldest message triggers older-message loading.
+            if self._key_history_throttle_ok():
+                self._trigger_history_load()
+            return
+        # Selecting a different message releases the history hold.
+        self._release_history_hold()
         self._message_cursor_id = message_ids[new_index]
         # reset album cursor when moving to a different message.
         self._album_cursor[self._message_cursor_id] = 0
@@ -1831,6 +1936,7 @@ class MessengerApp(App[None]):
         if message_id not in self._selectable_message_ids():
             return
         self._save_draft()
+        self._release_history_hold()
         self._message_cursor_thread_id = self._selected_id
         self._message_cursor_id = message_id
         # Set the active album part to the clicked one.
@@ -1845,11 +1951,25 @@ class MessengerApp(App[None]):
             or not self.query_one("#conversation", ConversationView).has_focus
         ):
             return
+        view = self.query_one("#conversation", ConversationView)
+        # PageUp/Home at the top of the view trigger older-message loading.
+        if event.key in {"pageup", "home"} and view.scroll_offset.y <= 0:
+            event.stop()
+            event.prevent_default()
+            if self._key_history_throttle_ok():
+                self._trigger_history_load()
+            return
         if self._message_cursor_id is None:
             if event.key == "up":
                 event.stop()
                 event.prevent_default()
-                self._select_latest_message()
+                # Up in an empty chat (or with nothing selected) when the
+                # view is at the top triggers older-message loading.
+                if not self._current_messages and view.scroll_offset.y <= 0:
+                    if self._key_history_throttle_ok():
+                        self._trigger_history_load()
+                else:
+                    self._select_latest_message()
             elif event.key == "down":
                 # Down with nothing selected returns to the composer.
                 event.stop()
@@ -2475,6 +2595,7 @@ class MessengerApp(App[None]):
         self._current_messages = []
         self._clear_message_selection()
         self._rendered_cursor_id = None
+        self._update_history_status()
 
     def _render_loading(self) -> None:
         view = self._clear_conversation_view()
@@ -2483,6 +2604,7 @@ class MessengerApp(App[None]):
         self._current_messages = []
         self._clear_message_selection()
         self._rendered_cursor_id = None
+        self._update_history_status()
 
     def _render_messages(
         self,
@@ -2512,6 +2634,10 @@ class MessengerApp(App[None]):
             and messages == self._current_messages
             and cursor_id == self._rendered_cursor_id
         ):
+            # Even on an early return, a history hold must be re-applied:
+            # photos loading above change virtual_size without a render.
+            if thread_id in self._history_hold:
+                self.call_after_refresh(self._apply_history_hold, thread_id)
             return
         view = self.query_one("#conversation", ConversationView)
         scroll_offset = view.scroll_offset if preserve_scroll and same_thread else None
@@ -2554,6 +2680,13 @@ class MessengerApp(App[None]):
                 widget = self._message_widgets.pop(key)
                 widget.remove()
 
+            # Remove any non-message placeholder (e.g. "No messages yet.
+            # Say hello.") now that real messages exist in this thread.
+            if messages:
+                for child in list(view.children):
+                    if isinstance(child, Static) and not isinstance(child, MessageWidget):
+                        child.remove()
+
             previous_widget: MessageWidget | None = None
             for msg, key, album_idx, album_size in entries:
                 media_text, media_image, media_kind = self._media_display_for(msg)
@@ -2584,6 +2717,7 @@ class MessengerApp(App[None]):
         self._rendered_thread_id = thread_id
         self._rendered_cursor_id = cursor_id
         self._update_shortcuts()
+        self._update_history_status()
         if selection_lost:
             if view.has_focus or (self._selected_id is not None and self.focused is None):
                 self.call_after_refresh(self._restore_composer_focus, thread_id)
@@ -2592,6 +2726,11 @@ class MessengerApp(App[None]):
         elif was_at_bottom:
             # stay at bottom as pictures load and grow.
             self.call_after_refresh(self._scroll_to_end, thread_id)
+        elif thread_id in self._history_hold:
+            # A history hold is active: keep the held widget at its row
+            # instead of restoring the old offset (which would be wrong
+            # after prepending, and again after photos load above).
+            self.call_after_refresh(self._apply_history_hold, thread_id)
         else:
             self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
 
@@ -2673,6 +2812,7 @@ class MessengerApp(App[None]):
         view.mount(Static(Text("Could not load messages.", style="bold #fda4af")))
         view.mount(Static(Text(self._exception_text(exc))))
         view.mount(Static(Text("Press Ctrl+r to retry or Esc to go back.", style="#86aeb2")))
+        self._update_history_status()
 
     async def _refresh_conversations(self, *, manual: bool = False) -> bool:
         if self._shutting_down or self._modal_depth:
@@ -2821,6 +2961,402 @@ class MessengerApp(App[None]):
             tone="ok", priority=0 if preserve_scroll else 1,
         )
 
+    # -- older-message history ---------------------------------------------
+
+    # Minimum seconds between key-triggered history loads (auto-repeat guard).
+    HISTORY_KEY_THROTTLE = 0.4
+
+    def _update_history_status(self) -> None:
+        """Refresh the status row above the message list."""
+        if not self._ui_ready:
+            return
+        status = self.query_one("#history-status", Static)
+        thread_id = self._selected_id
+        if thread_id is None or self._rendered_thread_id != thread_id:
+            status.update(Text(""))
+            status.set_class(False, "-loading")
+            status.set_class(False, "-error")
+            return
+        if thread_id in self._history_loading:
+            status.update(Text("Loading older messages…", style="#5eead4"))
+            status.set_class(True, "-loading")
+            status.set_class(False, "-error")
+            return
+        status.set_class(False, "-loading")
+        if thread_id in self._history_exhausted:
+            status.update(Text("Start of conversation", style="#86aeb2"))
+            status.set_class(False, "-error")
+            return
+        error = self._history_error.get(thread_id)
+        if error is not None:
+            status.update(Text(f"{error} — scroll up to retry", style="#fecdd3"))
+            status.set_class(True, "-error")
+            return
+        status.set_class(False, "-error")
+        if not self._current_messages:
+            status.update(Text("Scroll up to load messages", style="#86aeb2"))
+        else:
+            status.update(Text(""))
+
+    def _can_load_history(self, thread_id: str) -> bool:
+        """True when a history request may be started for this thread."""
+        if self._shutting_down or self._modal_depth:
+            return False
+        if thread_id != self._selected_id:
+            return False
+        if self._rendered_thread_id != thread_id:
+            return False
+        if thread_id in self._history_loading:
+            return False
+        if thread_id in self._history_exhausted:
+            return False
+        return True
+
+    def _trigger_history_load(self) -> None:
+        """Entry point for every user-action trigger.
+
+        Only one request per chat at a time; repeats while loading are
+        ignored. Wheel and key auto-repeat are throttled at the call sites.
+        """
+        thread_id = self._selected_id
+        if thread_id is None or not self._can_load_history(thread_id):
+            return
+        self._history_error.pop(thread_id, None)
+        self._history_loading.add(thread_id)
+        self._history_generation += 1
+        generation = self._history_generation
+        self._update_history_status()
+        self.run_worker(
+            self._load_older_messages(thread_id, generation),
+            name="m-tui-history",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    def _key_history_throttle_ok(self) -> bool:
+        """Return True when a key trigger may fire (0.4 s since the last)."""
+        now = time.monotonic()
+        previous = self._last_history_key_time
+        self._last_history_key_time = now
+        return now - previous > self.HISTORY_KEY_THROTTLE
+
+    def _release_history_hold(self) -> None:
+        """Drop the place-hold: the user scrolled, selected, or switched."""
+        thread_id = self._selected_id
+        if thread_id is not None:
+            self._history_hold.pop(thread_id, None)
+
+    def _on_history_layout_changed(self) -> None:
+        """Called by ConversationView._size_updated after super().
+
+        virtual_region reads from the compositor map, which is updated
+        after the layout pass.  The apply is deferred via
+        call_after_refresh so it reads current positions.
+        """
+        thread_id = self._selected_id
+        if thread_id is None or thread_id not in self._history_hold:
+            return
+        if self._rendered_thread_id != thread_id:
+            return
+        self.call_after_refresh(self._apply_history_hold, thread_id)
+
+    def _on_history_virtual_size_changed(self, delta: int) -> None:
+        """Called by ConversationView.watch_virtual_size during layout.
+
+        Shift scroll_y by the virtual-height delta so content that grew
+        above the viewport stays at the same screen row in the same paint
+        cycle.  Only acts while a history hold is active; the deferred
+        _apply_history_hold fine-tunes afterwards using exact positions.
+        """
+        thread_id = self._selected_id
+        if thread_id is None or thread_id not in self._history_hold:
+            return
+        if self._rendered_thread_id != thread_id or self._modal_depth:
+            return
+        view = self.query_one("#conversation", ConversationView)
+        if view.is_pinned:
+            return
+        new_y = max(0, view.scroll_y + delta)
+        if new_y != view.scroll_y:
+            view.scroll_y = new_y
+
+    def _capture_history_hold(self, thread_id: str) -> None:
+        """Capture the top-visible widget and its row, right before render.
+
+        Called at render time (not at request start) so scrolling during
+        loading is respected: whatever is at the top when the new messages
+        are rendered is what stays at the top.
+        """
+        view = self.query_one("#conversation", ConversationView)
+        if view.is_pinned:
+            self._history_hold.pop(thread_id, None)
+            return
+        scroll_y = view.scroll_offset.y
+        best_key: tuple[str, str, int] | None = None
+        best_y = 0
+        best_offset = 0
+        for key, widget in self._message_widgets.items():
+            region = widget.virtual_region
+            if region.y + region.height <= scroll_y:
+                continue
+            if best_key is None or region.y < best_y:
+                best_key = key
+                best_y = region.y
+                best_offset = region.y - scroll_y
+        if best_key is not None:
+            self._history_hold[thread_id] = (best_key, best_offset)
+        else:
+            self._history_hold.pop(thread_id, None)
+
+    def _apply_history_hold(self, thread_id: str) -> None:
+        """Scroll so the held widget returns to its captured screen row."""
+        if self._shutting_down or self._modal_depth:
+            return
+        if self._rendered_thread_id != thread_id or thread_id != self._selected_id:
+            return
+        hold = self._history_hold.get(thread_id)
+        if hold is None:
+            return
+        view = self.query_one("#conversation", ConversationView)
+        if view.is_pinned:
+            self._history_hold.pop(thread_id, None)
+            return
+        widget_key, row_offset = hold
+        widget = self._message_widgets.get(widget_key)
+        if widget is None:
+            # The held widget is gone; drop the hold rather than guess.
+            self._history_hold.pop(thread_id, None)
+            return
+        target_y = max(0, widget.virtual_region.y - row_offset)
+        current_y = view.scroll_offset.y
+        if current_y != target_y:
+            view.scroll_to(
+                y=target_y, animate=False, immediate=True,
+                release_anchor=False, force=True,
+            )
+            # The compositor map can lag a layout pass; keep re-applying
+            # after each refresh while the scroll is still moving so the
+            # hold converges once the map catches up.
+            if view.scroll_offset.y != current_y:
+                self.call_after_refresh(self._apply_history_hold, thread_id)
+
+    async def _load_older_messages(self, thread_id: str, generation: int) -> None:
+        """Worker: call load_history, then refresh messages if loaded."""
+        try:
+            result: HistoryResult | None = None
+            error: Exception | None = None
+            try:
+                async with self._backend_lock:
+                    if (
+                        self._shutting_down
+                        or generation != self._history_generation
+                        or thread_id != self._selected_id
+                    ):
+                        return
+                    await self._ensure_started_locked()
+                    result = await self.backend.load_history(thread_id)
+            except Exception as exc:
+                error = exc
+
+            if (
+                self._shutting_down
+                or generation != self._history_generation
+                or thread_id != self._selected_id
+            ):
+                return
+
+            if error is not None:
+                self._history_error[thread_id] = "Could not load older messages"
+                self._update_history_status()
+                return
+
+            assert result is not None
+            await self._handle_history_result(thread_id, result, generation)
+        finally:
+            # Only clear the loading flag if this worker still owns it;
+            # a newer request for the same chat may have started meanwhile.
+            if generation == self._history_generation:
+                self._history_loading.discard(thread_id)
+                self._update_history_status()
+
+    async def _handle_history_result(
+        self, thread_id: str, result: HistoryResult, generation: int
+    ) -> None:
+        """Process a load_history response."""
+        if result.status == "end":
+            self._history_exhausted.add(thread_id)
+            self._update_history_status()
+            return
+        if result.status == "unavailable":
+            reason = result.reason or "Older messages are unavailable"
+            self._history_error[thread_id] = reason
+            self._update_history_status()
+            return
+        if result.status == "pin_required":
+            self._update_history_status()
+            await self._show_pin_dialog(thread_id, generation)
+            return
+        if result.status == "restore_pending":
+            await self._handle_restore_pending(thread_id, generation)
+            return
+        # status == "loaded"
+        if result.added == 0:
+            self._history_error[thread_id] = "No new messages yet"
+            self._update_history_status()
+            return
+        # Fetch the updated message list and re-render with place kept.
+        await self._refresh_after_history(thread_id, generation)
+
+    async def _refresh_after_history(self, thread_id: str, generation: int) -> None:
+        """Re-fetch messages after history loaded and re-render in place."""
+        messages: list[Message] | None = None
+        error: Exception | None = None
+        try:
+            async with self._backend_lock:
+                if (
+                    self._shutting_down
+                    or generation != self._history_generation
+                    or thread_id != self._selected_id
+                ):
+                    return
+                messages = await self.backend.messages(thread_id)
+        except Exception as exc:
+            error = exc
+
+        if (
+            self._shutting_down
+            or generation != self._history_generation
+            or thread_id != self._selected_id
+        ):
+            return
+        if error is not None:
+            self._history_error[thread_id] = "Could not refresh messages"
+            self._update_history_status()
+            return
+        self._history_error.pop(thread_id, None)
+        # Capture the hold NOW (at render time), so scrolling during the
+        # load is respected, then render and apply the hold after layout.
+        self._capture_history_hold(thread_id)
+        self._render_messages(
+            thread_id, list(messages or []), preserve_scroll=True,
+        )
+        self.call_after_refresh(self._apply_history_hold, thread_id)
+        self._update_history_status()
+
+    async def _show_pin_dialog(self, thread_id: str, generation: int) -> None:
+        """Show the PIN dialog; on success continue the history request once."""
+        if (
+            self._shutting_down
+            or self._modal_depth
+            or thread_id != self._selected_id
+        ):
+            return
+
+        async def on_submit(pin: str) -> RestoreResult:
+            # The PIN exists only in this call frame; never log or store it.
+            try:
+                async with self._backend_lock:
+                    if self._shutting_down:
+                        return RestoreResult(
+                            status="unavailable",
+                            reason="The app is shutting down.",
+                        )
+                    await self._ensure_started_locked()
+                    result = await self.backend.restore_history(pin)
+                    return result
+            except Exception:
+                return RestoreResult(
+                    status="unavailable",
+                    reason="It is unknown whether the attempt counted; check Messenger before retrying.",
+                )
+            finally:
+                pin = ""
+
+        await self._push_modal(
+            PinDialog(on_submit),
+            thread_id,
+            lambda success: self._pin_dialog_closed(thread_id, generation, success),
+        )
+
+    async def _pin_dialog_closed(
+        self, thread_id: str, generation: int, result: str | None
+    ) -> None:
+        """After the PIN dialog closes, continue history once on success."""
+        if result != "success":
+            self._update_history_status()
+            return
+        if (
+            self._shutting_down
+            or generation != self._history_generation
+            or thread_id != self._selected_id
+        ):
+            return
+        # Restore succeeded: continue the original history request once.
+        self._history_loading.add(thread_id)
+        self._history_generation += 1
+        generation = self._history_generation
+        self._update_history_status()
+        self.run_worker(
+            self._load_older_messages(thread_id, generation),
+            name="m-tui-history",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    async def _handle_restore_pending(self, thread_id: str, generation: int) -> None:
+        """history returned restore_pending: call restore without a PIN once."""
+        self._history_loading.add(thread_id)
+        self._update_history_status()
+        status = self.query_one("#history-status", Static)
+        status.update(Text("Finishing setup…", style="#5eead4"))
+        try:
+            result: RestoreResult | None = None
+            error: Exception | None = None
+            try:
+                async with self._backend_lock:
+                    if (
+                        self._shutting_down
+                        or generation != self._history_generation
+                        or thread_id != self._selected_id
+                    ):
+                        return
+                    await self._ensure_started_locked()
+                    result = await self.backend.restore_history()
+            except Exception as exc:
+                error = exc
+
+            if (
+                self._shutting_down
+                or generation != self._history_generation
+                or thread_id != self._selected_id
+            ):
+                return
+
+            if error is not None:
+                self._history_error[thread_id] = "Setup could not be finished"
+                self._update_history_status()
+                return
+
+            assert result is not None
+            if result.status in {"done", "already_done"}:
+                # Continue the history request once.
+                self._history_generation += 1
+                new_generation = self._history_generation
+                self.run_worker(
+                    self._load_older_messages(thread_id, new_generation),
+                    name="m-tui-history",
+                    exclusive=False,
+                    exit_on_error=False,
+                )
+                return
+            reason = result.reason or "Setup could not be finished"
+            self._history_error[thread_id] = reason
+            self._update_history_status()
+        finally:
+            if generation == self._history_generation:
+                self._history_loading.discard(thread_id)
+                self._update_history_status()
+
     async def _open_conversation(self, thread_id: str) -> None:
         if self._shutting_down:
             return
@@ -2837,12 +3373,20 @@ class MessengerApp(App[None]):
         self._clear_reply_target()
         self._clear_message_selection()
         self._modal_generation += 1
+        previous_id = self._selected_id
         self._selected_id = str(thread_id)
         self._highlighted_id = str(thread_id)
         self._message_generation += 1
         generation = self._message_generation
         self._media_queue.clear()
         self._media_queue_thread = None
+        # Reset per-chat history state; invalidate any in-flight request for
+        # the previous chat so its late response cannot touch the new chat.
+        self._history_generation += 1
+        if previous_id is not None:
+            self._history_loading.discard(previous_id)
+            self._history_hold.pop(previous_id, None)
+        self._history_hold.pop(thread_id, None)
         self._set_chat_chrome()
         self._set_composer_value(self._drafts.get(self._selected_id, ""))
         self._render_loading()
@@ -3471,6 +4015,7 @@ class MessengerApp(App[None]):
             self._modal_generation += 1
             self._selected_id = None
             self._message_generation += 1
+            self._history_generation += 1
             self._media_queue.clear()
             self._media_queue_thread = None
             self._set_composer_value("")

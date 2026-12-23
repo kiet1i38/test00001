@@ -16,6 +16,8 @@ Requests::
     {"op": "unsend", "id": "<thread id>", "message_id": "<id>"}
     {"op": "attach", "id": "<thread id>", "path": "<abs path>", "image": <bool>}
     {"op": "download", "id": "<thread id>", "attachment_id": "<id>", "path": "<abs path>"}
+    {"op": "history", "id": "<thread id>"}
+    {"op": "restore", "pin": "<6-digit PIN>"}   (pin optional; omit to resume pending)
 
 Responses::
 
@@ -24,6 +26,10 @@ Responses::
     {"messages": [{"sender", "text", "attachment_id"?, "id"?, "from_me"?,
                    "reply_to"?, "reactions"?, "unsent"?,
                    "attachment_kind"?, "attachment_size"?}, ...]}
+    {"history": {"status": "loaded|end|pin_required|restore_pending|unavailable",
+                 "added": N, "reason": "..."?}}
+    {"restore": {"status": "done|already_done|wrong_pin|locked|invalid_pin|unavailable",
+                 "attempts_remaining": N?, "reason": "..."?}}
 
 Safety rules implemented here:
 
@@ -50,14 +56,17 @@ from .models import (
     BackendError,
     BackendUnavailableError,
     Conversation,
+    HistoryResult,
     Message,
     Reaction,
     ReplyTo,
+    RestoreResult,
 )
 
 BINARY_NAME = "m-tui-protocol"
 DEFAULT_TIMEOUT = 90.0
 DEFAULT_CLOSE_TIMEOUT = 5.0
+HISTORY_TIMEOUT = 90.0  # history/restore can take up to 75 s on the helper side
 _MAX_ERROR_LEN = 200
 # Stream buffer limit and max acceptable response size.  The default 64 KiB
 # asyncio limit is too small for media metadata; we allow up to 32 MiB per
@@ -248,9 +257,69 @@ class ProtocolBackend:
             }
         )
 
+    async def load_history(self, thread_id: str) -> HistoryResult:
+        response = await self._request({"op": "history", "id": thread_id})
+        raw = response.get("history")
+        if not isinstance(raw, dict):
+            return self._desync("'history' response missing its object")
+        status = raw.get("status", "")
+        if not isinstance(status, str) or status not in {
+            "loaded", "end", "pin_required", "restore_pending", "unavailable",
+        }:
+            return self._desync(f"'history' response has invalid status {status!r}")
+        added = raw.get("added", 0)
+        if type(added) is not int or added < 0:
+            return self._desync("'history' response 'added' must be a non-negative int")
+        reason = raw.get("reason", "")
+        if not isinstance(reason, str):
+            return self._desync("'history' response 'reason' must be a string")
+        return HistoryResult(status=status, added=added, reason=reason)
+
+    async def restore_history(self, pin: str | None = None) -> RestoreResult:
+        payload: dict[str, Any] = {"op": "restore"}
+        if pin is not None:
+            payload["pin"] = pin
+        try:
+            response = await self._request(payload)
+        finally:
+            # Drop the PIN reference as soon as the call is made.
+            payload.pop("pin", None)
+            pin = None
+        raw = response.get("restore")
+        if not isinstance(raw, dict):
+            return self._desync("'restore' response missing its object")
+        status = raw.get("status", "")
+        if not isinstance(status, str) or status not in {
+            "done", "already_done", "wrong_pin", "locked", "invalid_pin", "unavailable",
+        }:
+            return self._desync(f"'restore' response has invalid status {status!r}")
+        attempts = raw.get("attempts_remaining")
+        if attempts is not None and (type(attempts) is not int or attempts < 0):
+            return self._desync(
+                "'restore' response 'attempts_remaining' must be a non-negative int"
+            )
+        reason = raw.get("reason", "")
+        if not isinstance(reason, str):
+            return self._desync("'restore' response 'reason' must be a string")
+        return RestoreResult(
+            status=status, attempts_remaining=attempts, reason=reason,
+        )
+
     # -- request/response machinery ----------------------------------------
 
+    def _timeout_for_op(self, op: str) -> float:
+        """Return the timeout for one operation.
+
+        history and restore can take up to 75 s on the helper side, so they
+        get a longer timeout than the default.
+        """
+        if op in {"history", "restore"}:
+            return max(self._timeout, HISTORY_TIMEOUT)
+        return self._timeout
+
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        op = payload.get("op", "")
+        timeout = self._timeout_for_op(str(op))
         async with self._lock:
             proc = self._proc
             if proc is None or self._broken:
@@ -270,13 +339,13 @@ class ProtocolBackend:
                     "protocol backend closed its input unexpectedly"
                 ) from exc
             try:
-                raw = await asyncio.wait_for(proc.stdout.readline(), self._timeout)
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout)
             except asyncio.TimeoutError as exc:
                 # A late response would desync every later read, so the
                 # connection is poisoned rather than reused.
                 self._broken = True
                 raise ProtocolError(
-                    f"timed out after {self._timeout:g}s waiting for the "
+                    f"timed out after {timeout:g}s waiting for the "
                     f"'{payload['op']}' response",
                     unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 ) from exc

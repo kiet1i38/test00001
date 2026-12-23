@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from rich.text import Text
@@ -13,7 +14,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Static
 
-from .models import Message
+from .models import Message, RestoreResult
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 _EMOJI_COLUMNS = 10
@@ -550,4 +551,188 @@ class TransferDialog(ModalScreen[str | None]):
         return None
 
 
-__all__ = ["ConfirmUnsendDialog", "EmojiPicker", "TransferDialog"]
+class PinDialog(ModalScreen[str | None]):
+    """Ask for the 6-digit Messenger PIN to restore encrypted history.
+
+    The dialog never stores, logs, or displays the PIN. The Input value is
+    cleared as soon as the submit callback is invoked, and the callback is
+    the only path that sends the PIN to the backend. One Enter = one call.
+
+    Returns "success" when the restore succeeded (done/already_done), None
+    when cancelled. Wrong PIN, locked, and error states are shown inline
+    without closing the dialog.
+    """
+
+    CSS = """
+    PinDialog { align: center middle; background: #071418 80%; }
+    PinDialog #pin-dialog {
+        width: 60; max-width: 100%; height: auto;
+        padding: 1 1 0 1; background: #0b2227; border: round #28545a;
+    }
+    PinDialog #pin-title {
+        height: 1; color: #5eead4; text-style: bold;
+        overflow: hidden; text-overflow: ellipsis;
+    }
+    PinDialog #pin-explanation {
+        height: auto; max-height: 3; margin-top: 1;
+        color: #e6f4f3; overflow-y: auto;
+    }
+    PinDialog #pin-input {
+        height: 3; margin-top: 1;
+        background: #0e242a; color: #e6f4f3; border: round #28545a;
+    }
+    PinDialog #pin-input:focus { border: round #5eead4; background: #103037; }
+    PinDialog #pin-input:disabled {
+        color: #86aeb2; border: round #1d4a4f; background: #0a1b20;
+    }
+    PinDialog #pin-error {
+        height: auto; min-height: 1; max-height: 3; margin-top: 1;
+        padding: 0 1; color: #fecdd3; background: #3b1720; overflow-y: auto;
+    }
+    PinDialog #pin-help {
+        height: 1; margin-top: 1; color: #86aeb2;
+        overflow: hidden; text-overflow: ellipsis;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(
+        self,
+        on_submit: Callable[[str], Awaitable[RestoreResult]],
+    ) -> None:
+        super().__init__()
+        self._on_submit = on_submit
+        self._submitting = False
+        self._locked = False
+        self._programmatic_clear = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="pin-dialog"):
+            yield Static(
+                Text("Messenger PIN required", style="bold #5eead4"),
+                id="pin-title", markup=False,
+            )
+            yield Static(
+                Text(
+                    "Enter your 6-digit Messenger PIN. It is needed once "
+                    "on this computer to load older encrypted messages.",
+                    style="#e6f4f3",
+                ),
+                id="pin-explanation", markup=False,
+            )
+            yield Input(
+                placeholder="6-digit PIN",
+                id="pin-input",
+                password=True,
+                max_length=6,
+                select_on_focus=False,
+            )
+            yield Static(Text(""), id="pin-error", markup=False)
+            yield Static(
+                Text("Enter submit | Esc cancel", style="#86aeb2"),
+                id="pin-help", markup=False,
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#pin-input", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "pin-input":
+            return
+        # Digits only: strip anything that is not an ASCII digit.
+        filtered = "".join(c for c in event.value if c in "0123456789")
+        if filtered != event.value:
+            event.input.value = filtered
+            return
+        if self._programmatic_clear:
+            self._programmatic_clear = False
+            return
+        # Clear any prior error when the user edits.
+        if not self._submitting and not self._locked:
+            self.query_one("#pin-error", Static).update(Text(""))
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "pin-input":
+            return
+        event.stop()
+        await self._submit()
+
+    def action_cancel(self) -> None:
+        if self._submitting:
+            return
+        self.dismiss(None)
+
+    async def _submit(self) -> None:
+        if self._submitting or self._locked:
+            return
+        pin_input = self.query_one("#pin-input", Input)
+        pin = pin_input.value
+        if not pin:
+            # Ignore a submit with an empty field (e.g. a second Enter
+            # queued while the first was in flight and already cleared it).
+            return
+        if len(pin) != 6 or not pin.isdigit():
+            self._show_error("Enter the 6-digit PIN.")
+            return
+        self._submitting = True
+        pin_input.disabled = True
+        # Clear the Input and drop the reference immediately; the callback
+        # receives the only copy and must not retain it either.
+        self._programmatic_clear = True
+        pin_input.value = ""
+        self.query_one("#pin-error", Static).update(Text(""))
+        try:
+            result = await self._on_submit(pin)
+        except Exception:
+            # Do not surface exception details; they could contain the PIN.
+            result = RestoreResult(
+                status="unavailable",
+                reason="It is unknown whether the attempt counted; check Messenger before retrying.",
+            )
+        finally:
+            pin = ""
+        self._submitting = False
+        await self._handle_result(result)
+
+    async def _handle_result(self, result: RestoreResult) -> None:
+        pin_input = self.query_one("#pin-input", Input)
+        error = self.query_one("#pin-error", Static)
+        if result.status in {"done", "already_done"}:
+            self.dismiss("success")
+            return
+        if result.status == "wrong_pin":
+            self._programmatic_clear = True
+            pin_input.value = ""
+            pin_input.disabled = False
+            pin_input.focus()
+            attempts = result.attempts_remaining
+            suffix = f" {attempts} attempt(s) left." if attempts is not None else ""
+            self._show_error(f"Wrong PIN.{suffix}")
+            return
+        if result.status == "locked":
+            self._locked = True
+            self._programmatic_clear = True
+            pin_input.value = ""
+            pin_input.disabled = True
+            self._show_error(
+                "No attempts left. This must be fixed in Messenger before "
+                "history can be loaded here."
+            )
+            return
+        # invalid_pin, unavailable, or error: show the safe reason, clear
+        # the field, and let the user decide whether to retry or cancel.
+        self._programmatic_clear = True
+        pin_input.value = ""
+        pin_input.disabled = False
+        pin_input.focus()
+        reason = result.reason or "The restore could not be completed."
+        self._show_error(reason)
+
+    def _show_error(self, message: str) -> None:
+        self.query_one("#pin-error", Static).update(
+            Text(message, style="#fecdd3")
+        )
+
+
+__all__ = ["ConfirmUnsendDialog", "EmojiPicker", "PinDialog", "TransferDialog"]
