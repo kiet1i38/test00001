@@ -438,3 +438,113 @@ func TestCacheHybridTombstonesYieldToSameBatchMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheParticipantNicknamesMigrateFormatAndDelete(t *testing.T) {
+	const selfID = int64(1000001)
+	const threadKey = int64(1000002)
+	const recipient = int64(1000003)
+	cache := newMessageCache()
+	cache.setSelfID(selfID)
+	cache.ingest(&table.LSTable{
+		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: recipient, Name: "Contact Name"}},
+		LSAddParticipantIdToGroupThread: []*table.LSAddParticipantIdToGroupThread{
+			{ThreadKey: threadKey, ContactId: recipient, Nickname: "  Thread Nickname  "},
+			{ThreadKey: threadKey, ContactId: selfID, Nickname: "Self Nickname"},
+		},
+	})
+	cache.ingest(&table.LSTable{LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+		ThreadKey: threadKey, ThreadJID: recipient, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+	}}})
+
+	cache.mu.RLock()
+	_, rawRemaining := cache.participantNicknames[cachedParticipantNicknameKey{threadID: threadKey, contactID: recipient}]
+	mappedName := cache.participantNicknames[cachedParticipantNicknameKey{threadID: recipient, contactID: recipient}]
+	cache.mu.RUnlock()
+	if rawRemaining || mappedName != "Thread Nickname" {
+		t.Fatalf("nickname migration failed: raw=%t mapped=%q", rawRemaining, mappedName)
+	}
+	conversations := cache.conversations()
+	if len(conversations) != 1 || conversations[0].Title != "Thread Nickname" ||
+		conversations[0].ThreadKey != "1000002" || conversations[0].ID != "1000003" {
+		t.Fatalf("unexpected nickname conversation: %#v", conversations)
+	}
+	cache.putEncryptedMessage(recipient, recipient, "incoming", "hello", 100)
+	cache.putEncryptedMessage(recipient, selfID, "outgoing", "hi", 101)
+	messages := cache.messages(recipient)
+	if len(messages) != 2 || messages[0].Sender != "Thread Nickname" || messages[1].Sender != "You" {
+		t.Fatalf("unexpected nickname senders: %#v", messages)
+	}
+
+	cache.ingest(&table.LSTable{LSDeleteThread: []*table.LSDeleteThread{{ThreadKey: threadKey}}})
+	cache.mu.RLock()
+	remaining := len(cache.participantNicknames)
+	orderRemaining := len(cache.participantNicknameOrder)
+	cache.mu.RUnlock()
+	if remaining != 0 || orderRemaining != 0 {
+		t.Fatalf("thread deletion left nicknames: map=%d order=%d", remaining, orderRemaining)
+	}
+}
+
+func TestCacheParticipantNicknameAfterMappingAndSelfFallback(t *testing.T) {
+	const selfID = int64(1000001)
+	const threadKey = int64(1000002)
+	const recipient = int64(1000003)
+	t.Run("row after mapping", func(t *testing.T) {
+		cache := newMessageCache()
+		cache.setSelfID(selfID)
+		cache.ingest(&table.LSTable{
+			LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+				ThreadKey: threadKey, ThreadJID: recipient, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+			}},
+			LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: recipient, Name: "Contact Name"}},
+			LSAddParticipantIdToGroupThread: []*table.LSAddParticipantIdToGroupThread{{
+				ThreadKey: threadKey, ContactId: recipient, Nickname: "  Later Nickname  ",
+			}},
+		})
+		conversations := cache.conversations()
+		if len(conversations) != 1 || conversations[0].Title != "Later Nickname" {
+			t.Fatalf("later nickname was not applied: %#v", conversations)
+		}
+	})
+	t.Run("self nickname is not a title", func(t *testing.T) {
+		cache := newMessageCache()
+		cache.setSelfID(selfID)
+		cache.ingest(&table.LSTable{
+			LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: recipient, Name: "Contact Name"}},
+			LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+				ThreadKey: recipient, ThreadType: table.ONE_TO_ONE,
+			}},
+			LSAddParticipantIdToGroupThread: []*table.LSAddParticipantIdToGroupThread{{
+				ThreadKey: recipient, ContactId: selfID, Nickname: "Self Nickname",
+			}},
+		})
+		conversations := cache.conversations()
+		if len(conversations) != 1 || conversations[0].Title != "Contact Name" {
+			t.Fatalf("self nickname became a title: %#v", conversations)
+		}
+	})
+}
+
+func TestCacheBoundsParticipantNicknames(t *testing.T) {
+	cache := newMessageCache()
+	tbl := &table.LSTable{}
+	for i := 0; i < maxCachedParticipantNicknames+1; i++ {
+		tbl.LSAddParticipantIdToGroupThread = append(tbl.LSAddParticipantIdToGroupThread,
+			&table.LSAddParticipantIdToGroupThread{
+				ThreadKey: 7, ContactId: int64(1000 + i), Nickname: fmt.Sprintf("nickname-%d", i),
+			})
+	}
+	cache.ingest(tbl)
+	cache.mu.RLock()
+	mapLen := len(cache.participantNicknames)
+	orderLen := len(cache.participantNicknameOrder)
+	_, oldestRemaining := cache.participantNicknames[cachedParticipantNicknameKey{threadID: 7, contactID: 1000}]
+	_, newestRemaining := cache.participantNicknames[cachedParticipantNicknameKey{
+		threadID: 7, contactID: int64(1000 + maxCachedParticipantNicknames),
+	}]
+	cache.mu.RUnlock()
+	if mapLen != maxCachedParticipantNicknames || orderLen != maxCachedParticipantNicknames || oldestRemaining || !newestRemaining {
+		t.Fatalf("unexpected nickname bounds: map=%d order=%d oldest=%t newest=%t",
+			mapLen, orderLen, oldestRemaining, newestRemaining)
+	}
+}

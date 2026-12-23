@@ -138,6 +138,13 @@ func TestAttachmentJSONFields(t *testing.T) {
 	if err != nil || !strings.Contains(string(regularJSON), `"encrypted":false`) {
 		t.Fatalf("false encrypted flag missing: %s, %v", regularJSON, err)
 	}
+	if strings.Contains(string(regularJSON), "thread_key") {
+		t.Fatalf("empty thread key was not omitted: %s", regularJSON)
+	}
+	withThreadKey, err := json.Marshal(conversation{ID: "1000002", ThreadKey: "1000001"})
+	if err != nil || !strings.Contains(string(withThreadKey), `"thread_key":"1000001"`) {
+		t.Fatalf("thread key missing: %s, %v", withThreadKey, err)
+	}
 	withAttachment, err := json.Marshal(message{Sender: "Alice", Text: "file", AttachmentID: "att-1"})
 	if err != nil || !strings.Contains(string(withAttachment), `"attachment_id":"att-1"`) {
 		t.Fatalf("attachment ID missing: %s, %v", withAttachment, err)

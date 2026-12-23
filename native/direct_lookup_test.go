@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,25 +15,46 @@ import (
 )
 
 type directLookupTestLightspeed struct {
-	calls         int
-	waitCalls     int
-	executeCalls  int
-	waitErr       error
-	executeErr    error
-	response      *table.LSTable
-	lastContactID int64
+	calls          int
+	waitCalls      int
+	executeCalls   int
+	waitErr        error
+	executeErr     error
+	response       *table.LSTable
+	responses      []*table.LSTable
+	createResponse *table.LSTable
+	lastContactID  int64
+	contactIDs     []int64
+	createTasks    []*socket.CreateThreadTask
+	whatsAppCalls  int
 }
 
 func (f *directLookupTestLightspeed) ExecuteTasks(ctx context.Context, tasks ...socket.Task) (*table.LSTable, error) {
 	f.calls++
 	f.executeCalls++
+	createThread := false
 	for _, task := range tasks {
-		if gc, ok := task.(*socket.GetContactsFullTask); ok {
-			f.lastContactID = gc.ContactID
+		switch task := task.(type) {
+		case *socket.GetContactsFullTask:
+			f.lastContactID = task.ContactID
+			f.contactIDs = append(f.contactIDs, task.ContactID)
+		case *socket.CreateThreadTask:
+			createThread = true
+			f.createTasks = append(f.createTasks, task)
+		case *socket.CreateWhatsAppThreadTask:
+			f.whatsAppCalls++
 		}
 	}
 	if f.executeErr != nil {
 		return nil, f.executeErr
+	}
+	if len(f.responses) > 0 {
+		response := f.responses[0]
+		f.responses = f.responses[1:]
+		return response, nil
+	}
+	if createThread && f.createResponse != nil {
+		return f.createResponse, nil
 	}
 	return f.response, nil
 }
@@ -76,6 +98,18 @@ func stubRequestedDirectContact(t *testing.T, query requestedDirectContactQuery)
 	queryRequestedDirectContact = query
 	t.Cleanup(func() {
 		queryRequestedDirectContact = previous
+	})
+}
+
+func stubRequestedDirectPolling(t *testing.T, interval, timeout time.Duration) {
+	t.Helper()
+	previousInterval := requestedDirectMappingPollInterval
+	previousTimeout := requestedDirectMappingPollTimeout
+	requestedDirectMappingPollInterval = interval
+	requestedDirectMappingPollTimeout = timeout
+	t.Cleanup(func() {
+		requestedDirectMappingPollInterval = previousInterval
+		requestedDirectMappingPollTimeout = previousTimeout
 	})
 }
 
@@ -281,6 +315,7 @@ func TestLookupRequestedDirectCachesOnlyConfirmedContact(t *testing.T) {
 }
 
 func TestLookupRequestedDirectRejectsUnconfirmedResponsesWithoutMutation(t *testing.T) {
+	stubRequestedDirectPolling(t, time.Millisecond, 2*time.Millisecond)
 	tests := []struct {
 		name string
 		tbl  *table.LSTable
@@ -308,6 +343,7 @@ func TestLookupRequestedDirectRejectsUnconfirmedResponsesWithoutMutation(t *test
 			t.Setenv(requestedDirectIDEnv, "12345")
 			t.Setenv(requestedGroupIDEnv, "")
 			lightspeed.response = test.tbl
+			lightspeed.createResponse = &table.LSTable{}
 			err := a.lookupRequestedGroup(context.Background())
 			if err == nil {
 				t.Fatal("unconfirmed direct response was accepted")
@@ -569,4 +605,258 @@ func TestLookupRequestedDirectHybridMappingWithCachedName(t *testing.T) {
 	if err != nil || configured.Server == waTypes.GroupServer {
 		t.Fatalf("configured hybrid direct JID = %#v, %v", configured, err)
 	}
+}
+
+func directLookupTestThreadTable(threadKey, jid int64, name string) *table.LSTable {
+	tbl := &table.LSTable{LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+		ThreadKey: threadKey, ThreadJID: jid, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+	}}, LSCreateOpenToE2EEThreadLink: []*table.LSCreateOpenToE2EEThreadLink{{OpenThreadID: jid, ArmadilloThreadID: jid}}}
+	if name != "" {
+		tbl.LSDeleteThenInsertContact = []*table.LSDeleteThenInsertContact{
+			directLookupTestContact(jid, name),
+		}
+	}
+	return tbl
+}
+
+func TestLookupRequestedDirectThreadKeyCachesConfirmedMapping(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	a, ec, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{
+		{},
+		directLookupTestThreadTable(threadKey, recipient, "  Confirmed Recipient  "),
+	}
+	if err := a.lookupRequestedDirect(context.Background()); err != nil {
+		t.Fatalf("thread-key lookup returned error: %v", err)
+	}
+	if len(lightspeed.createTasks) != 1 || lightspeed.whatsAppCalls != 0 {
+		t.Fatalf("unexpected thread tasks: create=%d WhatsApp=%d", len(lightspeed.createTasks), lightspeed.whatsAppCalls)
+	}
+	task := lightspeed.createTasks[0]
+	if task.ThreadFBID != threadKey || task.ForceUpsert != 0 || task.UseOpenMessengerTransport != 0 ||
+		task.SyncGroup != 1 || task.MetadataOnly != 0 || task.PreviewOnly != 0 {
+		t.Fatalf("unexpected create-thread task: %#v", task)
+	}
+	if len(lightspeed.contactIDs) != 1 || lightspeed.contactIDs[0] != threadKey {
+		t.Fatalf("unexpected contact queries: %v", lightspeed.contactIDs)
+	}
+
+	a.cache.mu.RLock()
+	alias := a.cache.threadAliases[threadKey]
+	hybridAlias := a.cache.hybridThreadAliases[threadKey]
+	thread := a.cache.threads[recipient]
+	var got cachedThread
+	if thread != nil {
+		got = *thread
+	}
+	a.cache.mu.RUnlock()
+	if alias != recipient || hybridAlias != recipient || thread == nil || got.id != recipient ||
+		got.lightspeedID != threadKey || got.name != "Confirmed Recipient" || got.groupHint ||
+		got.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE || !got.encrypted {
+		t.Fatalf("unexpected cached thread-key result: alias=%d hybrid=%d thread=%#v", alias, hybridAlias, got)
+	}
+	conversations := a.cache.conversations()
+	if len(conversations) != 1 || conversations[0].ID != strconv.FormatInt(recipient, 10) ||
+		conversations[0].ThreadKey != strconv.FormatInt(threadKey, 10) || conversations[0].Title != "Confirmed Recipient" {
+		t.Fatalf("unexpected thread-key conversations: %#v", conversations)
+	}
+	configured, err := ec.threadJID(recipient)
+	if err != nil || configured.Server == waTypes.GroupServer {
+		t.Fatalf("configured recipient JID = %#v, %v", configured, err)
+	}
+	ec.threadsMu.RLock()
+	group, configuredGroup := ec.groupSettings[recipient]
+	ec.threadsMu.RUnlock()
+	if !configuredGroup || group {
+		t.Fatalf("recipient group setting = %t, %t; want configured direct", group, configuredGroup)
+	}
+}
+
+func TestLookupRequestedDirectThreadKeyRetriesAndQueriesRecipientName(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	stubRequestedDirectPolling(t, time.Millisecond, 5*time.Millisecond)
+	a, _, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{
+		{},
+		{},
+		{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{
+			ThreadKey: threadKey, ThreadJID: recipient,
+		}}},
+		{LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{
+			directLookupTestContact(recipient, "Queried Recipient"),
+		}},
+	}
+	if err := a.lookupRequestedDirect(context.Background()); err != nil {
+		t.Fatalf("retrying thread-key lookup returned error: %v", err)
+	}
+	if len(lightspeed.createTasks) != 2 || lightspeed.createTasks[0].SyncGroup != 1 || lightspeed.createTasks[1].SyncGroup != 95 {
+		t.Fatalf("unexpected create-thread retries: %#v", lightspeed.createTasks)
+	}
+	if len(lightspeed.contactIDs) != 2 || lightspeed.contactIDs[0] != threadKey || lightspeed.contactIDs[1] != recipient {
+		t.Fatalf("unexpected contact query sequence: %v", lightspeed.contactIDs)
+	}
+	if lightspeed.whatsAppCalls != 0 {
+		t.Fatal("thread-key lookup attempted to create a WhatsApp thread")
+	}
+	a.cache.mu.RLock()
+	alias := a.cache.threadAliases[threadKey]
+	name := a.cache.contacts[recipient]
+	thread := a.cache.threads[recipient]
+	a.cache.mu.RUnlock()
+	if alias != recipient || name != "Queried Recipient" || thread == nil || thread.lightspeedID != threadKey ||
+		thread.threadType != table.ENCRYPTED_OVER_WA_ONE_TO_ONE {
+		t.Fatalf("unexpected retried lookup cache: alias=%d name=%q thread=%#v", alias, name, thread)
+	}
+}
+
+func TestLookupRequestedDirectThreadKeyUsesCachedAlias(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	a, _, lightspeed := newDirectLookupTestApp(t)
+	a.cache.ingest(directLookupTestThreadTable(threadKey, recipient, "Cached Recipient"))
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.response = &table.LSTable{}
+	if err := a.lookupRequestedDirect(context.Background()); err != nil {
+		t.Fatalf("cached thread-key lookup returned error: %v", err)
+	}
+	if len(lightspeed.createTasks) != 0 || len(lightspeed.contactIDs) != 1 {
+		t.Fatalf("cached alias triggered requests: create=%d contacts=%v", len(lightspeed.createTasks), lightspeed.contactIDs)
+	}
+}
+
+func TestLookupRequestedDirectThreadKeyPollsForAsyncMapping(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	stubRequestedDirectPolling(t, time.Millisecond, 100*time.Millisecond)
+	a, _, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{{}, {}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(5 * time.Millisecond)
+		a.cache.ingest(directLookupTestThreadTable(threadKey, recipient, "Async Recipient"))
+	}()
+	err := a.lookupRequestedDirect(context.Background())
+	<-done
+	if err != nil {
+		t.Fatalf("asynchronous thread-key lookup returned error: %v", err)
+	}
+	if len(lightspeed.createTasks) != 1 {
+		t.Fatalf("asynchronous mapping caused %d create-thread requests, want 1", len(lightspeed.createTasks))
+	}
+}
+
+func TestPollRequestedDirectAliasRespectsContext(t *testing.T) {
+	stubRequestedDirectPolling(t, time.Hour, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, matched, err := pollRequestedDirectAlias(ctx, newMessageCache(), 1000001); !errors.Is(err, context.Canceled) || matched {
+		t.Fatalf("canceled poll returned matched=%t, err=%v", matched, err)
+	}
+}
+
+func TestLookupRequestedDirectThreadKeyNoMappingIsSanitized(t *testing.T) {
+	const threadKey = int64(1000001)
+	stubRequestedDirectPolling(t, time.Millisecond, 2*time.Millisecond)
+	a, ec, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{{}, {}, {}}
+	err := a.lookupRequestedDirect(context.Background())
+	if !errors.Is(err, errRequestedDirectNoMapping) {
+		t.Fatalf("no-mapping error = %v, want %v", err, errRequestedDirectNoMapping)
+	}
+	for _, sensitive := range []string{"1000001", "1000002", "Sensitive"} {
+		if strings.Contains(err.Error(), sensitive) {
+			t.Fatalf("no-mapping error exposed %q: %v", sensitive, err)
+		}
+	}
+	if len(lightspeed.createTasks) != 2 || lightspeed.whatsAppCalls != 0 {
+		t.Fatalf("unexpected no-mapping tasks: create=%d WhatsApp=%d", len(lightspeed.createTasks), lightspeed.whatsAppCalls)
+	}
+	requireDirectNotConfigured(t, ec, threadKey)
+}
+
+func TestLookupRequestedDirectThreadKeyRejectsGroupMapping(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	a, ec, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{
+		{},
+		{
+			LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+				ThreadKey: threadKey, ThreadJID: recipient, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE, IsGroupThread: true,
+			}},
+			LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{directLookupTestContact(recipient, "Sensitive")},
+		},
+	}
+	err := a.lookupRequestedDirect(context.Background())
+	if !errors.Is(err, errRequestedDirectConflict) || strings.Contains(err.Error(), "Sensitive") {
+		t.Fatalf("group mapping error = %v, want sanitized conflict", err)
+	}
+	if len(lightspeed.contactIDs) != 1 {
+		t.Fatalf("group mapping triggered recipient name query: %v", lightspeed.contactIDs)
+	}
+	requireDirectNotConfigured(t, ec, recipient)
+}
+
+func TestLookupRequestedDirectThreadKeyRejectsConflictingAliases(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	const otherKey = int64(1000003)
+	t.Run("other alias for recipient", func(t *testing.T) {
+		a, ec, lightspeed := newDirectLookupTestApp(t)
+		a.cache.threadAliases[otherKey] = recipient
+		t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+		t.Setenv(requestedGroupIDEnv, "")
+		lightspeed.responses = []*table.LSTable{{}, directLookupTestThreadTable(threadKey, recipient, "Sensitive")}
+		if err := a.lookupRequestedDirect(context.Background()); !errors.Is(err, errRequestedDirectConflict) {
+			t.Fatalf("conflicting alias error = %v, want conflict", err)
+		}
+		requireDirectNotConfigured(t, ec, recipient)
+	})
+	t.Run("non-hybrid alias", func(t *testing.T) {
+		a, ec, lightspeed := newDirectLookupTestApp(t)
+		a.cache.ingest(&table.LSTable{LSCreateOpenToE2EEThreadLink: []*table.LSCreateOpenToE2EEThreadLink{{
+			OpenThreadID: threadKey, ArmadilloThreadID: recipient,
+		}}})
+		t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+		t.Setenv(requestedGroupIDEnv, "")
+		lightspeed.response = &table.LSTable{}
+		if err := a.lookupRequestedDirect(context.Background()); !errors.Is(err, errRequestedDirectConflict) {
+			t.Fatalf("non-hybrid alias error = %v, want conflict", err)
+		}
+		if len(lightspeed.createTasks) != 0 {
+			t.Fatal("non-hybrid alias triggered thread creation requests")
+		}
+		requireDirectNotConfigured(t, ec, recipient)
+	})
+}
+
+func TestLookupRequestedDirectThreadKeyRequiresRecipientName(t *testing.T) {
+	const threadKey = int64(1000001)
+	const recipient = int64(1000002)
+	a, ec, lightspeed := newDirectLookupTestApp(t)
+	t.Setenv(requestedDirectIDEnv, strconv.FormatInt(threadKey, 10))
+	t.Setenv(requestedGroupIDEnv, "")
+	lightspeed.responses = []*table.LSTable{
+		{},
+		directLookupTestThreadTable(threadKey, recipient, ""),
+		{},
+	}
+	if err := a.lookupRequestedDirect(context.Background()); !errors.Is(err, errRequestedDirectName) {
+		t.Fatalf("missing recipient name error = %v, want %v", err, errRequestedDirectName)
+	}
+	requireDirectNotConfigured(t, ec, recipient)
 }

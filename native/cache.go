@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	maxCachedMessages      = 200
-	maxCachedConversations = 500
-	maxCachedAttachments   = 256
+	maxCachedMessages             = 200
+	maxCachedConversations        = 500
+	maxCachedAttachments          = 256
+	maxCachedParticipantNicknames = 1024
 )
 
 type cachedThread struct {
@@ -28,6 +29,7 @@ type cachedThread struct {
 	folder        string
 	threadType    table.ThreadType
 	encrypted     bool
+	groupHint     bool
 }
 
 type cachedMessage struct {
@@ -55,6 +57,11 @@ type messageRef struct {
 	id       string
 }
 
+type cachedParticipantNicknameKey struct {
+	threadID  int64
+	contactID int64
+}
+
 type threadSnapshot struct {
 	id           int64
 	lightspeedID int64
@@ -66,29 +73,34 @@ type threadSnapshot struct {
 type messageCache struct {
 	mu sync.RWMutex
 
-	selfID           int64
-	contacts         map[int64]string
-	threads          map[int64]*cachedThread
-	messagesByThread map[int64]map[string]*cachedMessage
-	messageThreads   map[string]int64
-	offlineMessages  map[string]messageRef
-	threadAliases    map[int64]int64
-	attachmentsByID  map[cachedRegularAttachmentKey]regularAttachment
-	attachmentOrder  []cachedRegularAttachmentKey
-	sequence         uint64
-	now              func() time.Time
+	selfID                   int64
+	contacts                 map[int64]string
+	threads                  map[int64]*cachedThread
+	messagesByThread         map[int64]map[string]*cachedMessage
+	messageThreads           map[string]int64
+	offlineMessages          map[string]messageRef
+	threadAliases            map[int64]int64
+	hybridThreadAliases      map[int64]int64
+	attachmentsByID          map[cachedRegularAttachmentKey]regularAttachment
+	attachmentOrder          []cachedRegularAttachmentKey
+	participantNicknames     map[cachedParticipantNicknameKey]string
+	participantNicknameOrder []cachedParticipantNicknameKey
+	sequence                 uint64
+	now                      func() time.Time
 }
 
 func newMessageCache() *messageCache {
 	return &messageCache{
-		contacts:         make(map[int64]string),
-		threads:          make(map[int64]*cachedThread),
-		messagesByThread: make(map[int64]map[string]*cachedMessage),
-		messageThreads:   make(map[string]int64),
-		offlineMessages:  make(map[string]messageRef),
-		threadAliases:    make(map[int64]int64),
-		attachmentsByID:  make(map[cachedRegularAttachmentKey]regularAttachment),
-		now:              time.Now,
+		contacts:             make(map[int64]string),
+		threads:              make(map[int64]*cachedThread),
+		messagesByThread:     make(map[int64]map[string]*cachedMessage),
+		messageThreads:       make(map[string]int64),
+		offlineMessages:      make(map[string]messageRef),
+		threadAliases:        make(map[int64]int64),
+		hybridThreadAliases:  make(map[int64]int64),
+		attachmentsByID:      make(map[cachedRegularAttachmentKey]regularAttachment),
+		participantNicknames: make(map[cachedParticipantNicknameKey]string),
+		now:                  time.Now,
 	}
 }
 
@@ -102,8 +114,11 @@ func (c *messageCache) reset(selfID int64) {
 	c.messageThreads = make(map[string]int64)
 	c.offlineMessages = make(map[string]messageRef)
 	c.threadAliases = make(map[int64]int64)
+	c.hybridThreadAliases = make(map[int64]int64)
 	c.attachmentsByID = make(map[cachedRegularAttachmentKey]regularAttachment)
 	c.attachmentOrder = nil
+	c.participantNicknames = make(map[cachedParticipantNicknameKey]string)
+	c.participantNicknameOrder = nil
 	c.sequence = 0
 }
 
@@ -139,11 +154,16 @@ func (c *messageCache) mappedThreadIDLocked(lightspeedID int64) int64 {
 }
 
 func (c *messageCache) ensureEncryptedAliasThreadLocked(lightspeedID, encryptedID int64,
-	threadType, defaultType table.ThreadType, activity int64) {
+	threadType, defaultType table.ThreadType, hybrid bool, activity int64) {
 	if lightspeedID <= 0 || encryptedID <= 0 {
 		return
 	}
 	c.threadAliases[lightspeedID] = encryptedID
+	if hybrid {
+		c.hybridThreadAliases[lightspeedID] = encryptedID
+	} else {
+		delete(c.hybridThreadAliases, lightspeedID)
+	}
 	if lightspeedID != encryptedID {
 		c.migrateThreadLocked(lightspeedID, encryptedID)
 	}
@@ -152,7 +172,9 @@ func (c *messageCache) ensureEncryptedAliasThreadLocked(lightspeedID, encryptedI
 		thread = &cachedThread{id: encryptedID, lightspeedID: lightspeedID}
 		c.threads[encryptedID] = thread
 	}
-	thread.lightspeedID = lightspeedID
+	if lightspeedID != encryptedID { // a self-alias must not hide the real link key
+		thread.lightspeedID = lightspeedID
+	}
 	if threadType != table.UNKNOWN_THREAD_TYPE && isConversationThread(threadType) {
 		thread.threadType = threadType
 	}
@@ -189,7 +211,7 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 	}
 	for _, mapping := range tbl.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
 		c.ensureEncryptedAliasThreadLocked(mapping.ThreadKey, mapping.ThreadJID,
-			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, 0)
+			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, true, 0)
 	}
 	for _, mapping := range tbl.LSVerifyHybridThreadExists {
 		defaultType := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
@@ -197,11 +219,19 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 			defaultType = table.ENCRYPTED_OVER_WA_GROUP
 		}
 		c.ensureEncryptedAliasThreadLocked(mapping.ThreadKey, mapping.ThreadJID,
-			mapping.ThreadType, defaultType, mapping.LastActivityTimestampMS)
+			mapping.ThreadType, defaultType, true, mapping.LastActivityTimestampMS)
+		if mapping.IsGroupThread {
+			if thread := c.threads[mapping.ThreadJID]; thread != nil {
+				thread.groupHint = true
+			}
+		}
 	}
 	for _, mapping := range tbl.LSCreateOpenToE2EEThreadLink {
 		c.ensureEncryptedAliasThreadLocked(mapping.OpenThreadID, mapping.ArmadilloThreadID,
-			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, mapping.TimestampMS)
+			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, false, mapping.TimestampMS)
+	}
+	for _, participant := range tbl.LSAddParticipantIdToGroupThread {
+		c.putParticipantNicknameLocked(participant.ThreadKey, participant.ContactId, participant.Nickname)
 	}
 
 	activeThreads := make(map[int64]struct{})
@@ -335,6 +365,72 @@ func (c *messageCache) putContactLocked(id int64, name string) {
 	}
 }
 
+func (c *messageCache) compactParticipantNicknameOrderLocked() {
+	order := c.participantNicknameOrder[:0]
+	seen := make(map[cachedParticipantNicknameKey]struct{}, len(order))
+	for _, key := range c.participantNicknameOrder {
+		if _, exists := c.participantNicknames[key]; !exists {
+			continue
+		}
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		order = append(order, key)
+	}
+	c.participantNicknameOrder = order
+}
+
+func (c *messageCache) boundParticipantNicknamesLocked() {
+	for len(c.participantNicknames) > maxCachedParticipantNicknames && len(c.participantNicknameOrder) > 0 {
+		oldest := c.participantNicknameOrder[0]
+		c.participantNicknameOrder = c.participantNicknameOrder[1:]
+		delete(c.participantNicknames, oldest)
+	}
+}
+
+func (c *messageCache) putParticipantNicknameLocked(lightspeedID, contactID int64, nickname string) {
+	nickname = strings.TrimSpace(nickname)
+	threadID := c.mappedThreadIDLocked(lightspeedID)
+	if threadID <= 0 || contactID <= 0 || nickname == "" {
+		return
+	}
+	key := cachedParticipantNicknameKey{threadID: threadID, contactID: contactID}
+	if _, exists := c.participantNicknames[key]; !exists {
+		c.participantNicknameOrder = append(c.participantNicknameOrder, key)
+	}
+	c.participantNicknames[key] = nickname
+	c.boundParticipantNicknamesLocked()
+}
+
+func (c *messageCache) migrateParticipantNicknamesLocked(oldID, newID int64) {
+	for key, nickname := range c.participantNicknames {
+		if key.threadID != oldID {
+			continue
+		}
+		delete(c.participantNicknames, key)
+		migrated := cachedParticipantNicknameKey{threadID: newID, contactID: key.contactID}
+		if _, exists := c.participantNicknames[migrated]; !exists {
+			c.participantNicknames[migrated] = nickname
+		}
+	}
+	for i, key := range c.participantNicknameOrder {
+		if key.threadID == oldID {
+			c.participantNicknameOrder[i].threadID = newID
+		}
+	}
+	c.compactParticipantNicknameOrderLocked()
+	c.boundParticipantNicknamesLocked()
+}
+
+func (c *messageCache) deleteParticipantNicknamesLocked(threadID int64) {
+	for key := range c.participantNicknames {
+		if key.threadID == threadID {
+			delete(c.participantNicknames, key)
+		}
+	}
+}
+
 func (c *messageCache) upsertThreadLocked(lightspeedID int64, name, snippet, folder string,
 	threadType table.ThreadType, activity, snippetSender int64) {
 	if lightspeedID == 0 || !isConversationThread(threadType) {
@@ -392,6 +488,7 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 	if oldID == newID {
 		return
 	}
+	c.migrateParticipantNicknamesLocked(oldID, newID)
 	if thread := c.threads[oldID]; thread != nil {
 		delete(c.threads, oldID)
 		thread.id = newID
@@ -736,11 +833,19 @@ func (c *messageCache) deleteThreadLocked(lightspeedID int64) {
 	id := c.mappedThreadIDLocked(lightspeedID)
 	delete(c.threads, id)
 	delete(c.threads, lightspeedID)
+	c.deleteParticipantNicknamesLocked(id)
+	c.deleteParticipantNicknamesLocked(lightspeedID)
+	c.compactParticipantNicknameOrderLocked()
 	for _, threadID := range []int64{id, lightspeedID} {
 		for messageID := range c.messagesByThread[threadID] {
 			c.removeMessageLocked(threadID, messageID)
 		}
 		delete(c.messagesByThread, threadID)
+	}
+	for key, mappedID := range c.hybridThreadAliases {
+		if key == id || key == lightspeedID || mappedID == id || mappedID == lightspeedID {
+			delete(c.hybridThreadAliases, key)
+		}
 	}
 	delete(c.threadAliases, lightspeedID)
 }
@@ -829,6 +934,35 @@ func (c *messageCache) senderNameLocked(senderID int64, fromMe bool) string {
 	return "User " + strconv.FormatInt(senderID, 10)
 }
 
+func (c *messageCache) senderNameInThreadLocked(threadID, senderID int64, fromMe bool) string {
+	if !fromMe && c.selfID != senderID {
+		key := cachedParticipantNicknameKey{threadID: threadID, contactID: senderID}
+		if nickname := c.participantNicknames[key]; nickname != "" {
+			return nickname
+		}
+	}
+	return c.senderNameLocked(senderID, fromMe)
+}
+
+func (c *messageCache) otherParticipantNicknameLocked(thread *cachedThread) string {
+	if c.selfID <= 0 {
+		return ""
+	}
+	var selectedID int64
+	var selectedName string
+	for key, nickname := range c.participantNicknames {
+		if key.threadID != thread.id || key.contactID == c.selfID || nickname == "" {
+			continue
+		}
+		if selectedID != 0 && selectedID != key.contactID {
+			return ""
+		}
+		selectedID = key.contactID
+		selectedName = nickname
+	}
+	return selectedName
+}
+
 func (c *messageCache) conversations() []conversation {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -849,7 +983,9 @@ func (c *messageCache) conversations() []conversation {
 	for _, thread := range threads {
 		title := strings.TrimSpace(thread.name)
 		if thread.threadType.IsOneToOne() || thread.threadType == table.UNKNOWN_THREAD_TYPE {
-			if c.contacts[thread.id] != "" {
+			if nickname := c.otherParticipantNicknameLocked(thread); nickname != "" {
+				title = nickname
+			} else if c.contacts[thread.id] != "" {
 				title = c.contacts[thread.id]
 			} else if c.contacts[thread.lightspeedID] != "" {
 				title = c.contacts[thread.lightspeedID]
@@ -862,9 +998,13 @@ func (c *messageCache) conversations() []conversation {
 		if preview != "" && thread.snippetSender != 0 {
 			preview = c.senderNameLocked(thread.snippetSender, false) + ": " + preview
 		}
-		items = append(items, conversation{
+		item := conversation{
 			ID: strconv.FormatInt(thread.id, 10), Title: title, Preview: preview, Encrypted: thread.encrypted,
-		})
+		}
+		if thread.lightspeedID > 0 && thread.lightspeedID != thread.id {
+			item.ThreadKey = strconv.FormatInt(thread.lightspeedID, 10)
+		}
+		items = append(items, item)
 	}
 	return items
 }
@@ -893,7 +1033,7 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 	ordered := c.sortedMessagesLocked(id)
 	pending := make([]pendingMessage, 0, len(ordered))
 	for _, msg := range ordered {
-		sender := c.senderNameLocked(msg.senderID, msg.fromMe)
+		sender := c.senderNameInThreadLocked(id, msg.senderID, msg.fromMe)
 		emittedAttachment := false
 		for _, attachmentID := range msg.attachmentIDs {
 			attachment, ok := c.attachmentsByID[cachedRegularAttachmentKey{threadID: id, attachmentID: attachmentID}]

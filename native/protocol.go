@@ -40,6 +40,7 @@ type conversation struct {
 	Title     string `json:"title"`
 	Preview   string `json:"preview"`
 	Encrypted bool   `json:"encrypted"`
+	ThreadKey string `json:"thread_key,omitempty"`
 }
 
 type message struct {

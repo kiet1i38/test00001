@@ -370,3 +370,19 @@ async def test_operations_before_start_raise_without_spawning(normal):
         await backend.conversations()
 
     assert read_log(log) == []  # no subprocess was spawned
+
+
+def test_conversation_parser_tolerates_optional_thread_key():
+    backend = ProtocolBackend("unused")
+    conversation = backend._parse_conversation(
+        {
+            "id": "1000002",
+            "title": "Example",
+            "preview": "Preview",
+            "encrypted": True,
+            "thread_key": "1000001",
+        }
+    )
+    assert conversation == Conversation(
+        id="1000002", title="Example", preview="Preview", encrypted=True
+    )
