@@ -8,6 +8,7 @@ require (
 	go.mau.fi/mautrix-meta v0.2612.0
 	go.mau.fi/util v0.12.0
 	go.mau.fi/whatsmeow v0.0.0-20261216125811-64f1e9c15737
+	golang.org/x/term v0.49.0
 	google.golang.org/protobuf v1.36.12
 )
 

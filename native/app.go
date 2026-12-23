@@ -62,6 +62,7 @@ type app struct {
 	started       bool
 	encryptedErr  string
 	connectionErr string
+	historyOpened map[int64]bool
 	closeOnce     sync.Once
 }
 
@@ -108,6 +109,23 @@ func asEncryptedTransport(client *encryptedClient) encryptedTransport {
 		return nil
 	}
 	return client
+}
+
+// claimHistoryOpen records a history load attempt for the thread and reports
+// whether this is the first attempt for it in the current session. Attempts
+// are tracked under the app lock and are never repeated automatically, even
+// after a failure.
+func (a *app) claimHistoryOpen(threadID int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.historyOpened == nil {
+		a.historyOpened = make(map[int64]bool)
+	}
+	if a.historyOpened[threadID] {
+		return false
+	}
+	a.historyOpened[threadID] = true
+	return true
 }
 
 func (a *app) start(ctx context.Context) error {
@@ -201,18 +219,39 @@ func (a *app) start(ctx context.Context) error {
 	a.started = true
 	a.connectionErr = ""
 	a.encryptedErr = ""
+	a.historyOpened = make(map[int64]bool)
 	if encryptedErr != nil {
 		a.encryptedErr = safeNetworkError(encryptedErr, "encrypted transport is unavailable; encrypted chats cannot be used until the helper is restarted")
 	}
 	a.mu.Unlock()
+	if err := a.lookupRequestedGroup(ctx); err != nil {
+		a.mu.Lock()
+		a.sessionCancel = nil
+		a.client = nil
+		a.lightspeed = nil
+		a.encrypted = nil
+		a.started = false
+		a.connectionErr = ""
+		a.encryptedErr = ""
+		a.mu.Unlock()
+		sessionCancel()
+		if encrypted != nil {
+			encrypted.Close()
+		}
+		client.Disconnect()
+		return err
+	}
 	go a.backfill(sessionCtx, client)
-	return a.lookupRequestedGroup(ctx)
+	return nil
 }
 
 func (a *app) handleEvent(client *messagix.Client) messagix.EventHandler {
 	return func(ctx context.Context, event any) {
 		switch event := event.(type) {
 		case *table.LSTable:
+			if event == nil {
+				return
+			}
 			a.cache.ingest(event)
 			client.PostHandlePublishResponse(event)
 		case *messagix.ConnectedEvent:
@@ -224,6 +263,9 @@ func (a *app) handleEvent(client *messagix.Client) messagix.EventHandler {
 			a.connectionErr = ""
 			a.mu.Unlock()
 		case *messagix.PermanentErrorEvent:
+			if event == nil {
+				return
+			}
 			a.mu.Lock()
 			a.connectionErr = safeNetworkError(event.Err, "Messenger connection failed; restart the helper before sending")
 			a.mu.Unlock()
@@ -266,6 +308,20 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 				encryptedErr = "encrypted transport is unavailable; encrypted history cannot be loaded"
 			}
 			return nil, errors.New(encryptedErr)
+		}
+		if ec, ok := encrypted.(*encryptedClient); ok {
+			if ec == nil {
+				// A typed nil must not reach the transport methods.
+				if encryptedErr == "" {
+					encryptedErr = "encrypted transport is unavailable; encrypted history cannot be loaded"
+				}
+				return nil, errors.New(encryptedErr)
+			}
+			if a.claimHistoryOpen(threadID) {
+				if err := a.readHistory(ctx, thread); err != nil && !a.cache.hasMessages(threadID) {
+					return nil, errors.New(safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
+				}
+			}
 		}
 		checker, ok := encrypted.(encryptedAttachmentChecker)
 		if !ok {

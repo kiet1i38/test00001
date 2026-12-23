@@ -316,3 +316,125 @@ func TestCacheEncryptedEventDoesNotOverwriteRegularThread(t *testing.T) {
 		t.Fatalf("encrypted event entered regular thread: %#v", messages)
 	}
 }
+
+func TestCacheSameBatchActiveRowsSurviveTombstones(t *testing.T) {
+	cache := newMessageCache()
+	cache.ingest(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+		{ThreadKey: 1, ThreadType: table.GROUP_THREAD},
+		{ThreadKey: 2, ThreadType: table.GROUP_THREAD},
+		{ThreadKey: 3, ThreadType: table.GROUP_THREAD},
+		{ThreadKey: 4, ThreadType: table.GROUP_THREAD},
+	}})
+	cache.ingest(&table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			{ThreadKey: 1, ThreadType: table.GROUP_THREAD},
+		},
+		LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{
+			{ThreadKey: 2, ThreadType: table.GROUP_THREAD},
+		},
+		LSVerifyThreadExists: []*table.LSVerifyThreadExists{
+			{ThreadKey: 3, ThreadType: table.GROUP_THREAD},
+		},
+		LSInsertNewMessageRange: []*table.LSInsertNewMessageRange{
+			{ThreadKey: 4},
+		},
+		LSDeleteThread: []*table.LSDeleteThread{
+			{ThreadKey: 1},
+			{ThreadKey: 3},
+		},
+		LSDeletePartialThread: []*table.LSDeletePartialThread{
+			{ThreadKey: 2},
+		},
+		LSHybridThreadDelete: []*table.LSHybridThreadDelete{
+			{ThreadKey: 4},
+		},
+	})
+	for threadID := int64(1); threadID <= 4; threadID++ {
+		if _, ok := cache.thread(threadID); !ok {
+			t.Errorf("thread %d with a same-batch active row was deleted", threadID)
+		}
+	}
+
+	cache.ingest(&table.LSTable{
+		LSDeleteThread: []*table.LSDeleteThread{
+			{ThreadKey: 1},
+			{ThreadKey: 3},
+		},
+		LSDeletePartialThread: []*table.LSDeletePartialThread{
+			{ThreadKey: 2},
+		},
+		LSHybridThreadDelete: []*table.LSHybridThreadDelete{
+			{ThreadKey: 4},
+		},
+	})
+	for threadID := int64(1); threadID <= 4; threadID++ {
+		if _, ok := cache.thread(threadID); ok {
+			t.Errorf("thread %d survived a delete-only batch", threadID)
+		}
+	}
+}
+
+func TestCacheHybridTombstonesYieldToSameBatchMapping(t *testing.T) {
+	tests := []struct {
+		name          string
+		addDelete     func(*table.LSTable)
+		legacyCleanup bool
+	}{
+		{name: "delete", addDelete: func(tbl *table.LSTable) {
+			tbl.LSDeleteThread = []*table.LSDeleteThread{{ThreadKey: 55}}
+		}},
+		{name: "partial delete", addDelete: func(tbl *table.LSTable) {
+			tbl.LSDeletePartialThread = []*table.LSDeletePartialThread{{ThreadKey: 55}}
+		}},
+		{name: "hybrid legacy delete", legacyCleanup: true, addDelete: func(tbl *table.LSTable) {
+			tbl.LSHybridThreadDelete = []*table.LSHybridThreadDelete{{ThreadKey: 55}}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cache := newMessageCache()
+			cache.putEncryptedMessage(99, 2, "event-id", "hello", 100)
+			tbl := &table.LSTable{LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+				ThreadKey: 55, ThreadJID: 99, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+			}}}
+			test.addDelete(tbl)
+			cache.ingest(tbl)
+
+			thread, ok := cache.thread(99)
+			if !ok || !thread.encrypted || thread.lightspeedID != 55 {
+				t.Fatalf("same-batch mapping did not preserve encrypted thread: %#v, %t", thread, ok)
+			}
+			if messages := cache.messages(99); len(messages) != 1 {
+				t.Fatalf("same-batch mapping lost %d encrypted messages, want 1", len(messages))
+			}
+			if _, ok := cache.thread(55); ok {
+				t.Fatal("raw hybrid ID was exposed as a separate conversation")
+			}
+
+			deleteOnly := &table.LSTable{}
+			test.addDelete(deleteOnly)
+			cache.ingest(deleteOnly)
+			if test.legacyCleanup {
+				if _, ok := cache.thread(99); !ok {
+					t.Fatal("legacy row cleanup removed the mapped encrypted thread")
+				}
+				if messages := cache.messages(99); len(messages) != 1 {
+					t.Fatalf("legacy row cleanup left %d encrypted messages, want 1", len(messages))
+				}
+				cache.ingest(&table.LSTable{LSDeleteThread: []*table.LSDeleteThread{{ThreadKey: 55}}})
+			}
+			if _, ok := cache.thread(99); ok {
+				t.Fatal("mapped encrypted thread survived a true delete-only batch")
+			}
+			if messages := cache.messages(99); len(messages) != 0 {
+				t.Fatalf("delete-only batch left %d encrypted messages", len(messages))
+			}
+			cache.mu.RLock()
+			_, aliasRemaining := cache.threadAliases[55]
+			cache.mu.RUnlock()
+			if aliasRemaining {
+				t.Fatal("delete-only batch left the hybrid alias behind")
+			}
+		})
+	}
+}

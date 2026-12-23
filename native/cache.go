@@ -204,6 +204,36 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, mapping.TimestampMS)
 	}
 
+	activeThreads := make(map[int64]struct{})
+	addActiveThread := func(threadID int64) {
+		if threadID == 0 {
+			return
+		}
+		activeThreads[threadID] = struct{}{}
+		activeThreads[c.mappedThreadIDLocked(threadID)] = struct{}{}
+	}
+	for _, thread := range tbl.LSVerifyThreadExists {
+		addActiveThread(thread.ThreadKey)
+	}
+	for _, thread := range tbl.LSUpdateOrInsertThread {
+		addActiveThread(thread.ThreadKey)
+	}
+	for _, messageRange := range tbl.LSInsertNewMessageRange {
+		addActiveThread(messageRange.ThreadKey)
+	}
+	for _, thread := range tbl.LSDeleteThenInsertThread {
+		addActiveThread(thread.ThreadKey)
+	}
+	for _, mapping := range tbl.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
+		addActiveThread(mapping.ThreadJID)
+	}
+	for _, mapping := range tbl.LSVerifyHybridThreadExists {
+		addActiveThread(mapping.ThreadJID)
+	}
+	for _, mapping := range tbl.LSCreateOpenToE2EEThreadLink {
+		addActiveThread(mapping.ArmadilloThreadID)
+	}
+
 	for _, thread := range tbl.LSDeleteThenInsertThread {
 		c.upsertThreadLocked(thread.ThreadKey, thread.ThreadName, thread.Snippet, thread.FolderName,
 			thread.ThreadType, thread.LastActivityTimestampMs, thread.SnippetSenderContactId)
@@ -272,14 +302,28 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 			c.removeMessageLocked(ref.threadID, ref.id)
 		}
 	}
+	deleteThreadIfInactive := func(threadID int64) {
+		if _, active := activeThreads[threadID]; active {
+			return
+		}
+		if _, active := activeThreads[c.mappedThreadIDLocked(threadID)]; active {
+			return
+		}
+		c.deleteThreadLocked(threadID)
+	}
 	for _, del := range tbl.LSDeleteThread {
-		c.deleteThreadLocked(del.ThreadKey)
+		deleteThreadIfInactive(del.ThreadKey)
 	}
 	for _, del := range tbl.LSDeletePartialThread {
-		c.deleteThreadLocked(del.ThreadKey)
+		deleteThreadIfInactive(del.ThreadKey)
 	}
 	for _, del := range tbl.LSHybridThreadDelete {
-		c.deleteThreadLocked(del.ThreadKey)
+		if mappedID, mapped := c.threadAliases[del.ThreadKey]; mapped && mappedID != 0 && mappedID != del.ThreadKey {
+			if thread := c.threads[mappedID]; thread != nil && thread.encrypted {
+				continue
+			}
+		}
+		deleteThreadIfInactive(del.ThreadKey)
 	}
 	c.boundThreadsLocked()
 }

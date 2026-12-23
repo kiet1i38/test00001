@@ -49,6 +49,18 @@ The setup command uses a hidden terminal prompt for a cookie header or JSON obje
 
 Cookies are private credentials. They are saved atomically as `${XDG_CONFIG_HOME:-~/.config}/m-tui/cookies.json`, with the `m-tui` directory set to `0700` and the file to `0600`. Never commit or share this file.
 
+### Optional encrypted-history restore (one time)
+
+To register this installation as an encrypted-history device, run:
+
+```sh
+uv run m-tui restore
+```
+
+The native helper prompts for your private PIN directly in the terminal and uses Messenger secure storage to register the device. The `restore` command has no PIN argument or environment variable: never put the PIN in command-line arguments, environment variables, scripts, logs, or source code, and never share it with anyone. The terminal prompt is the only place to enter it.
+
+Restore is optional and normally needed only once. After it succeeds, start `uv run m-tui` normally. For each supported encrypted chat you open, m-tui fetches the latest 50 supported history items. Support is limited: this is not a complete message archive, and older, unsupported, or unavailable items may be missing.
+
 ## Controls
 
 Available keys:
@@ -73,7 +85,24 @@ The native helper uses `go.mau.fi/mautrix-meta` `v0.2612.0`: `messagix` `LoadMes
 
 Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`; its directory is set to `0700` and the database to `0600`. Treat session, cookie, and encrypted device files as private credentials, and never commit or share them.
 
-History is limited to what sync returns, followed by live events; it is not a complete message archive. Encrypted history may be incomplete when older messages are not returned by sync or the encrypted transport is unavailable. This is unofficial software and may break or carry account and terms-of-service risk. Live behavior is unverified.
+### Regional hosts and known group links
+
+`M_TUI_FACEBOOK_HOST` accepts exactly two case-sensitive host overrides:
+
+- `web.facebook.com` (the default)
+- `www.facebook.com`
+
+For example, `M_TUI_FACEBOOK_HOST=www.facebook.com uv run m-tui` selects the `www` host. Values other than those two exact hostnames, including URLs with a scheme or path, fall back to `web.facebook.com`.
+
+For a known encrypted group link, `M_TUI_GROUP_ID` selects the group by its canonical positive signed 64-bit decimal ID: digits only, with no leading zeros, sign, or whitespace. Replace the placeholder below with the digits from the known group link; do not use a group name, invite URL, or arbitrary conversation ID:
+
+```sh
+M_TUI_GROUP_ID='<positive-decimal-group-id>' uv run m-tui
+```
+
+At startup, m-tui asks Messenger to confirm the group identity and title before adding it to the inbox. Invalid, unconfirmed, or conflicting identities prevent startup rather than guessing which group to use. These settings contain configuration only; do not add personal data to documentation or command examples.
+
+History is limited to what sync returns, followed by live events. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send may fail or remain unconfirmed, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
 
 ## Testing
 

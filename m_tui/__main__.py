@@ -1,8 +1,9 @@
-"""Console entry point for messaging, offline demo, and one-time login."""
+"""Console entry point for messaging, offline demo, login, and restore."""
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 
 from .models import BackendError
@@ -20,8 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("login",),
-        help="run one visible Facebook login instead of starting the messenger",
+        choices=("login", "restore"),
+        help="run one-time login or encrypted-device restore instead of starting the messenger",
     )
     args = parser.parse_args(argv)
 
@@ -31,6 +32,24 @@ def main(argv: list[str] | None = None) -> int:
         from .login import main as login_main
 
         return login_main()
+
+    if args.command == "restore":
+        if args.demo:
+            parser.error("--demo cannot be combined with restore")
+        from .protocol import _default_binary_path
+
+        try:
+            # The native helper prompts for the PIN directly on the inherited
+            # terminal; this wrapper never accepts or forwards a PIN.
+            completed = subprocess.run(
+                [_default_binary_path(), "--restore"],
+                shell=False,
+                check=False,
+            )
+        except (BackendError, OSError) as exc:
+            print(f"m-tui: {exc}", file=sys.stderr)
+            return 1
+        return completed.returncode
 
     if args.demo:
         from .demo import DemoBackend

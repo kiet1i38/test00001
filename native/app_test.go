@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
@@ -386,4 +388,77 @@ func TestMessagesEncryptedAttachmentUsesRealMessageID(t *testing.T) {
 	if len(encrypted.hasCalls) != 2 || encrypted.hasCalls[1] != (routerTestDownloadCall{threadID: 99, messageID: "real-media-id"}) {
 		t.Fatalf("HasAttachment did not receive real message IDs: %#v", encrypted.hasCalls)
 	}
+}
+
+func TestRunMainRejectsUnknownArgsWithoutEchoingThem(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "unknown flag", args: []string{"--bogus"}},
+		{name: "positional command", args: []string{"restore"}},
+		{name: "secret bearing flag", args: []string{"--pin", "0000"}},
+		{name: "restore with extra arg", args: []string{"--restore", "extra"}},
+		{name: "repeated restore", args: []string{"--restore", "--restore"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if code := runMain(test.args, &stderr); code != 2 {
+				t.Fatalf("runMain(%q) = %d, want 2", test.args, code)
+			}
+			// The rejection must be the generic usage line only: no argument
+			// text is echoed back, so secrets passed by mistake stay secret.
+			if out := stderr.String(); out != "usage: m-tui-protocol [--restore]\n" {
+				t.Fatalf("unexpected rejection output for %q: %q", test.args, out)
+			}
+		})
+	}
+}
+
+func TestClaimHistoryOpenOncePerSession(t *testing.T) {
+	a := newApp()
+	t.Cleanup(a.cancel)
+	if !a.claimHistoryOpen(99) {
+		t.Fatal("first claim was rejected")
+	}
+	if a.claimHistoryOpen(99) {
+		t.Fatal("second claim for the same thread was accepted")
+	}
+	if !a.claimHistoryOpen(100) {
+		t.Fatal("claim for a different thread was rejected")
+	}
+}
+
+func TestMessagesEncryptedTypedNilTransportIsUnavailable(t *testing.T) {
+	a := newRouterTestApp(t, routerTestThread(99, table.ENCRYPTED_OVER_WA_ONE_TO_ONE))
+	var ec *encryptedClient
+	a.encrypted = ec
+	if _, err := a.messages(context.Background(), 99); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("expected unavailable error for typed nil transport, got %v", err)
+	}
+}
+
+func TestMessagesEncryptedPeerDoubleDoesNotClaimHistory(t *testing.T) {
+	a := newRouterTestApp(t, routerTestThread(99, table.ENCRYPTED_OVER_WA_ONE_TO_ONE))
+	a.encrypted = &routerTestConfirmedEncrypted{}
+	if _, err := a.messages(context.Background(), 99); err != nil {
+		t.Fatalf("messages: %v", err)
+	}
+	if !a.claimHistoryOpen(99) {
+		t.Fatal("non-*encryptedClient transport consumed the history attempt")
+	}
+}
+
+func TestHandleEventIgnoresTypedNilEvents(t *testing.T) {
+	a := newApp()
+	t.Cleanup(a.cancel)
+	handler := a.handleEvent(nil)
+	var tbl *table.LSTable
+	var perm *messagix.PermanentErrorEvent
+	var conn *messagix.ConnectedEvent
+	handler(context.Background(), tbl)
+	handler(context.Background(), perm)
+	handler(context.Background(), conn)
+	handler(context.Background(), nil)
 }

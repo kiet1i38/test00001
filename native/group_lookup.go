@@ -125,7 +125,7 @@ func cacheConfirmedRequestedGroup(cache *messageCache, ec *encryptedClient, id i
 func (a *app) lookupRequestedGroup(ctx context.Context) error {
 	raw := os.Getenv(requestedGroupIDEnv)
 	if raw == "" {
-		return nil
+		return a.lookupRequestedDirect(ctx)
 	}
 	id, requested, err := parseRequestedGroup(raw)
 	if err != nil {

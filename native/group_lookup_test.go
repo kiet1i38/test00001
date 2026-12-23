@@ -81,6 +81,7 @@ func requireGroupNotConfigured(t *testing.T, ec *encryptedClient, id int64) {
 
 func TestLookupRequestedGroupAbsentEnvIsNoop(t *testing.T) {
 	t.Setenv(requestedGroupIDEnv, "")
+	t.Setenv(requestedDirectIDEnv, "")
 	called := false
 	stubRequestedGroupInfo(t, func(context.Context, *whatsmeow.Client, waTypes.JID) (*waTypes.GroupInfo, error) {
 		called = true
