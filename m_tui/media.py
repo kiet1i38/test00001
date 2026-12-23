@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image as PILImage
@@ -34,6 +36,17 @@ _MP4_MAGIC = b"\x00\x00\x00"
 
 class MediaError(Exception):
     """A media operation failed with a message safe to show the user."""
+
+
+@dataclass(frozen=True)
+class VideoMetadata:
+    """Stream properties needed to size and clock inline playback."""
+
+    duration: float = 0.0
+    width: int = 0
+    height: int = 0
+    rotation: int = 0
+    has_audio: bool = False
 
 
 def media_cache_dir(environ: dict[str, str] | None = None) -> Path:
@@ -61,7 +74,7 @@ def media_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, s
 
 
 def poster_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, str] | None = None) -> Path:
-    return media_cache_dir(environ) / (media_cache_key(thread_id, attachment_id) + ".poster.jpg")
+    return media_cache_dir(environ) / (media_cache_key(thread_id, attachment_id) + ".poster2.jpg")
 
 
 def detect_media_kind(data: bytes) -> str:
@@ -137,6 +150,7 @@ def delete_cached_media(thread_id: str, attachment_id: str, *, environ: dict[str
     for path in (
         cache_dir / media_cache_key(thread_id, attachment_id),
         cache_dir / (media_cache_key(thread_id, attachment_id) + ".poster.jpg"),
+        cache_dir / (media_cache_key(thread_id, attachment_id) + ".poster2.jpg"),
     ):
         try:
             path.unlink()
@@ -230,8 +244,51 @@ def probe_video_duration(path: Path) -> float:
         raise MediaError("ffprobe returned an unparseable duration") from exc
 
 
+def probe_video_metadata(path: Path) -> VideoMetadata:
+    """Probe duration, displayed dimensions, rotation, and audio presence."""
+    if not path.is_absolute():
+        raise MediaError("video probe requires an absolute cache path")
+    result = _run_fftool([
+        "ffprobe",
+        "-v", "error",
+        "-show_streams",
+        "-show_format",
+        "-of", "json",
+        "-i", str(path),
+    ])
+    if result.returncode != 0:
+        raise MediaError("ffprobe could not read the media file")
+    try:
+        payload = json.loads(result.stdout.decode("utf-8"))
+        streams = payload.get("streams", [])
+        video = next(stream for stream in streams if stream.get("codec_type") == "video")
+        duration = float(payload.get("format", {}).get("duration", 0.0) or 0.0)
+        if not duration:
+            duration = float(video.get("duration", 0.0) or 0.0)
+        width = int(video.get("width", 0) or 0)
+        height = int(video.get("height", 0) or 0)
+        rotation = int(video.get("tags", {}).get("rotate", 0) or 0)
+        for side_data in video.get("side_data_list", []):
+            if "rotation" in side_data:
+                rotation = int(side_data["rotation"])
+                break
+        # ffmpeg autorotates before filtering.  Swap the probe dimensions
+        # for quarter turns so the scale destination has the displayed aspect.
+        if abs(rotation) % 180 == 90:
+            width, height = height, width
+        return VideoMetadata(
+            duration=max(0.0, duration),
+            width=max(0, width),
+            height=max(0, height),
+            rotation=rotation,
+            has_audio=any(stream.get("codec_type") == "audio" for stream in streams),
+        )
+    except (ValueError, TypeError, StopIteration, json.JSONDecodeError) as exc:
+        raise MediaError("ffprobe returned unparseable video metadata") from exc
+
+
 def extract_poster_frame(source: Path, dest: Path) -> Path:
-    """Extract the first frame of a video/GIF as a JPEG poster via ffmpeg."""
+    """Extract a representative video/GIF frame as a JPEG poster via ffmpeg."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".poster-", suffix=".jpg")
     os.close(fd)
@@ -241,6 +298,7 @@ def extract_poster_frame(source: Path, dest: Path) -> Path:
             "-y",
             "-v", "error",
             "-i", str(source),
+            "-vf", "thumbnail=90",
             "-frames:v", "1",
             "-q:v", "3",
             tmp_name,
@@ -327,6 +385,7 @@ def build_mpv_args(
     loop: bool,
     kitty_graphics: bool,
     input_conf_path: Path | None = None,
+    start_position: float = 0.0,
 ) -> list[str]:
     """Build the mpv argument list; always a list, never a shell string.
 
@@ -346,6 +405,8 @@ def build_mpv_args(
         args.append(f"--input-conf={input_conf_path}")
     if loop:
         args.append("--loop-file=inf")
+    if start_position > 0:
+        args.append(f"--start={max(0.0, start_position):.3f}")
     args.append("--")
     args.append(str(path))
     return args

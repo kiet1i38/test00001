@@ -75,8 +75,9 @@ Available keys:
 | `r` | Reply to the selected message; the reply bar shows the captured target |
 | `e` | React to the selected message with the emoji picker; Backspace removes your existing reaction |
 | `u` | Unsend the selected own message after an explicit confirmation (Cancel is the default) |
-| `o` | Open a photo in a larger view, play a video/GIF in mpv, or retry a failed media download |
-| Esc | Leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
+| `o` | Open a photo in a larger view, play/pause a video/GIF inline, or retry a failed media download |
+| `f` | Open the selected video in full-screen mpv at the current inline position |
+| Esc | Stop inline playback first (keeping the message selected), then leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
 | Ctrl+r | Refresh |
 | Ctrl+q | Quit |
 | F2 | Open the emoji picker and insert an emoji at the cursor |
@@ -92,16 +93,20 @@ Message selection is tied to the message ID, so refreshes do not move it to a ne
 
 Photos and videos appear directly in the message list. Images are rendered with the best available terminal graphics protocol (kitty/TGP on Ghostty, sixel where supported, coloured half-blocks otherwise). Videos and animated GIFs show a poster frame with a `▶ video m:ss, press o to play` hint.
 
-- `o` on a photo opens a larger modal view; Esc closes it.
-- `o` on a video/GIF plays it in mpv inside the same terminal (`--vo=kitty` when kitty graphics are available, `--vo=tct` otherwise). Press `q` or Esc in mpv to return to the exact same chat position.
+- `o` on a photo opens a larger modal view; Esc closes it and frees its terminal image.
+- `o` on a video plays inline in the poster's exact cell box, with sound when an audio track and mpv are available. The chat remains visible and usable. `o` again pauses/resumes; the first Esc stops and restores the poster without clearing selection. Playback ends back at the poster.
+- GIFs loop inline and silently until stopped. Only one inline video plays at a time; starting another stops the first. Active hints show position/duration and update twice per second without rebuilding the message.
+- Inline frames are decoded by ffmpeg at a target 15 fps into a bounded queue. Ghostty/kitty uses two alternating image ids, raw zlib-compressed RGB, and atomic transmit/switch/delete writes through Textual's driver. Other terminals use coloured half-blocks at about 8 fps. Drawing pauses while the video is scrolled out of view; audio continues.
+- `f` on a selected video opens the full-screen mpv view at the current position. Full-screen mpv uses `--vo=kitty` when kitty graphics are available and `--vo=tct` otherwise; `q` or Esc returns to the same chat position.
 - Media is downloaded automatically for the open chat (images and videos up to 16 MiB, newest first, one at a time), including your own sent messages. Audio and file attachments are never auto-downloaded; they show a `File: name, press F5 to save` line.
 - A failed download shows a retry hint; press `o` to retry. Failures never loop automatically.
+- Refreshes, reactions, new messages, typing, scrolling, and sending do not restart the player. Modal dialogs pause it. Chat changes, unsend, resize, errors, and quit clean up decoder/audio children, IPC sockets, and terminal image ids; resize restarts at the same position and new cell size.
 
 Media is cached in `${XDG_CACHE_HOME:-~/.cache}/m-tui/media` (directory `0700`, files `0600`, atomic writes). File names are SHA-256 hashes of the thread and attachment IDs — never raw IDs or sender-supplied names. The cache is capped at 200 MiB with oldest files removed first. Cached media is deleted when its message is unsent.
 
-Media is treated as untrusted: types are detected from content (magic bytes), image decoding is capped at 40 MP with DecompressionBomb warnings treated as errors, and ffmpeg/ffprobe run with a timeout, `-nostdin`, and `-protocol_whitelist file,pipe`.
+Media is treated as untrusted: types are detected from content (magic bytes), image decoding is capped at 40 MP with DecompressionBomb warnings treated as errors, and ffmpeg/ffprobe run with a timeout, `-nostdin`, and `-protocol_whitelist file,pipe`. Inline children use argument lists and absolute cache paths; audio mpv has a private `0700` IPC directory, and Linux children receive a parent-death signal through an exec wrapper rather than `preexec_fn`.
 
-**Optional tools:** `mpv` (for video/GIF playback) and `ffmpeg`/`ffprobe` (for poster frame extraction and duration probing) are optional. Without mpv, pressing `o` on a video shows a clear message and F5 save still works. Without ffmpeg, videos show a generic hint instead of a poster frame.
+**Optional tools:** `mpv` (for audio and full-screen playback) and `ffmpeg`/`ffprobe` (for posters, metadata, and inline frames) are optional. Without mpv, inline video plays silently with a monotonic clock and says so once; F5 save still works. Without ffmpeg, `o` uses the existing full-screen mpv path and videos show a generic hint instead of a poster frame. If both are missing, the app shows a clear error.
 
 Text messages support Unicode, including emoji. Image attachments must be JPEG or PNG; file attachments can be documents. Attachments are limited to 16 MiB per file.
 

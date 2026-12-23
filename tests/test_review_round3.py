@@ -334,8 +334,8 @@ async def test_real_mp4_shows_poster_and_hint(tmp_path, monkeypatch):
 
 
 @skip_no_ffmpeg
-async def test_real_mp4_plays_with_o(tmp_path, monkeypatch):
-    """Item 2: 'o' on a real MP4 calls mpv with the cached path."""
+async def test_real_mp4_plays_fullscreen_with_f(tmp_path, monkeypatch):
+    """Item 2: 'f' on a real MP4 calls mpv with the cached path."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     backend = DemoBackend()
 
@@ -394,7 +394,7 @@ async def test_real_mp4_plays_with_o(tmp_path, monkeypatch):
             app._refresh_message_render(force=True)
             await settle(pilot)
 
-            await pilot.press("o")
+            await pilot.press("f")
             await settle(pilot)
 
             assert len(mpv_calls) == 1, f"expected 1 mpv call, got {len(mpv_calls)}"
@@ -490,8 +490,8 @@ async def test_video_without_ffmpeg_still_playable(tmp_path, monkeypatch):
 
 
 @skip_no_ffmpeg
-async def test_returning_from_video_preserves_app_state(tmp_path, monkeypatch):
-    """Item 3: returning from mpv must NOT wipe the app state.
+async def test_returning_from_fullscreen_video_preserves_app_state(tmp_path, monkeypatch):
+    """Item 3: returning from full-screen mpv must NOT wipe app state.
     Currently self.refresh(recompose=True) on the App rebuilds everything."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     backend = DemoBackend()
@@ -556,8 +556,8 @@ async def test_returning_from_video_preserves_app_state(tmp_path, monkeypatch):
             cursor_before = app._message_cursor_id
             message_count_before = len(app._current_messages)
 
-            # Play the video.
-            await pilot.press("o")
+            # Play the video full screen.
+            await pilot.press("f")
             await settle(pilot, count=10)
 
             # Capture state after.
@@ -638,7 +638,7 @@ async def test_returning_from_video_nonzero_exit(tmp_path, monkeypatch):
             app._refresh_message_render(force=True)
             await settle(pilot)
 
-            await pilot.press("o")
+            await pilot.press("f")
             await settle(pilot, count=10)
 
             # State preserved despite nonzero exit.
@@ -706,7 +706,7 @@ async def test_returning_from_video_oserror(tmp_path, monkeypatch):
             app._refresh_message_render(force=True)
             await settle(pilot)
 
-            await pilot.press("o")
+            await pilot.press("f")
             await settle(pilot, count=10)
 
             assert composer.value == "draft"

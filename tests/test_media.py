@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PILImage
+from PIL import ImageStat
 
 from m_tui.media import (
     MAX_IMAGE_PIXELS,
@@ -39,6 +40,11 @@ def _make_jpeg(width: int = 10, height: int = 10) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="JPEG")
     return buf.getvalue()
+
+
+def _brightness(path: Path) -> float:
+    with PILImage.open(path) as image:
+        return ImageStat.Stat(image.convert("L")).mean[0]
 
 
 # -- cache directory and key ------------------------------------------------
@@ -85,11 +91,15 @@ def test_delete_cached_media_removes_file_and_poster(tmp_path, monkeypatch):
     data = _make_png()
     path = store_in_cache("t1", "a1", data)
     poster = poster_cache_path("t1", "a1")
-    poster.write_bytes(b"poster")
-    assert path.exists() and poster.exists()
+    old_poster = poster.parent / (media_cache_key("t1", "a1") + ".poster.jpg")
+    poster.write_bytes(b"poster2")
+    old_poster.write_bytes(b"poster")
+    assert poster.name.endswith(".poster2.jpg")
+    assert path.exists() and poster.exists() and old_poster.exists()
     delete_cached_media("t1", "a1")
     assert not path.exists()
     assert not poster.exists()
+    assert not old_poster.exists()
 
 
 def test_cache_cap_removes_oldest_first(tmp_path, monkeypatch):
@@ -255,3 +265,61 @@ def test_extract_poster_frame(tmp_path):
     assert result.stat().st_size > 0
     # Poster is a valid JPEG.
     assert result.read_bytes().startswith(b"\xFF\xD8\xFF")
+
+
+def test_extract_poster_frame_skips_black_opening_in_short_clip(tmp_path):
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    video = tmp_path / "black-start.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=black:duration=1:size=64x48:rate=10",
+            "-f", "lavfi", "-i", "testsrc2=duration=1:size=64x48:rate=10",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(video),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    first_frame = tmp_path / "first.jpg"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(video),
+            "-frames:v", "1", str(first_frame),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert _brightness(first_frame) < 1
+
+    poster = extract_poster_frame(video, tmp_path / "poster2.jpg")
+    assert _brightness(poster) > 10
+
+
+def test_extract_poster_frame_one_frame_gif(tmp_path):
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    gif = tmp_path / "one-frame.gif"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=duration=0.1:size=64x48:rate=10",
+            "-frames:v", "1", str(gif),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    poster = extract_poster_frame(gif, tmp_path / "gif-poster.jpg")
+    assert poster.read_bytes().startswith(b"\xFF\xD8\xFF")
+    assert poster.stat().st_size > 0

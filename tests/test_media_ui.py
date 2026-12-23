@@ -16,6 +16,7 @@ from textual.widgets import Input, Static
 from m_tui.app import ConversationView, MessageWidget, MessengerApp, PhotoViewer
 from m_tui.demo import DemoBackend
 from m_tui.media import media_cache_key
+from m_tui.models import Message
 
 
 def _make_png(width: int = 20, height: int = 15) -> bytes:
@@ -29,6 +30,27 @@ def make_app(backend: DemoBackend, *, demo: bool = True) -> MessengerApp:
     app = MessengerApp(backend, demo=demo)
     app.AUTO_REFRESH_SECONDS = 60.0
     return app
+
+
+def _single_video_backend() -> tuple[DemoBackend, Message]:
+    backend = DemoBackend()
+    thread = backend._threads["design"]
+    message = next(
+        (
+            item
+            for item in thread.messages
+            if item.attachment_kind == "video"
+            and b"ftyp" in thread.attachments[item.attachment_id][:12]
+        ),
+        None,
+    )
+    if message is None:
+        pytest.skip("demo MP4 is unavailable")
+    thread.messages = [message]
+    thread.attachments = {
+        message.attachment_id: thread.attachments[message.attachment_id]
+    }
+    return backend, message
 
 
 async def settle(pilot, count: int = 4) -> None:
@@ -304,6 +326,116 @@ async def test_failed_download_shows_retry_hint(cache_env) -> None:
         assert len(app._media_failed) == failure_count
 
 
+async def test_unknown_attachment_recovers_on_second_attempt_after_refresh(cache_env) -> None:
+    backend, message = _single_video_backend()
+    original_download = backend.download
+    attempts = 0
+
+    async def fail_first_download(thread_id, attachment_id, path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("unknown attachment for this conversation")
+        await original_download(thread_id, attachment_id, path)
+
+    backend.download = fail_first_download
+    app = make_app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await open_thread(app, pilot, "design")
+        key = media_cache_key("design", message.attachment_id)
+        await wait_until(pilot, lambda: key in app._media_retry_pending, timeout=5.0)
+        assert attempts == 1
+        assert key not in app._media_failed
+        assert "Loading video..." in log_text(app)
+
+        await app._refresh_all(manual=True)
+        await wait_until(pilot, lambda: key in app._media_ready, timeout=5.0)
+        assert attempts == 2
+        assert key not in app._media_retry_pending
+        assert key not in app._media_failed
+
+
+async def test_unknown_attachment_stops_at_three_attempts_and_manual_retry_shows_error(cache_env) -> None:
+    backend, message = _single_video_backend()
+    attempts = 0
+
+    async def unknown_download(thread_id, attachment_id, path):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("unknown attachment for this conversation")
+
+    backend.download = unknown_download
+    app = make_app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await open_thread(app, pilot, "design")
+        key = media_cache_key("design", message.attachment_id)
+        await wait_until(
+            pilot,
+            lambda: attempts == 1 and key in app._media_retry_pending,
+            timeout=5.0,
+        )
+        await app._refresh_all(manual=True)
+        await wait_until(
+            pilot,
+            lambda: attempts == 2 and key in app._media_retry_pending,
+            timeout=5.0,
+        )
+        assert "Loading video..." in log_text(app)
+        await app._refresh_all(manual=True)
+        await wait_until(
+            pilot,
+            lambda: attempts == 3 and key in app._media_failed,
+            timeout=5.0,
+        )
+        assert key not in app._media_retry_pending
+        assert "unknown attachment for this conversation" in log_text(app)
+
+        await app._refresh_all(manual=True)
+        await settle(pilot, count=10)
+        assert attempts == 3
+
+        async def manual_failure(thread_id, attachment_id, path):
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("helper retry failed")
+
+        backend.download = manual_failure
+        app._message_cursor_thread_id = "design"
+        app._message_cursor_id = message.id
+        app.query_one("#conversation", ConversationView).focus()
+        app._refresh_message_render(force=True)
+        await settle(pilot)
+        await pilot.press("o")
+        await wait_until(
+            pilot,
+            lambda: attempts == 4 and key in app._media_failed,
+            timeout=5.0,
+        )
+        assert "helper retry failed" in static_text(app, "#status")
+
+
+async def test_other_download_errors_are_not_auto_retried_after_refresh(cache_env) -> None:
+    backend, message = _single_video_backend()
+    attempts = 0
+
+    async def failing_download(thread_id, attachment_id, path):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("network down")
+
+    backend.download = failing_download
+    app = make_app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await open_thread(app, pilot, "design")
+        key = media_cache_key("design", message.attachment_id)
+        await wait_until(pilot, lambda: key in app._media_failed, timeout=5.0)
+        assert attempts == 1
+        assert key not in app._media_retry_pending
+        await app._refresh_all(manual=True)
+        await settle(pilot, count=10)
+        assert attempts == 1
+
+
 # -- 'o' key actions ---------------------------------------------------------
 
 
@@ -336,8 +468,8 @@ async def test_o_on_photo_opens_viewer(cache_env) -> None:
         await wait_until(pilot, lambda: not isinstance(app.screen, PhotoViewer))
 
 
-async def test_o_on_video_calls_mpv_with_correct_args(cache_env) -> None:
-    """C: 'o' on a video suspends the app and runs mpv with safe args."""
+async def test_f_on_video_calls_mpv_with_correct_args(cache_env) -> None:
+    """C: 'f' on a video suspends the app and runs mpv with safe args."""
     backend = DemoBackend()
     app = make_app(backend)
 
@@ -367,7 +499,7 @@ async def test_o_on_video_calls_mpv_with_correct_args(cache_env) -> None:
             app._refresh_message_render()
             await settle(pilot)
 
-            await pilot.press("o")
+            await pilot.press("f")
             await settle(pilot)
 
             # Find the mpv call among all subprocess.run calls (ffprobe also runs).
@@ -387,12 +519,14 @@ async def test_o_on_video_calls_mpv_with_correct_args(cache_env) -> None:
             assert mpv_calls[0][1].get("shell", False) is False
 
 
-async def test_o_on_video_without_mpv_shows_message(cache_env) -> None:
-    """C: missing mpv means a clear message, not a crash."""
+async def test_o_on_video_without_ffmpeg_or_mpv_shows_message(cache_env) -> None:
+    """C: missing both tools retains the clear full-screen fallback error."""
     backend = DemoBackend()
     app = make_app(backend)
 
-    with mock.patch("m_tui.app.mpv_available", return_value=False):
+    with mock.patch("m_tui.app.mpv_available", return_value=False), mock.patch(
+        "m_tui.app.ffmpeg_available", return_value=False
+    ):
         async with app.run_test(size=(100, 32)) as pilot:
             await open_thread(app, pilot, "design")
             await wait_until(pilot, lambda: len(app._media_ready) >= 2, timeout=5.0)
