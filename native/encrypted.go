@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	maxEncryptedAttachments      = 128
-	encryptedConnectTimeout      = 15 * time.Second
-	encryptedConnectionPollRange = 25 * time.Millisecond
+	maxEncryptedAttachments         = 128
+	encryptedConnectTimeout         = 15 * time.Second
+	encryptedConnectionPollInterval = 25 * time.Millisecond
 )
 
 type encryptedAttachmentKey struct {
@@ -158,7 +158,7 @@ func waitEncryptedConnection(ctx context.Context, client *whatsmeow.Client) erro
 	}
 	timer := time.NewTimer(encryptedConnectTimeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(encryptedConnectionPollRange)
+	ticker := time.NewTicker(encryptedConnectionPollInterval)
 	defer ticker.Stop()
 	for {
 		if client.IsConnected() && client.IsLoggedIn() {
@@ -517,19 +517,8 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 	if !ok || evt == nil || ec == nil {
 		return
 	}
-	done, err := ec.beginEvent()
-	if err != nil {
-		return
-	}
-	converted, media, convertErr := convertEncryptedIncomingMessage(evt)
-	if convertErr == nil {
-		ec.rememberEncryptedThread(evt.Info.Chat)
-		if media != nil {
-			ec.storeEncryptedAttachment(converted.threadID, converted.messageID, media)
-		}
-	}
-	done()
-	if convertErr != nil || ec.isClosed() || ec.onMessage == nil {
+	converted, err := ec.acceptEvent(evt)
+	if err != nil || ec.isClosed() || ec.onMessage == nil {
 		return
 	}
 	ec.onMessage(
@@ -539,6 +528,23 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 		converted.text,
 		converted.timestampMS,
 	)
+}
+
+func (ec *encryptedClient) acceptEvent(evt *events.FBMessage) (encryptedIncomingMessage, error) {
+	done, err := ec.beginEvent()
+	if err != nil {
+		return encryptedIncomingMessage{}, err
+	}
+	defer done()
+	converted, media, err := convertEncryptedIncomingMessage(evt)
+	if err != nil {
+		return encryptedIncomingMessage{}, err
+	}
+	ec.rememberEncryptedThread(evt.Info.Chat)
+	if media != nil {
+		ec.storeEncryptedAttachment(converted.threadID, converted.messageID, media)
+	}
+	return converted, nil
 }
 
 func (ec *encryptedClient) rememberEncryptedThread(chat waTypes.JID) {
