@@ -56,14 +56,16 @@ type messageReaction struct {
 }
 
 type message struct {
-	Sender       string             `json:"sender"`
-	Text         string             `json:"text"`
-	AttachmentID string             `json:"attachment_id,omitempty"`
-	ID           string             `json:"id,omitempty"`
-	FromMe       bool               `json:"from_me,omitempty"`
-	ReplyTo      *messageReplyTo    `json:"reply_to,omitempty"`
-	Reactions    *[]messageReaction `json:"reactions,omitempty"`
-	Unsent       bool               `json:"unsent,omitempty"`
+	Sender         string             `json:"sender"`
+	Text           string             `json:"text"`
+	AttachmentID   string             `json:"attachment_id,omitempty"`
+	AttachmentKind string             `json:"attachment_kind,omitempty"`
+	AttachmentSize int64              `json:"attachment_size,omitempty"`
+	ID             string             `json:"id,omitempty"`
+	FromMe         bool               `json:"from_me,omitempty"`
+	ReplyTo        *messageReplyTo    `json:"reply_to,omitempty"`
+	Reactions      *[]messageReaction `json:"reactions,omitempty"`
+	Unsent         bool               `json:"unsent,omitempty"`
 }
 
 func errorResponse(format string, args ...any) response {

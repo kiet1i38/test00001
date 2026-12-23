@@ -79,6 +79,17 @@ func TestRegularImageMIME(t *testing.T) {
 	}
 }
 
+func TestRegularValidateDownloadedImage(t *testing.T) {
+	for _, format := range []string{"jpeg", "png", "gif"} {
+		if err := regularValidateDownloadedImage(regularTestImage(t, format)); err != nil {
+			t.Errorf("valid %s was rejected: %v", format, err)
+		}
+	}
+	if err := regularValidateDownloadedImage([]byte("not an image")); err == nil {
+		t.Fatal("malformed image was accepted")
+	}
+}
+
 func TestRegularReadUpload(t *testing.T) {
 	t.Run("arbitrary document", func(t *testing.T) {
 		filePath := filepath.Join(t.TempDir(), "report.txt")
@@ -314,18 +325,24 @@ func TestRegularAttachments(t *testing.T) {
 		},
 	}
 	attachments := regularAttachments(tbl)
-	if len(attachments) != 3 {
-		t.Fatalf("got %d attachments, want 3: %+v", len(attachments), attachments)
+	if len(attachments) != 5 {
+		t.Fatalf("got %d attachments, want 5: %+v", len(attachments), attachments)
 	}
 	if attachments[0].ThreadID != 101 || attachments[0].MessageID != "m1" ||
-		attachments[0].Name != "photo.png" || !attachments[0].Image {
+		attachments[0].Name != "photo.png" || !attachments[0].Image || attachments[0].Kind != "image" {
 		t.Errorf("unexpected blob image conversion: %+v", attachments[0])
 	}
-	if attachments[1].MessageID != "m2" || attachments[1].Name != "report.txt" || attachments[1].Image {
-		t.Errorf("unexpected document conversion: %+v", attachments[1])
+	if attachments[1].MessageID != "m-video" || attachments[1].Kind != "video" {
+		t.Errorf("unexpected video conversion: %+v", attachments[1])
 	}
-	if attachments[2].MessageID != "m3" || attachments[2].Name != "image.jpg" || !attachments[2].Image {
-		t.Errorf("unexpected legacy image conversion: %+v", attachments[2])
+	if attachments[2].MessageID != "m2" || attachments[2].Name != "report.txt" || attachments[2].Image || attachments[2].Kind != "file" {
+		t.Errorf("unexpected document conversion: %+v", attachments[2])
+	}
+	if attachments[3].MessageID != "m3" || attachments[3].Name != "image.jpg" || !attachments[3].Image || attachments[3].Kind != "image" {
+		t.Errorf("unexpected legacy image conversion: %+v", attachments[3])
+	}
+	if attachments[4].MessageID != "m-gif" || attachments[4].Kind != "image" {
+		t.Errorf("unexpected animated image conversion: %+v", attachments[4])
 	}
 	if regularAttachments(nil) != nil {
 		t.Fatal("expected nil table to produce nil attachments")

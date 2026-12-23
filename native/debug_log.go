@@ -1,0 +1,88 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+)
+
+var encryptedDebugLogMu sync.Mutex
+
+var encryptedDebugKinds = map[string]struct{}{
+	"unknown":  {},
+	"message":  {},
+	"reply":    {},
+	"reaction": {},
+	"revoke":   {},
+}
+
+var encryptedDebugReasons = map[string]struct{}{
+	"message dropped: invalid payload":       {},
+	"reply dropped: invalid payload":         {},
+	"reaction dropped: invalid payload":      {},
+	"reaction dropped: event not accepted":   {},
+	"reaction dropped: no event handler":     {},
+	"reaction dropped: target not cached":    {},
+	"reaction waiting: target not cached":    {},
+	"reaction dropped: reaction not applied": {},
+	"reaction applied":                       {},
+	"revoke dropped: invalid payload":        {},
+	"revoke dropped: event not accepted":     {},
+	"revoke dropped: no event handler":       {},
+	"revoke dropped: target unavailable":     {},
+	"revoke dropped: author mismatch":        {},
+	"revoke applied":                         {},
+}
+
+// writeEncryptedDebugLog accepts only fixed kind and reason strings. Event
+// IDs, JIDs, message text, and emoji must never be passed to this function.
+func writeEncryptedDebugLog(kind, reason string) {
+	if _, ok := encryptedDebugKinds[kind]; !ok {
+		return
+	}
+	if _, ok := encryptedDebugReasons[reason]; !ok {
+		return
+	}
+	path := os.Getenv("M_TUI_DEBUG_LOG")
+	if path == "" {
+		return
+	}
+	line := fmt.Sprintf("%s kind=%s reason=%s\n", time.Now().UTC().Format(time.RFC3339Nano), kind, reason)
+	encryptedDebugLogMu.Lock()
+	defer encryptedDebugLogMu.Unlock()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return
+	}
+	_, _ = file.WriteString(line)
+	_ = file.Close()
+}
+
+func debugEncryptedReactionResult(result reactionApplyResult) {
+	switch result {
+	case reactionResultPending:
+		writeEncryptedDebugLog("reaction", "reaction waiting: target not cached")
+	case reactionResultApplied:
+		writeEncryptedDebugLog("reaction", "reaction applied")
+	case reactionResultDropped:
+		writeEncryptedDebugLog("reaction", "reaction dropped: reaction not applied")
+	}
+}
+
+func debugEncryptedConversionDrop(kind string) {
+	switch kind {
+	case "reaction":
+		writeEncryptedDebugLog(kind, "reaction dropped: invalid payload")
+	case "revoke":
+		writeEncryptedDebugLog(kind, "revoke dropped: invalid payload")
+	case "reply":
+		writeEncryptedDebugLog(kind, "reply dropped: invalid payload")
+	default:
+		writeEncryptedDebugLog("message", "message dropped: invalid payload")
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -578,9 +579,14 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 		}
 		key.id = msg.id
 		msg.threadID = key.threadID
-		if key.threadID == 0 || msg.id == "" || msgSequence < 0 || json.Unmarshal(attachmentJSON, &msg.attachmentIDs) != nil {
+		if key.threadID == 0 || msg.id == "" || msgSequence < 0 {
 			rows.Close()
 			return cacheSnapshot{}, errors.New("invalid cached message")
+		}
+		msg.attachmentIDs, msg.attachmentMetadata, err = unmarshalCachedAttachmentIDs(attachmentJSON)
+		if err != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached message attachments")
 		}
 		msg.reactions, err = unmarshalCachedReactions(reactionJSON)
 		if err != nil {
@@ -629,6 +635,46 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 	return snapshot, nil
 }
 
+type cachedAttachmentIDsPayload struct {
+	IDs      []string                            `json:"ids"`
+	Metadata map[string]cachedAttachmentMetadata `json:"metadata,omitempty"`
+}
+
+func marshalCachedAttachmentIDs(msg cachedMessage) ([]byte, error) {
+	if len(msg.attachmentMetadata) == 0 {
+		return json.Marshal(msg.attachmentIDs)
+	}
+	return json.Marshal(cachedAttachmentIDsPayload{IDs: msg.attachmentIDs, Metadata: msg.attachmentMetadata})
+}
+
+func unmarshalCachedAttachmentIDs(data []byte) ([]string, map[string]cachedAttachmentMetadata, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var ids []string
+		if err := json.Unmarshal(trimmed, &ids); err != nil {
+			return nil, nil, err
+		}
+		return ids, nil, nil
+	}
+	var payload cachedAttachmentIDsPayload
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, nil, err
+	}
+	ids := make(map[string]struct{}, len(payload.IDs))
+	for _, id := range payload.IDs {
+		ids[id] = struct{}{}
+	}
+	for id, metadata := range payload.Metadata {
+		if _, ok := ids[id]; !ok || id == "" || metadata.Size < 0 || normalizeAttachmentKind(metadata.Kind) != metadata.Kind {
+			return nil, nil, errors.New("invalid cached attachment metadata")
+		}
+	}
+	if len(payload.Metadata) == 0 {
+		payload.Metadata = nil
+	}
+	return payload.IDs, payload.Metadata, nil
+}
+
 type cachedReactionRow struct {
 	SenderID  int64  `json:"sender_id"`
 	Emoji     string `json:"emoji"`
@@ -641,7 +687,7 @@ func marshalCachedReactions(reactions map[int64]cachedReaction) ([]byte, error) 
 	}
 	rows := make([]cachedReactionRow, 0, len(reactions))
 	for senderID, reaction := range reactions {
-		if senderID <= 0 || reaction.emoji == "" || reaction.timestamp < 0 {
+		if senderID <= 0 || reaction.timestamp < 0 {
 			return nil, errors.New("invalid cached reaction")
 		}
 		rows = append(rows, cachedReactionRow{SenderID: senderID, Emoji: reaction.emoji, Timestamp: reaction.timestamp})
@@ -660,7 +706,7 @@ func unmarshalCachedReactions(data []byte) (map[int64]cachedReaction, error) {
 	}
 	reactions := make(map[int64]cachedReaction, len(rows))
 	for _, row := range rows {
-		if row.SenderID <= 0 || row.Emoji == "" || row.Timestamp < 0 {
+		if row.SenderID <= 0 || row.Timestamp < 0 {
 			return nil, errors.New("invalid cached reaction")
 		}
 		if _, exists := reactions[row.SenderID]; exists {
@@ -676,7 +722,8 @@ func cachedMessagesEqual(a, b cachedMessage) bool {
 		a.senderID != b.senderID || a.text != b.text || a.timestamp != b.timestamp ||
 		a.primary != b.primary || a.secondary != b.secondary || a.sequence != b.sequence ||
 		a.fromMe != b.fromMe || a.local != b.local || a.replyTo != b.replyTo || a.unsent != b.unsent ||
-		len(a.attachmentIDs) != len(b.attachmentIDs) || !cachedReactionsEqual(a.reactions, b.reactions) {
+		len(a.attachmentIDs) != len(b.attachmentIDs) || !cachedAttachmentMetadataEqual(a.attachmentMetadata, b.attachmentMetadata) ||
+		!cachedReactionsEqual(a.reactions, b.reactions) {
 		return false
 	}
 	for i := range a.attachmentIDs {
@@ -810,7 +857,7 @@ func (s *cacheStore) apply(snapshot cacheSnapshot) error {
 		if sequenceErr != nil {
 			return sequenceErr
 		}
-		attachmentJSON, marshalErr := json.Marshal(msg.attachmentIDs)
+		attachmentJSON, marshalErr := marshalCachedAttachmentIDs(msg)
 		if marshalErr != nil {
 			return errors.New("could not encode cached attachment IDs")
 		}
@@ -983,7 +1030,9 @@ func (c *messageCache) boundRestoredRegularAttachmentIDsLocked() {
 	for _, msg := range ordered {
 		hadAttachments := len(msg.attachmentIDs) > 0
 		for len(msg.attachmentIDs) > 0 && total > maxCachedAttachments {
+			removedID := msg.attachmentIDs[0]
 			msg.attachmentIDs = msg.attachmentIDs[1:]
+			delete(msg.attachmentMetadata, removedID)
 			total--
 		}
 		if hadAttachments && msg.text == "" && len(msg.attachmentIDs) == 0 {
@@ -997,6 +1046,8 @@ func (c *messageCache) boundRestoredRegularAttachmentIDsLocked() {
 
 func (c *messageCache) restoreSnapshotLocked(snapshot cacheSnapshot) {
 	c.selfID = snapshot.userID
+	c.pendingReactions = make(map[pendingReactionKey]pendingReaction)
+	c.pendingReactionOrder = nil
 	c.contacts = make(map[int64]string, len(snapshot.contacts))
 	for id, name := range snapshot.contacts {
 		c.contacts[id] = name

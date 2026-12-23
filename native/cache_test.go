@@ -176,10 +176,10 @@ func TestCacheRegularAttachmentsPreserveMediaNamesAndLookupScope(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("got %d media entries, want 2: %#v", len(messages), messages)
 	}
-	if messages[0] != (message{Sender: "Alice", Text: "Shared an image: photo.png", AttachmentID: "att-image", ID: "media"}) {
+	if messages[0] != (message{Sender: "Alice", Text: "Shared an image: photo.png", AttachmentID: "att-image", AttachmentKind: "image", ID: "media"}) {
 		t.Fatalf("unexpected image entry: %#v", messages[0])
 	}
-	if messages[1] != (message{Sender: "Alice", Text: "Shared a file: notes.txt", AttachmentID: "att-file", ID: "media"}) {
+	if messages[1] != (message{Sender: "Alice", Text: "Shared a file: notes.txt", AttachmentID: "att-file", AttachmentKind: "file", ID: "media"}) {
 		t.Fatalf("unexpected file entry: %#v", messages[1])
 	}
 	attachment, ok := cache.regularAttachment(2, "att-image")

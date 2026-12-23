@@ -41,6 +41,28 @@ type mediaRef struct {
 	advertisedSize uint64
 }
 
+func encryptedAttachmentKind(mediaType whatsmeow.MediaType, image bool) string {
+	switch mediaType {
+	case whatsmeow.MediaImage:
+		return "image"
+	case whatsmeow.MediaVideo:
+		return "video"
+	case whatsmeow.MediaAudio:
+		return "audio"
+	}
+	if image {
+		return "image"
+	}
+	return "file"
+}
+
+func encryptedAttachmentSize(size uint64) int64 {
+	if size == 0 || size > uint64(1<<63-1) {
+		return 0
+	}
+	return int64(size)
+}
+
 // Download fetches and decrypts the media payload from the server.
 func (m *mediaRef) Download(ctx context.Context, client *whatsmeow.Client) ([]byte, error) {
 	if m == nil || m.integral == nil {
@@ -197,6 +219,8 @@ func parseEncryptedMedia(msg *waConsumerApplication.ConsumerApplication) *mediaR
 		return parseImageMessage(c.ImageMessage)
 	case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
 		return parseVideoMessage(c.VideoMessage)
+	case *waConsumerApplication.ConsumerApplication_Content_AudioMessage:
+		return parseAudioMessage(c.AudioMessage)
 	case *waConsumerApplication.ConsumerApplication_Content_DocumentMessage:
 		return parseDocumentMessage(c.DocumentMessage)
 	}
@@ -237,6 +261,40 @@ func parseImageMessage(msg *waConsumerApplication.ConsumerApplication_ImageMessa
 		Image:          true,
 		integral:       integral,
 		mediaType:      whatsmeow.MediaImage,
+		advertisedSize: advertisedSize,
+	}
+}
+
+func parseAudioMessage(msg *waConsumerApplication.ConsumerApplication_AudioMessage) *mediaRef {
+	if msg == nil {
+		return nil
+	}
+	transport, err := msg.Decode()
+	if err != nil {
+		return nil
+	}
+	wmTransport := transport.GetIntegral().GetTransport()
+	if wmTransport == nil {
+		return nil
+	}
+	advertisedSize := wmTransport.GetAncillary().GetFileLength()
+	if advertisedSize > uint64(maxMediaSize) {
+		return nil
+	}
+	integral := wmTransport.GetIntegral()
+	if integral == nil {
+		return nil
+	}
+	mimeType := wmTransport.GetAncillary().GetMimetype()
+	name := "audio"
+	if strings.HasPrefix(mimeType, "audio/") {
+		name += "." + strings.TrimPrefix(mimeType, "audio/")
+	}
+	return &mediaRef{
+		Name:           sanitizeFilename(name),
+		Image:          false,
+		integral:       integral,
+		mediaType:      whatsmeow.MediaAudio,
 		advertisedSize: advertisedSize,
 	}
 }

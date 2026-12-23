@@ -346,12 +346,16 @@ func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *eve
 	var ref *mediaRef
 	// Decode separately from the live callback so history cannot overwrite live
 	// messages or recreate unknown threads; supported media is transferred below.
-	decoder := &encryptedClient{onEvent: func(converted encryptedIncomingMessage, media *mediaRef) {
+	decoder := &encryptedClient{suppressDebugLog: true, onEvent: func(converted encryptedIncomingMessage, media *mediaRef) {
 		pending = &converted
 		ref = media
 	}}
 	decoder.handleEvent(evt)
-	if pending == nil || a == nil || a.cache == nil {
+	if pending == nil {
+		debugEncryptedConversionDrop(encryptedIncomingEventKind(evt))
+		return nil
+	}
+	if a == nil || a.cache == nil {
 		return nil
 	}
 	key := encryptedAttachmentKey{threadID: pending.threadID, messageID: pending.messageID}

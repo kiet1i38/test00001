@@ -40,6 +40,7 @@ type encryptedClient struct {
 	onMessage          func(threadID, senderID int64, messageID, text string, timestampMS int64)
 	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef)
 	onEvent            encryptedEventHandler
+	suppressDebugLog   bool
 	cancel             context.CancelFunc
 	runCtx             context.Context
 
@@ -556,7 +557,16 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 		return
 	}
 	converted, media, err := ec.acceptEvent(evt)
-	if err != nil || ec.isClosed() {
+	if err != nil {
+		if !ec.suppressDebugLog {
+			debugEncryptedConversionDrop(encryptedIncomingEventKind(evt))
+		}
+		return
+	}
+	if ec.isClosed() {
+		if !ec.suppressDebugLog && converted.kind != encryptedIncomingText {
+			writeEncryptedDebugLog(encryptedIncomingEventKind(evt), encryptedIncomingEventKind(evt)+" dropped: event not accepted")
+		}
 		return
 	}
 	if ec.onEvent != nil {
@@ -564,6 +574,9 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 		return
 	}
 	if converted.kind != encryptedIncomingText || (ec.onMessage == nil && ec.onMessageWithMedia == nil) {
+		if !ec.suppressDebugLog && converted.kind != encryptedIncomingText {
+			writeEncryptedDebugLog(encryptedIncomingEventKind(evt), encryptedIncomingEventKind(evt)+" dropped: no event handler")
+		}
 		return
 	}
 	if ec.onMessageWithMedia != nil {

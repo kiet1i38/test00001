@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -41,6 +42,9 @@ type regularAttachment struct {
 	MessageID string
 	Name      string
 	Image     bool
+	Kind      string
+	MimeType  string
+	Size      int64
 
 	id   string
 	urls []string
@@ -184,6 +188,15 @@ func regularImageMIME(data []byte) (string, error) {
 	return detected, nil
 }
 
+func regularValidateDownloadedImage(data []byte) error {
+	if http.DetectContentType(data) == "image/gif" {
+		_, err := gif.DecodeConfig(bytes.NewReader(data))
+		return err
+	}
+	_, err := regularImageMIME(data)
+	return err
+}
+
 func regularDocumentMIME(filename string, data []byte) string {
 	if mimeType := mime.TypeByExtension(path.Ext(filename)); mimeType != "" {
 		return mimeType
@@ -288,13 +301,56 @@ func regularConfirmedMessageID(tbl *table.LSTable, otid int64) (string, error) {
 
 func regularAttachmentKind(attachmentType table.AttachmentType) (image bool, ok bool) {
 	switch attachmentType {
-	case table.AttachmentTypeImage:
+	case table.AttachmentTypeImage, table.AttachmentTypeAnimatedImage:
 		return true, true
-	case table.AttachmentTypeFile:
+	case table.AttachmentTypeVideo, table.AttachmentTypeAudio, table.AttachmentTypeFile:
 		return false, true
 	default:
 		return false, false
 	}
+}
+
+func normalizeAttachmentKind(kind string) string {
+	switch kind {
+	case "image", "video", "audio", "file":
+		return kind
+	default:
+		return "file"
+	}
+}
+
+func regularAttachmentKindName(attachmentType table.AttachmentType, mimeType string) string {
+	switch attachmentType {
+	case table.AttachmentTypeImage, table.AttachmentTypeAnimatedImage:
+		return "image"
+	case table.AttachmentTypeVideo:
+		return "video"
+	case table.AttachmentTypeAudio:
+		return "audio"
+	case table.AttachmentTypeFile:
+		return "file"
+	}
+	mediaType, _, _ := mime.ParseMediaType(mimeType)
+	switch {
+	case strings.HasPrefix(mediaType, "image/"):
+		return "image"
+	case strings.HasPrefix(mediaType, "video/"):
+		return "video"
+	case strings.HasPrefix(mediaType, "audio/"):
+		return "audio"
+	default:
+		return "file"
+	}
+}
+
+func regularAttachmentKindFor(attachment regularAttachment) string {
+	if attachment.Kind != "" {
+		return normalizeAttachmentKind(attachment.Kind)
+	}
+	if attachment.Image {
+		return "image"
+	}
+	return regularAttachmentKindName(table.AttachmentTypeNone, attachment.MimeType)
 }
 
 func regularAttachments(tbl *table.LSTable) []regularAttachment {
@@ -339,9 +395,9 @@ func regularAttachments(tbl *table.LSTable) []regularAttachment {
 		if image {
 			rawURLs = append(rawURLs, row.PreviewUrl, row.PreviewUrlFallback)
 		}
-		regularAdd(regularBuildAttachment(
+		regularAdd(regularBuildAttachmentWithSize(
 			row.ThreadKey, row.MessageId, row.AttachmentFbid, row.Filename, mimeType,
-			row.AttachmentType, false, rawURLs,
+			row.AttachmentType, false, rawURLs, row.Filesize,
 		))
 	}
 	for _, row := range tbl.LSInsertAttachment {
@@ -366,9 +422,9 @@ func regularAttachments(tbl *table.LSTable) []regularAttachment {
 		if image {
 			rawURLs = append(rawURLs, row.ImageUrl, row.ImageUrlFallback, row.PreviewUrl, row.PreviewUrlFallback)
 		}
-		regularAdd(regularBuildAttachment(
+		regularAdd(regularBuildAttachmentWithSize(
 			row.ThreadKey, row.MessageId, row.AttachmentFbid, row.Filename, mimeType,
-			row.AttachmentType, row.DecryptionKey != "", rawURLs,
+			row.AttachmentType, row.DecryptionKey != "", rawURLs, row.Filesize,
 		))
 	}
 	return attachments
@@ -384,6 +440,21 @@ func regularBuildAttachment(
 	encrypted bool,
 	rawURLs []string,
 ) (regularAttachment, bool) {
+	return regularBuildAttachmentWithSize(threadID, messageID, attachmentID, filename, mimeType,
+		attachmentType, encrypted, rawURLs, 0)
+}
+
+func regularBuildAttachmentWithSize(
+	threadID int64,
+	messageID string,
+	attachmentID string,
+	filename string,
+	mimeType string,
+	attachmentType table.AttachmentType,
+	encrypted bool,
+	rawURLs []string,
+	size int64,
+) (regularAttachment, bool) {
 	image, ok := regularAttachmentKind(attachmentType)
 	if !ok || encrypted || threadID <= 0 || messageID == "" {
 		return regularAttachment{}, false
@@ -396,11 +467,17 @@ func regularBuildAttachment(
 	if filename == "" {
 		filename = regularFallbackFilename(mimeType, image)
 	}
+	if size < 0 {
+		size = 0
+	}
 	return regularAttachment{
 		ThreadID:  threadID,
 		MessageID: messageID,
 		Name:      filename,
 		Image:     image,
+		Kind:      regularAttachmentKindName(attachmentType, mimeType),
+		MimeType:  mimeType,
+		Size:      size,
 		id:        attachmentID,
 		urls:      urls,
 	}, true
@@ -486,7 +563,7 @@ func (attachment regularAttachment) Download(ctx context.Context) ([]byte, error
 	for _, rawURL := range attachment.urls {
 		data, err := regularDownloadURL(ctx, client, rawURL, regularMaxFileSize)
 		if err == nil && attachment.Image {
-			_, err = regularImageMIME(data)
+			err = regularValidateDownloadedImage(data)
 		}
 		if err == nil {
 			return data, nil

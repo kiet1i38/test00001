@@ -86,15 +86,31 @@ func encryptedSameChat(a, b waTypes.JID) bool {
 		(normalizedA.Server == waTypes.GroupServer) == (normalizedB.Server == waTypes.GroupServer)
 }
 
+func encryptedActionRemoteJIDAllowed(chat waTypes.JID, remote string) bool {
+	groupChat := chat.Server == waTypes.GroupServer
+	if remote == "" {
+		return true // quotes and archived reactions carry only the message ID
+	}
+	remoteJID, err := waTypes.ParseJID(remote)
+	if remoteJID.Server == waTypes.GroupServer {
+		if !groupChat || err != nil {
+			return false
+		}
+		return encryptedSameChat(chat, remoteJID)
+	}
+	// A direct chat's peer can write the remote JID from their own
+	// perspective. In a group, a participant can do the same thing. Only a
+	// group-server JID identifies the target chat; other values are not
+	// authoritative for routing the action.
+	return !groupChat || (err == nil && remoteJID.User != "")
+}
+
 func encryptedActionTargetID(chat waTypes.JID, key *waCommon.MessageKey) (string, error) {
 	if key == nil || key.GetID() == "" {
 		return "", errors.New("encrypted action has an empty target message ID")
 	}
-	if remote := key.GetRemoteJID(); remote != "" {
-		remoteJID, err := waTypes.ParseJID(remote)
-		if err != nil || !encryptedSameChat(chat, remoteJID) {
-			return "", errors.New("encrypted action target is in a different chat")
-		}
+	if !encryptedActionRemoteJIDAllowed(chat, key.GetRemoteJID()) {
+		return "", errors.New("encrypted action target is in a different chat")
 	}
 	return key.GetID(), nil
 }
@@ -107,11 +123,8 @@ func encryptedQuotedTarget(evt *events.FBMessage) string {
 	if quoted == nil || quoted.GetStanzaID() == "" {
 		return ""
 	}
-	if remote := quoted.GetRemoteJID(); remote != "" {
-		remoteJID, err := waTypes.ParseJID(remote)
-		if err != nil || !encryptedSameChat(evt.Info.Chat, remoteJID) {
-			return ""
-		}
+	if !encryptedActionRemoteJIDAllowed(evt.Info.Chat, quoted.GetRemoteJID()) {
+		return ""
 	}
 	return quoted.GetStanzaID()
 }
@@ -198,6 +211,27 @@ func convertEncryptedFBMessage(evt *events.FBMessage) (encryptedIncomingMessage,
 	}
 	converted.text = text
 	return converted, nil
+}
+
+func encryptedIncomingEventKind(evt *events.FBMessage) string {
+	if evt == nil {
+		return "unknown"
+	}
+	consumer, ok := evt.Message.(*waConsumerApplication.ConsumerApplication)
+	if !ok || consumer == nil {
+		return "message"
+	}
+	payload := consumer.GetPayload()
+	if payload.GetContent().GetReactionMessage() != nil {
+		return "reaction"
+	}
+	if payload.GetApplicationData().GetRevoke() != nil {
+		return "revoke"
+	}
+	if evt.FBApplication.GetMetadata().GetQuotedMessage() != nil {
+		return "reply"
+	}
+	return "message"
 }
 
 func convertEncryptedIncomingMessage(evt *events.FBMessage) (encryptedIncomingMessage, *mediaRef, error) {

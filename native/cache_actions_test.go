@@ -205,13 +205,22 @@ func TestEncryptedIncomingReplyReactionAndRevokeEvents(t *testing.T) {
 		t.Fatalf("incoming reaction was not applied cleanly: target=%#v visible=%#v", target, reactionVisible)
 	}
 
-	crossChat, err := makeEncryptedReactionMessage(chat, encryptedMessageTarget{messageID: "target", senderID: 2}, "❤️", 101)
+	peerPerspective, err := makeEncryptedReactionMessage(chat, encryptedMessageTarget{messageID: "target", senderID: 2}, "❤️", 101)
 	if err != nil {
 		t.Fatal(err)
 	}
-	crossChat.GetPayload().GetContent().GetReactionMessage().Key.RemoteJID = proto.String("99999@msgr")
-	if _, _, err = convertEncryptedIncomingMessage(encryptedTestEvent(crossChat)); err == nil {
-		t.Fatal("cross-chat reaction target was accepted")
+	// In a 1:1 chat the peer can write our own JID from their perspective.
+	peerPerspective.GetPayload().GetContent().GetReactionMessage().Key.RemoteJID = proto.String("1@msgr")
+	if converted, _, err = convertEncryptedIncomingMessage(encryptedTestEvent(peerPerspective)); err != nil || converted.actionTargetID != "target" {
+		t.Fatalf("peer-perspective reaction target was rejected: %#v, %v", converted, err)
+	}
+	groupRemote, err := makeEncryptedReactionMessage(chat, encryptedMessageTarget{messageID: "target", senderID: 2}, "❤️", 102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupRemote.GetPayload().GetContent().GetReactionMessage().Key.RemoteJID = proto.String("12345@g.us")
+	if _, _, err = convertEncryptedIncomingMessage(encryptedTestEvent(groupRemote)); err == nil {
+		t.Fatal("group-server reaction target was accepted in a 1:1 chat")
 	}
 
 	revoke, err := makeEncryptedRevokeMessage(chat, encryptedMessageTarget{messageID: "target", senderID: 2, fromMe: true})
