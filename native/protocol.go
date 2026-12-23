@@ -14,26 +14,43 @@ import (
 )
 
 const (
-	maxRequestBytes = 1 << 20
-	maxMessageRunes = 20000
-	requestTimeout  = 12 * time.Second
-	startupTimeout  = 75 * time.Second
+	maxRequestBytes  = 1 << 20
+	maxResponseBytes = 32 << 20
+	maxMessageRunes  = 20000
+	requestTimeout   = 12 * time.Second
+	startupTimeout   = 75 * time.Second
+	historyTimeout   = 75 * time.Second
 )
 
 type request struct {
-	Op           string `json:"op"`
-	ID           string `json:"id"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
-	Path         string `json:"path"`
-	Image        bool   `json:"image"`
-	AttachmentID string `json:"attachment_id"`
+	Op           string  `json:"op"`
+	ID           string  `json:"id"`
+	MessageID    string  `json:"message_id"`
+	Text         string  `json:"text"`
+	Path         string  `json:"path"`
+	Image        bool    `json:"image"`
+	AttachmentID string  `json:"attachment_id"`
+	PIN          *string `json:"pin"`
 }
 
 type response struct {
-	Error         string          `json:"error,omitempty"`
-	Conversations *[]conversation `json:"conversations,omitempty"`
-	Messages      *[]message      `json:"messages,omitempty"`
+	Error         string           `json:"error,omitempty"`
+	Conversations *[]conversation  `json:"conversations,omitempty"`
+	Messages      *[]message       `json:"messages,omitempty"`
+	History       *historyResponse `json:"history,omitempty"`
+	Restore       *restoreResponse `json:"restore,omitempty"`
+}
+
+type historyResponse struct {
+	Status string `json:"status"`
+	Added  int    `json:"added"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type restoreResponse struct {
+	Status            string `json:"status"`
+	AttemptsRemaining *int   `json:"attempts_remaining,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 type conversation struct {
@@ -170,8 +187,27 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 			return response{Error: err.Error()}
 		}
 		return response{}
+	case "history":
+		threadID, err := parseThreadID(req.ID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		history, err := a.loadOlderHistory(ctx, threadID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{History: &history}
+	case "restore":
+		if req.PIN != nil {
+			defer func() {
+				*req.PIN = ""
+				req.PIN = nil
+			}()
+		}
+		restore := a.restoreHistory(ctx, req.PIN)
+		return response{Restore: &restore}
 	default:
-		return errorResponse("unknown op %q; expected start, conversations, messages, send, reply, react, unsend, attach, or download", req.Op)
+		return errorResponse("unknown op; expected start, conversations, messages, history, restore, send, reply, react, unsend, attach, or download")
 	}
 }
 
@@ -201,6 +237,8 @@ func timeoutForOp(op string) time.Duration {
 	switch op {
 	case "start", "attach", "download":
 		return startupTimeout
+	case "history", "restore":
+		return historyTimeout
 	default:
 		return requestTimeout
 	}
@@ -224,11 +262,18 @@ func serve(ctx context.Context, a *app, input io.Reader, output io.Writer) error
 			line = bytes.TrimSuffix(line, []byte{'\n'})
 			line = bytes.TrimSuffix(line, []byte{'\r'})
 			var req request
-			if err := json.Unmarshal(line, &req); err != nil {
-				resp = errorResponse("invalid JSON request: %v", err)
+			decodeErr := json.Unmarshal(line, &req)
+			clear(line)
+			line = nil
+			if decodeErr != nil {
+				resp = errorResponse("invalid JSON request")
 			} else {
 				requestCtx, cancel := context.WithTimeout(ctx, timeoutForOp(req.Op))
 				resp = a.handleRequest(requestCtx, req)
+				if req.PIN != nil {
+					*req.PIN = ""
+					req.PIN = nil
+				}
 				cancel()
 			}
 		}
@@ -236,6 +281,12 @@ func serve(ctx context.Context, a *app, input io.Reader, output io.Writer) error
 		encoded, err := json.Marshal(resp)
 		if err != nil {
 			return err
+		}
+		if len(encoded) > maxResponseBytes {
+			encoded, err = json.Marshal(errorResponse("response exceeds the %d-byte limit", maxResponseBytes))
+			if err != nil {
+				return err
+			}
 		}
 		if _, err := writer.Write(encoded); err != nil {
 			return err

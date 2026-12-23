@@ -972,13 +972,17 @@ func (c *messageCache) snapshot() cacheSnapshot {
 	for position, key := range orderedNicknames {
 		snapshot.nicknames[key] = cachedParticipantNickname{nickname: c.participantNicknames[key], position: position}
 	}
-	for threadID, messages := range c.messagesByThread {
-		for id, msg := range messages {
+	for threadID := range c.messagesByThread {
+		ordered := c.sortedMessagesLocked(threadID)
+		if c.historyThreads[threadID] && len(ordered) > maxStoredHistoryMessages {
+			ordered = ordered[len(ordered)-maxStoredHistoryMessages:]
+		}
+		for _, msg := range ordered {
 			if msg == nil {
 				continue
 			}
 			cloned := cloneCachedMessage(*msg)
-			snapshot.messages[messageRef{threadID: threadID, id: id}] = cloned
+			snapshot.messages[messageRef{threadID: threadID, id: msg.id}] = cloned
 		}
 	}
 	orderedAttachments := make([]encryptedAttachmentKey, 0, len(c.encryptedAttachments))
@@ -1006,46 +1010,72 @@ func (c *messageCache) snapshot() cacheSnapshot {
 		return remainingAttachments[i].messageID < remainingAttachments[j].messageID
 	})
 	orderedAttachments = append(orderedAttachments, remainingAttachments...)
-	for position, key := range orderedAttachments {
+	for _, key := range orderedAttachments {
+		if _, persisted := snapshot.messages[messageRef{threadID: key.threadID, id: key.messageID}]; !persisted {
+			continue
+		}
 		attachment := c.encryptedAttachments[key]
 		attachment.integral = append([]byte(nil), attachment.integral...)
-		snapshot.attachments[key] = cachedEncryptedAttachmentSnapshot{cachedEncryptedAttachment: attachment, position: position}
+		snapshot.attachments[key] = cachedEncryptedAttachmentSnapshot{
+			cachedEncryptedAttachment: attachment,
+			position:                  len(snapshot.attachments),
+		}
 	}
 	return snapshot
 }
 
 func (c *messageCache) boundRestoredRegularAttachmentIDsLocked() {
-	total := 0
+	normalTotal := 0
+	historyTotals := make(map[int64]int)
 	ordered := make([]*cachedMessage, 0)
-	for _, messages := range c.messagesByThread {
+	for threadID, messages := range c.messagesByThread {
 		for _, msg := range messages {
-			total += len(msg.attachmentIDs)
+			if c.historyThreads[threadID] {
+				historyTotals[threadID] += len(msg.attachmentIDs)
+			} else {
+				normalTotal += len(msg.attachmentIDs)
+			}
 			ordered = append(ordered, msg)
 		}
 	}
-	if total <= maxCachedAttachments {
+	normalExcess := max(normalTotal-maxCachedAttachments, 0)
+	historyExcess := make(map[int64]int)
+	for threadID, total := range historyTotals {
+		if excess := total - maxHistoryCachedAttachments; excess > 0 {
+			historyExcess[threadID] = excess
+		}
+	}
+	if normalExcess == 0 && len(historyExcess) == 0 {
 		return
 	}
 	sort.Slice(ordered, func(i, j int) bool { return messageLess(ordered[i], ordered[j]) })
 	for _, msg := range ordered {
+		excess := historyExcess[msg.threadID]
+		if !c.historyThreads[msg.threadID] {
+			excess = normalExcess
+		}
 		hadAttachments := len(msg.attachmentIDs) > 0
-		for len(msg.attachmentIDs) > 0 && total > maxCachedAttachments {
+		for len(msg.attachmentIDs) > 0 && excess > 0 {
 			removedID := msg.attachmentIDs[0]
 			msg.attachmentIDs = msg.attachmentIDs[1:]
 			delete(msg.attachmentMetadata, removedID)
-			total--
+			excess--
+			if c.historyThreads[msg.threadID] {
+				historyExcess[msg.threadID]--
+			} else {
+				normalExcess--
+			}
 		}
 		if hadAttachments && msg.text == "" && len(msg.attachmentIDs) == 0 {
 			c.removeMessageLocked(msg.threadID, msg.id)
-		}
-		if total <= maxCachedAttachments {
-			return
 		}
 	}
 }
 
 func (c *messageCache) restoreSnapshotLocked(snapshot cacheSnapshot) {
 	c.selfID = snapshot.userID
+	c.historyThreads = make(map[int64]bool)
+	c.activeHistoryIngest = nil
 	c.pendingReactions = make(map[pendingReactionKey]pendingReaction)
 	c.pendingReactionOrder = nil
 	c.contacts = make(map[int64]string, len(snapshot.contacts))
@@ -1088,6 +1118,15 @@ func (c *messageCache) restoreSnapshotLocked(snapshot cacheSnapshot) {
 		c.messagesByThread[cloned.threadID][cloned.id] = &cloned
 		if cloned.sequence > maxSequence {
 			maxSequence = cloned.sequence
+		}
+	}
+	restoredMessageCounts := make(map[int64]int)
+	for key := range snapshot.messages {
+		restoredMessageCounts[key.threadID]++
+	}
+	for threadID, count := range restoredMessageCounts {
+		if count > maxCachedMessages {
+			c.historyThreads[threadID] = true
 		}
 	}
 	for threadID := range c.messagesByThread {
@@ -1236,6 +1275,9 @@ func makeCachedEncryptedAttachment(ref *mediaRef) (cachedEncryptedAttachment, bo
 func (c *messageCache) restoreEncryptedAttachments(ec *encryptedClient) {
 	if c == nil || ec == nil {
 		return
+	}
+	for _, threadID := range c.historyThreadIDs() {
+		ec.SetHistoryThread(threadID, true)
 	}
 	c.mu.RLock()
 	keys := append([]encryptedAttachmentKey(nil), c.encryptedAttachmentOrder...)

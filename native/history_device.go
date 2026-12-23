@@ -33,70 +33,26 @@ func runRestore() error {
 	if err := a.start(a.ctx); err != nil {
 		return errors.New("could not start Messenger for history restore; check the session and network")
 	}
-
-	a.mu.Lock()
-	started := a.started
-	client := a.client
-	transport := a.encrypted
-	a.mu.Unlock()
-	encrypted, ok := transport.(*encryptedClient)
-	if !started || client == nil || !ok || encrypted == nil {
-		return errors.New("encrypted Messenger client is not active; restore was not attempted")
-	}
-
-	opCtx, waClient, done, err := encrypted.beginOperation(a.ctx)
+	prep, err := a.prepareHistoryRestore(a.ctx)
 	if err != nil {
-		return errors.New("encrypted Messenger client is not active; restore was not attempted")
+		return err
 	}
-	defer done()
-	if err := encryptedConnectionReady(waClient); err != nil {
-		return errors.New("encrypted Messenger client is not connected and authenticated; restore was not attempted")
+	if prep.done != nil {
+		defer prep.done()
 	}
-	if waClient.Store == nil || waClient.Store.IdentityKey == nil ||
-		waClient.Store.IdentityKey.Priv == nil || waClient.Store.IdentityKey.Pub == nil {
-		return errors.New("encrypted Messenger device identity is unavailable; restore was not attempted")
-	}
-
-	a.cache.mu.RLock()
-	userID := a.cache.selfID
-	a.cache.mu.RUnlock()
-	if userID <= 0 || validateEncryptedDevice(waClient.Store, userID) != nil {
-		return errors.New("encrypted Messenger device does not match the signed-in account; restore was not attempted")
-	}
-	history := client.GetSecureHistoryClient()
-	if history == nil || history.RegistrationID == "" {
-		return errors.New("Messenger history enrollment is not available for this session; restore was not attempted")
-	}
-
-	existing, err := loadHistoryDevice(userID)
-	if err != nil {
-		return errors.New("local history enrollment state could not be validated; restore was not attempted")
-	}
-	if existing != nil && existing.ID != "" {
-		return errors.New("this account already has a confirmed history enrollment; refusing to replace it")
-	}
-
-	backup, err := history.GetBackup(opCtx)
-	if err != nil || backup == nil || backup.ID == "" {
-		return errors.New("no usable Messenger encrypted history backup was found; restore was not attempted")
-	}
-
-	if existing != nil {
-		err = finishHistoryEnrollment(opCtx, history, backup, waClient, userID, &securehistory.Enrollment{
-			Device: existing,
-			Info:   existing.Enrollment,
-		}, false)
-	} else {
-		pin, readErr := readHistoryPIN()
+	var pin *string
+	if prep.existing == nil {
+		value, readErr := readHistoryPIN()
 		if readErr != nil {
 			if errors.Is(readErr, errInvalidHistoryPIN) {
 				return errInvalidHistoryPIN
 			}
 			return errors.New("could not read the history PIN from an interactive terminal; restore was not attempted")
 		}
-		err = restoreNewHistoryEnrollment(opCtx, history, backup, waClient, userID, pin)
+		pin = &value
+		defer func() { *pin = "" }()
 	}
-	if err != nil {
+	if err := restorePreparedHistoryEnrollment(prep, pin); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "Messenger encrypted history enrollment completed.")
@@ -105,14 +61,17 @@ func runRestore() error {
 
 func restoreNewHistoryEnrollment(
 	ctx context.Context,
-	history *securehistory.Client,
+	history historyEnrollmentClient,
 	backup *securehistory.Backup,
 	waClient *whatsmeow.Client,
 	userID int64,
 	pin string,
 ) error {
 	recovery, err := history.RecoverPIN(ctx, backup, pin)
-	if err != nil || recovery == nil {
+	if err != nil {
+		return err
+	}
+	if recovery == nil {
 		return errors.New("Messenger history recovery failed; no enrollment was created")
 	}
 	virtual, err := history.GetVirtualDevice(ctx, backup, userID, recovery.Code)
@@ -123,7 +82,7 @@ func restoreNewHistoryEnrollment(
 	if err != nil {
 		return errors.New("could not derive Messenger history epochs; no enrollment was created")
 	}
-	enrollment, err := virtual.PrepareDevice(backup.ID, history.RegistrationID, waClient.Store.IdentityKey, epochs)
+	enrollment, err := virtual.PrepareDevice(backup.ID, history.HistoryRegistrationID(), waClient.Store.IdentityKey, epochs)
 	if err != nil || enrollment == nil {
 		return errors.New("could not prepare Messenger history enrollment; no enrollment was created")
 	}
@@ -133,7 +92,7 @@ func restoreNewHistoryEnrollment(
 // finishHistoryEnrollment preserves the two-phase enrollment state used by Messagix.
 func finishHistoryEnrollment(
 	ctx context.Context,
-	history *securehistory.Client,
+	history historyEnrollmentClient,
 	backup *securehistory.Backup,
 	waClient *whatsmeow.Client,
 	userID int64,
@@ -217,7 +176,7 @@ func validHistoryPIN(pin string) bool {
 func validatePendingHistoryDevice(
 	device *securehistory.Device,
 	backup *securehistory.Backup,
-	history *securehistory.Client,
+	history any,
 	waClient *whatsmeow.Client,
 	userID int64,
 ) error {
@@ -230,7 +189,16 @@ func validatePendingHistoryDevice(
 	if backup == nil || backup.ID == "" || device.BackupID != backup.ID {
 		return errors.New("history enrollment belongs to a different backup")
 	}
-	if history == nil || history.RegistrationID == "" || device.Enrollment.DeviceRegistrationID != history.RegistrationID {
+	registrationID := ""
+	switch client := history.(type) {
+	case *securehistory.Client:
+		if client != nil {
+			registrationID = client.RegistrationID
+		}
+	case interface{ HistoryRegistrationID() string }:
+		registrationID = client.HistoryRegistrationID()
+	}
+	if registrationID == "" || device.Enrollment.DeviceRegistrationID != registrationID {
 		return errors.New("history enrollment belongs to a different Messenger session")
 	}
 	if device.Enrollment.BackupID != device.BackupID {

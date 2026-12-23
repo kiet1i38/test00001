@@ -25,6 +25,7 @@ import (
 
 const (
 	maxEncryptedAttachments         = 128
+	maxHistoryEncryptedAttachments  = 5000
 	encryptedConnectTimeout         = 15 * time.Second
 	encryptedConnectionPollInterval = 25 * time.Millisecond
 )
@@ -57,6 +58,7 @@ type encryptedClient struct {
 	attachmentsMu   sync.RWMutex
 	attachments     map[encryptedAttachmentKey]*mediaRef
 	attachmentOrder []encryptedAttachmentKey
+	historyThreads  map[int64]bool
 }
 
 func openEncrypted(
@@ -156,6 +158,7 @@ func openEncryptedWithMedia(
 		groupSettings:      make(map[int64]bool),
 		threadConflicts:    make(map[int64]struct{}),
 		attachments:        make(map[encryptedAttachmentKey]*mediaRef),
+		historyThreads:     make(map[int64]bool),
 	}
 	waClient.AddEventHandler(result.handleEvent)
 	stopBootstrapCancel := context.AfterFunc(ctx, cancel)
@@ -631,6 +634,62 @@ func (ec *encryptedClient) rememberEncryptedThread(chat waTypes.JID) {
 	ec.threadsMu.Unlock()
 }
 
+func (ec *encryptedClient) SetHistoryThread(threadID int64, enabled bool) {
+	if ec == nil || threadID <= 0 {
+		return
+	}
+	ec.attachmentsMu.Lock()
+	if ec.historyThreads == nil {
+		ec.historyThreads = make(map[int64]bool)
+	}
+	if enabled {
+		ec.historyThreads[threadID] = true
+	} else {
+		delete(ec.historyThreads, threadID)
+	}
+	ec.boundEncryptedAttachmentsLocked()
+	ec.attachmentsMu.Unlock()
+}
+
+func (ec *encryptedClient) boundEncryptedAttachmentsLocked() {
+	for len(ec.attachmentOrder) > 0 {
+		normalCount := 0
+		historyCounts := make(map[int64]int)
+		for key := range ec.attachments {
+			if ec.historyThreads[key.threadID] {
+				historyCounts[key.threadID]++
+			} else {
+				normalCount++
+			}
+		}
+		evictNormal := normalCount > maxEncryptedAttachments
+		var evictThread int64
+		for threadID, count := range historyCounts {
+			if count > maxHistoryEncryptedAttachments {
+				evictThread = threadID
+				break
+			}
+		}
+		if !evictNormal && evictThread == 0 {
+			return
+		}
+		evicted := false
+		for i, key := range ec.attachmentOrder {
+			eligible := evictNormal && !ec.historyThreads[key.threadID] || evictThread != 0 && key.threadID == evictThread
+			if !eligible {
+				continue
+			}
+			ec.attachmentOrder = append(ec.attachmentOrder[:i], ec.attachmentOrder[i+1:]...)
+			delete(ec.attachments, key)
+			evicted = true
+			break
+		}
+		if !evicted {
+			return
+		}
+	}
+}
+
 func (ec *encryptedClient) storeEncryptedAttachment(threadID int64, messageID string, ref *mediaRef) {
 	if ec == nil || threadID <= 0 || messageID == "" || ref == nil {
 		return
@@ -643,13 +702,9 @@ func (ec *encryptedClient) storeEncryptedAttachment(threadID int64, messageID st
 	}
 	if _, exists := ec.attachments[key]; !exists {
 		ec.attachmentOrder = append(ec.attachmentOrder, key)
-		for len(ec.attachmentOrder) > maxEncryptedAttachments {
-			oldest := ec.attachmentOrder[0]
-			ec.attachmentOrder = ec.attachmentOrder[1:]
-			delete(ec.attachments, oldest)
-		}
 	}
 	ec.attachments[key] = ref
+	ec.boundEncryptedAttachmentsLocked()
 }
 
 func (ec *encryptedClient) Close() {
@@ -677,6 +732,7 @@ func (ec *encryptedClient) Close() {
 		ec.attachmentsMu.Lock()
 		ec.attachments = nil
 		ec.attachmentOrder = nil
+		ec.historyThreads = nil
 		ec.attachmentsMu.Unlock()
 	})
 }

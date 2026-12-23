@@ -64,6 +64,20 @@ type app struct {
 	connectionErr string
 	historyOpened map[int64]bool
 	closeOnce     sync.Once
+
+	historyStateMu        sync.Mutex
+	historyLocks          map[int64]*sync.Mutex
+	historyPositions      map[int64]historyPosition
+	historyAttempts       map[int64]*regularHistoryAttempt
+	historyWaiters        map[int64]map[uint64]chan regularHistoryNotification
+	historyWaiterSequence uint64
+	historyDeviceLoader   historyDeviceLoader
+	historyFetcher        historyFetcherProvider
+	historyRowTimeout     time.Duration
+
+	restoreStateMu sync.Mutex
+	restoreActive  *historyRestoreCall
+	restorePrepare historyRestorePrepareFunc
 }
 
 func newApp() *app {
@@ -253,20 +267,29 @@ func (a *app) start(ctx context.Context) error {
 		client.Disconnect()
 		return err
 	}
+	a.historyStateMu.Lock()
+	a.historyPositions = make(map[int64]historyPosition)
+	a.historyAttempts = make(map[int64]*regularHistoryAttempt)
+	a.historyStateMu.Unlock()
 	go a.backfill(sessionCtx, client)
 	startComplete = true
 	return nil
 }
 
-func (a *app) handleEvent(client *messagix.Client) messagix.EventHandler {
+func (a *app) handleEvent(client lightspeedAPI) messagix.EventHandler {
 	return func(ctx context.Context, event any) {
 		switch event := event.(type) {
 		case *table.LSTable:
 			if event == nil {
 				return
 			}
-			a.cache.ingest(event)
+			if threadID, ok := a.historyEventTarget(event); ok {
+				a.cache.ingestHistoryPage(event, threadID)
+			} else {
+				a.cache.ingest(event)
+			}
 			client.PostHandlePublishResponse(event)
+			a.notifyHistoryEvent(event)
 		case *messagix.ConnectedEvent:
 			a.mu.Lock()
 			a.connectionErr = ""

@@ -20,6 +20,13 @@ import (
 
 const encryptedHistoryPageSize = 50
 
+type encryptedHistoryPageResult struct {
+	before               int64
+	hasMore              bool
+	archivedMessageCount int
+	unavailableReason    string
+}
+
 type encryptedHistoryFetcher interface {
 	FetchMessages(ctx context.Context, device *securehistory.Device, threadID string, before bool, timestampMS int64, count int) (*securehistory.MessageRange, error)
 }
@@ -102,62 +109,87 @@ func (a *app) readHistoryPage(
 	timestampMS int64,
 	saveDevice encryptedHistoryDeviceSaver,
 ) error {
+	_, err := a.readHistoryPageInfo(ctx, snapshot, fetcher, encrypted, device, timestampMS, saveDevice, true)
+	return err
+}
+
+func (a *app) readHistoryPageInfo(
+	ctx context.Context,
+	snapshot threadSnapshot,
+	fetcher encryptedHistoryFetcher,
+	encrypted *encryptedClient,
+	device *securehistory.Device,
+	timestampMS int64,
+	saveDevice encryptedHistoryDeviceSaver,
+	latestOnly bool,
+) (encryptedHistoryPageResult, error) {
+	var result encryptedHistoryPageResult
 	if ctx == nil {
-		return errors.New("read encrypted history page with nil context")
+		return result, errors.New("read encrypted history page with nil context")
 	}
 	thread, userID, ok := a.encryptedHistoryThread(snapshot)
 	if !ok || device == nil || device.ID == "" {
-		return nil
+		return result, nil
 	}
 	if userID <= 0 {
-		return errors.New("encrypted history account is unavailable")
+		return result, errors.New("encrypted history account is unavailable")
 	}
 	if fetcher == nil {
-		return errors.New("encrypted history client is unavailable")
+		return result, errors.New("encrypted history client is unavailable")
 	}
 	if encrypted == nil {
-		return errors.New("encrypted transport does not support history loading")
+		return result, errors.New("encrypted transport does not support history loading")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
 
 	group, _ := transferEncryptedGroup(thread)
 	threadID := strconv.FormatInt(thread.id, 10)
 	page, err := fetcher.FetchMessages(ctx, device, threadID, true, timestampMS, encryptedHistoryPageSize)
 	if errors.Is(err, securehistory.ErrArchiveThreadNotFound) {
-		return nil
+		result.unavailableReason = "archive thread not found"
+		return result, nil
 	} else if err != nil {
-		return fmt.Errorf("fetch encrypted history: %w", err)
+		return result, fmt.Errorf("fetch encrypted history: %w", err)
 	}
 	if page == nil {
-		return errors.New("encrypted history fetch returned no page")
+		return result, errors.New("encrypted history fetch returned no page")
+	}
+	if !latestOnly && (page.Range == nil || page.Range.HasMoreBefore == nil) {
+		return result, errors.New("encrypted history fetch returned no pagination")
+	}
+	result.archivedMessageCount = len(page.Messages)
+	if page.Range != nil {
+		result.before = page.Range.Before
+		if page.Range.HasMoreBefore != nil {
+			result.hasMore = *page.Range.HasMoreBefore
+		}
 	}
 
 	if page.Epochs != nil && len(page.Epochs.Edges) > 0 {
 		device, err = device.WithEpochs(page.Epochs)
 		if err != nil {
-			return fmt.Errorf("derive encrypted history epochs: %w", err)
+			return result, fmt.Errorf("derive encrypted history epochs: %w", err)
 		}
 		if saveDevice == nil {
-			return errors.New("encrypted history device saver is unavailable")
+			return result, errors.New("encrypted history device saver is unavailable")
 		}
 		if err = saveDevice(userID, device); err != nil {
-			return fmt.Errorf("save encrypted history epochs: %w", err)
+			return result, fmt.Errorf("save encrypted history epochs: %w", err)
 		}
 	}
 	if err = ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
-
 	messages := page.Decrypt(ctx, device, threadID, userID, group)
 	slices.SortFunc(messages, compareEncryptedHistoryMessages)
-	if len(messages) > encryptedHistoryPageSize {
+	if latestOnly && len(messages) > encryptedHistoryPageSize {
 		messages = messages[len(messages)-encryptedHistoryPageSize:]
 	}
 	for _, message := range messages {
 		if err = ctx.Err(); err != nil {
-			return err
+			return result, err
 		}
 		decodedEvents, decodeErr := decodeEncryptedHistoryEvents(message, thread, userID, group)
 		if decodeErr != nil {
@@ -167,12 +199,12 @@ func (a *app) readHistoryPage(
 			if evt == nil {
 				continue
 			}
-			if err = a.dispatchEncryptedHistoryEvent(encrypted, evt); err != nil {
-				return fmt.Errorf("cache encrypted history message: %w", err)
+			if err = a.dispatchEncryptedHistoryEventMode(encrypted, evt, !latestOnly); err != nil {
+				return result, fmt.Errorf("cache encrypted history message: %w", err)
 			}
 		}
 	}
-	return nil
+	return result, nil
 }
 
 func compareEncryptedHistoryMessages(a, b *securehistory.DecryptedMessage) int {
@@ -333,6 +365,10 @@ func decodeEncryptedHistoryBackup(
 }
 
 func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *events.FBMessage) error {
+	return a.dispatchEncryptedHistoryEventMode(encrypted, evt, false)
+}
+
+func (a *app) dispatchEncryptedHistoryEventMode(encrypted *encryptedClient, evt *events.FBMessage, olderPage bool) error {
 	if encrypted == nil {
 		return errors.New("encrypted transport does not support history loading")
 	}
@@ -361,13 +397,14 @@ func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *eve
 	key := encryptedAttachmentKey{threadID: pending.threadID, messageID: pending.messageID}
 	switch pending.kind {
 	case encryptedIncomingText:
-		if !a.cache.putEncryptedHistoryMessageWithReply(
+		if !a.cache.putEncryptedHistoryMessageWithReplyMode(
 			pending.threadID,
 			pending.senderID,
 			pending.messageID,
 			pending.text,
 			pending.timestampMS,
 			pending.replyTo,
+			olderPage,
 			ref,
 		) {
 			return nil
@@ -386,11 +423,12 @@ func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *eve
 			return nil
 		}
 	case encryptedIncomingRevoke:
-		if !a.cache.applyEncryptedRevoke(
+		if !a.cache.applyEncryptedRevokeMode(
 			pending.threadID,
 			pending.senderID,
 			pending.actionTargetID,
 			pending.actionTimestampMS,
+			olderPage,
 		) {
 			return nil
 		}
@@ -405,6 +443,10 @@ func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, 
 }
 
 func (c *messageCache) putEncryptedHistoryMessageWithReply(threadID, senderID int64, id, text string, timestamp int64, replyTo string, media ...*mediaRef) bool {
+	return c.putEncryptedHistoryMessageWithReplyMode(threadID, senderID, id, text, timestamp, replyTo, false, media...)
+}
+
+func (c *messageCache) putEncryptedHistoryMessageWithReplyMode(threadID, senderID int64, id, text string, timestamp int64, replyTo string, protectThread bool, media ...*mediaRef) bool {
 	if c == nil || threadID <= 0 || senderID <= 0 || id == "" || text == "" {
 		return false
 	}
@@ -430,7 +472,7 @@ func (c *messageCache) putEncryptedHistoryMessageWithReply(threadID, senderID in
 	if hasAttachment {
 		c.putEncryptedAttachmentLocked(threadID, id, attachment)
 	}
-	if timestamp > thread.activity {
+	if !protectThread && timestamp > thread.activity {
 		thread.activity = timestamp
 		thread.snippet = text
 		thread.snippetSender = senderID

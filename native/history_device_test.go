@@ -30,9 +30,9 @@ func TestHistoryPINValidation(t *testing.T) {
 		{pin: "123456\n", want: false},
 		{pin: "１２３４５６", want: false},
 	}
-	for _, test := range tests {
+	for i, test := range tests {
 		if got := validHistoryPIN(test.pin); got != test.want {
-			t.Errorf("validHistoryPIN(%q) = %v, want %v", test.pin, got, test.want)
+			t.Errorf("validHistoryPIN case %d = %v, want %v", i, got, test.want)
 		}
 	}
 }

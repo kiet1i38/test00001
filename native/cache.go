@@ -15,10 +15,14 @@ import (
 
 const (
 	maxCachedMessages             = 200
+	maxHistoryCachedMessages      = 5000
+	maxStoredHistoryMessages      = 1000
 	maxCachedConversations        = 500
 	maxCachedAttachments          = 256
+	maxHistoryCachedAttachments   = 5000
 	maxCachedParticipantNicknames = 1024
 	maxPendingReactions           = 256
+	maxHistoryPendingReactions    = 5000
 	maxReplyPreviewRunes          = 120
 	unsentMessageText             = "Message unsent"
 	unavailableMessageText        = "Unavailable message"
@@ -169,11 +173,18 @@ type threadSnapshot struct {
 	encrypted    bool
 }
 
+type historyIngestState struct {
+	threadID int64
+}
+
 type messageCache struct {
 	mu        sync.RWMutex
 	persistMu sync.Mutex
 	store     *cacheStore
 	warnOnce  sync.Once
+
+	historyThreads      map[int64]bool
+	activeHistoryIngest *historyIngestState
 
 	selfID                   int64
 	contacts                 map[int64]string
@@ -198,6 +209,7 @@ type messageCache struct {
 func newMessageCache() *messageCache {
 	return &messageCache{
 		contacts:             make(map[int64]string),
+		historyThreads:       make(map[int64]bool),
 		threads:              make(map[int64]*cachedThread),
 		messagesByThread:     make(map[int64]map[string]*cachedMessage),
 		messageThreads:       make(map[string]int64),
@@ -225,6 +237,8 @@ func (c *messageCache) reset(selfID int64) {
 	defer c.mu.Unlock()
 	c.selfID = selfID
 	c.contacts = make(map[int64]string)
+	c.historyThreads = make(map[int64]bool)
+	c.activeHistoryIngest = nil
 	c.threads = make(map[int64]*cachedThread)
 	c.messagesByThread = make(map[int64]map[string]*cachedMessage)
 	c.messageThreads = make(map[string]int64)
@@ -308,10 +322,26 @@ func (c *messageCache) ensureEncryptedAliasThreadLocked(lightspeedID, encryptedI
 }
 
 func (c *messageCache) ingest(tbl *table.LSTable) {
+	c.ingestInternal(tbl, 0)
+}
+
+func (c *messageCache) ingestHistoryPage(tbl *table.LSTable, threadID int64) {
+	c.ingestInternal(tbl, threadID)
+}
+
+func (c *messageCache) ingestInternal(tbl *table.LSTable, historyThreadID int64) {
 	if tbl == nil {
 		return
 	}
 	c.mu.Lock()
+	var preservedThread *cachedThread
+	if historyThreadID > 0 {
+		c.activeHistoryIngest = &historyIngestState{threadID: historyThreadID}
+		if thread := c.threads[historyThreadID]; thread != nil {
+			cloned := *thread
+			preservedThread = &cloned
+		}
+	}
 
 	attachmentsByMessage := make(map[messageRef][]regularAttachment)
 	for _, attachment := range regularAttachments(tbl) {
@@ -471,6 +501,10 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 		c.logLightSpeedReactionResultLocked(threadID, result)
 	}
 	deleteThreadIfInactive := func(threadID int64) {
+		if c.activeHistoryIngest != nil &&
+			(threadID == c.activeHistoryIngest.threadID || c.mappedThreadIDLocked(threadID) == c.activeHistoryIngest.threadID) {
+			return
+		}
 		if _, active := activeThreads[threadID]; active {
 			return
 		}
@@ -493,6 +527,14 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 		}
 		deleteThreadIfInactive(del.ThreadKey)
 	}
+	if preservedThread != nil {
+		if thread := c.threads[historyThreadID]; thread != nil && thread.activity <= preservedThread.activity {
+			thread.snippet = preservedThread.snippet
+			thread.snippetSender = preservedThread.snippetSender
+			thread.activity = preservedThread.activity
+		}
+	}
+	c.activeHistoryIngest = nil
 	c.boundThreadsLocked()
 	c.mu.Unlock()
 	c.flush()
@@ -628,6 +670,10 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 	if oldID == newID {
 		return
 	}
+	if c.historyThreads[oldID] {
+		c.historyThreads[newID] = true
+		delete(c.historyThreads, oldID)
+	}
 	c.migrateParticipantNicknamesLocked(oldID, newID)
 	c.migrateEncryptedAttachmentsLocked(oldID, newID)
 	c.migratePendingReactionsLocked(oldID, newID)
@@ -667,10 +713,17 @@ func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlin
 		return
 	}
 	if unsent {
-		c.removeMessageLocked(threadID, id)
+		if c.activeHistoryIngest != nil && c.activeHistoryIngest.threadID == threadID {
+			c.unsentMessageLocked(threadID, senderID, id, timestamp)
+		} else {
+			c.removeMessageLocked(threadID, id)
+		}
 		return
 	}
 	if text == "" && len(attachments) == 0 {
+		return
+	}
+	if c.activeHistoryIngest != nil && c.activeHistoryIngest.threadID == threadID && c.messagesByThread[threadID][id] != nil {
 		return
 	}
 	c.putMessageLocked(threadID, id, offlineID, senderID, text, timestamp, primary, secondary, false, false, false, len(attachments) > 0)
@@ -696,10 +749,41 @@ func (c *messageCache) compactEncryptedAttachmentOrderLocked() {
 }
 
 func (c *messageCache) boundEncryptedAttachmentsLocked() {
-	for len(c.encryptedAttachments) > maxEncryptedAttachments && len(c.encryptedAttachmentOrder) > 0 {
-		oldest := c.encryptedAttachmentOrder[0]
-		c.encryptedAttachmentOrder = c.encryptedAttachmentOrder[1:]
-		delete(c.encryptedAttachments, oldest)
+	for len(c.encryptedAttachmentOrder) > 0 {
+		normalCount := 0
+		historyCounts := make(map[int64]int)
+		for key := range c.encryptedAttachments {
+			if c.historyThreads[key.threadID] {
+				historyCounts[key.threadID]++
+			} else {
+				normalCount++
+			}
+		}
+		evictNormal := normalCount > maxEncryptedAttachments
+		var evictThread int64
+		for threadID, count := range historyCounts {
+			if count > maxHistoryEncryptedAttachments {
+				evictThread = threadID
+				break
+			}
+		}
+		if !evictNormal && evictThread == 0 {
+			return
+		}
+		evicted := false
+		for i, key := range c.encryptedAttachmentOrder {
+			eligible := evictNormal && !c.historyThreads[key.threadID] || evictThread != 0 && key.threadID == evictThread
+			if !eligible {
+				continue
+			}
+			c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder[:i], c.encryptedAttachmentOrder[i+1:]...)
+			delete(c.encryptedAttachments, key)
+			evicted = true
+			break
+		}
+		if !evicted {
+			return
+		}
 	}
 }
 
@@ -890,6 +974,9 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 		c.messagesByThread[threadID] = make(map[string]*cachedMessage)
 	}
 	previous := c.messagesByThread[threadID][id]
+	if previous != nil && c.activeHistoryIngest != nil && c.activeHistoryIngest.threadID == threadID {
+		return
+	}
 	if previous != nil && previous.unsent {
 		return
 	}
@@ -1022,16 +1109,47 @@ func (c *messageCache) setRegularAttachmentsLocked(threadID int64, messageID str
 }
 
 func (c *messageCache) boundRegularAttachmentsLocked() {
-	for len(c.attachmentOrder) > maxCachedAttachments {
-		key := c.attachmentOrder[0]
-		attachment := c.attachmentsByID[key]
-		c.deleteRegularAttachmentLocked(key)
-		if msg := c.messagesByThread[key.threadID][attachment.MessageID]; msg != nil {
-			msg.attachmentIDs = removeString(msg.attachmentIDs, key.attachmentID)
-			delete(msg.attachmentMetadata, key.attachmentID)
-			if msg.text == "" && len(msg.attachmentIDs) == 0 {
-				c.removeMessageLocked(key.threadID, msg.id)
+	for len(c.attachmentOrder) > 0 {
+		normalCount := 0
+		historyCounts := make(map[int64]int)
+		for key := range c.attachmentsByID {
+			if c.historyThreads[key.threadID] {
+				historyCounts[key.threadID]++
+			} else {
+				normalCount++
 			}
+		}
+		evictNormal := normalCount > maxCachedAttachments
+		var evictThread int64
+		for threadID, count := range historyCounts {
+			if count > maxHistoryCachedAttachments {
+				evictThread = threadID
+				break
+			}
+		}
+		if !evictNormal && evictThread == 0 {
+			return
+		}
+		evicted := false
+		for _, key := range c.attachmentOrder {
+			eligible := evictNormal && !c.historyThreads[key.threadID] || evictThread != 0 && key.threadID == evictThread
+			if !eligible {
+				continue
+			}
+			attachment := c.attachmentsByID[key]
+			c.deleteRegularAttachmentLocked(key)
+			if msg := c.messagesByThread[key.threadID][attachment.MessageID]; msg != nil {
+				msg.attachmentIDs = removeString(msg.attachmentIDs, key.attachmentID)
+				delete(msg.attachmentMetadata, key.attachmentID)
+				if msg.text == "" && len(msg.attachmentIDs) == 0 {
+					c.removeMessageLocked(key.threadID, msg.id)
+				}
+			}
+			evicted = true
+			break
+		}
+		if !evicted {
+			return
 		}
 	}
 }
@@ -1323,16 +1441,51 @@ func (c *messageCache) storePendingReactionLocked(threadID, senderID int64, targ
 	}
 	c.pendingReactions[key] = pending
 	c.pendingReactionOrder = append(c.pendingReactionOrder, key)
-	for len(c.pendingReactionOrder) > maxPendingReactions {
-		oldest := c.pendingReactionOrder[0]
-		c.pendingReactionOrder = c.pendingReactionOrder[1:]
-		pending := c.pendingReactions[oldest]
-		delete(c.pendingReactions, oldest)
-		if pending.encrypted {
-			writeEncryptedDebugLog("reaction", "reaction dropped: target not cached")
+	c.boundPendingReactionsLocked()
+	return reactionResultPending
+}
+
+func (c *messageCache) boundPendingReactionsLocked() {
+	for len(c.pendingReactionOrder) > 0 {
+		normalCount := 0
+		historyCounts := make(map[int64]int)
+		for key := range c.pendingReactions {
+			if c.historyThreads[key.threadID] {
+				historyCounts[key.threadID]++
+			} else {
+				normalCount++
+			}
+		}
+		evictNormal := normalCount > maxPendingReactions
+		var evictThread int64
+		for threadID, count := range historyCounts {
+			if count > maxHistoryPendingReactions {
+				evictThread = threadID
+				break
+			}
+		}
+		if !evictNormal && evictThread == 0 {
+			return
+		}
+		evicted := false
+		for i, key := range c.pendingReactionOrder {
+			eligible := evictNormal && !c.historyThreads[key.threadID] || evictThread != 0 && key.threadID == evictThread
+			if !eligible {
+				continue
+			}
+			c.pendingReactionOrder = append(c.pendingReactionOrder[:i], c.pendingReactionOrder[i+1:]...)
+			pending := c.pendingReactions[key]
+			delete(c.pendingReactions, key)
+			if pending.encrypted {
+				writeEncryptedDebugLog("reaction", "reaction dropped: target not cached")
+			}
+			evicted = true
+			break
+		}
+		if !evicted {
+			return
 		}
 	}
-	return reactionResultPending
 }
 
 func (c *messageCache) applyReactionToMessageLocked(msg *cachedMessage, senderID int64, emoji string, timestamp int64) bool {
@@ -1439,7 +1592,11 @@ func (c *messageCache) applyReaction(threadID, senderID int64, targetID, emoji s
 	return c.applyReactionStatus(threadID, senderID, targetID, emoji, timestamp, encryptedOnly) == reactionResultApplied
 }
 
-func (c *messageCache) applyEncryptedRevoke(threadID, authorID int64, targetID string, timestamp int64) (applied bool) {
+func (c *messageCache) applyEncryptedRevoke(threadID, authorID int64, targetID string, timestamp int64) bool {
+	return c.applyEncryptedRevokeMode(threadID, authorID, targetID, timestamp, false)
+}
+
+func (c *messageCache) applyEncryptedRevokeMode(threadID, authorID int64, targetID string, timestamp int64, protectThread bool) (applied bool) {
 	reason := "revoke dropped: target unavailable"
 	defer func() {
 		writeEncryptedDebugLog("revoke", reason)
@@ -1463,7 +1620,7 @@ func (c *messageCache) applyEncryptedRevoke(threadID, authorID int64, targetID s
 		c.mu.Unlock()
 		return false
 	}
-	c.unsentMessageLocked(threadID, authorID, targetID, timestamp)
+	c.unsentMessageLockedMode(threadID, authorID, targetID, timestamp, protectThread)
 	c.mu.Unlock()
 	c.flush()
 	reason = "revoke applied"
@@ -1471,6 +1628,10 @@ func (c *messageCache) applyEncryptedRevoke(threadID, authorID int64, targetID s
 }
 
 func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID string, timestamp int64) {
+	c.unsentMessageLockedMode(threadID, authorID, targetID, timestamp, false)
+}
+
+func (c *messageCache) unsentMessageLockedMode(threadID, authorID int64, targetID string, timestamp int64, protectThread bool) {
 	c.deletePendingReactionsForTargetLocked(threadID, targetID)
 	messages := c.messagesByThread[threadID]
 	msg := messages[targetID]
@@ -1478,7 +1639,7 @@ func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID st
 	if created {
 		fromMe := c.selfID != 0 && authorID == c.selfID
 		c.putMessageLocked(threadID, targetID, "", authorID, "", timestamp, timestamp, 0, fromMe, false, false, true)
-		msg = messages[targetID]
+		msg = c.messagesByThread[threadID][targetID]
 		if msg == nil {
 			return
 		}
@@ -1501,7 +1662,7 @@ func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID st
 	msg.reactions = nil
 	msg.unsent = true
 	msg.local = false
-	if thread := c.threads[threadID]; thread != nil && ((created && thread.snippet == "") ||
+	if thread := c.threads[threadID]; !protectThread && thread != nil && ((created && thread.snippet == "") ||
 		(!created && thread.snippet == oldText && thread.snippetSender == msg.senderID)) {
 		thread.snippet = unsentMessageText
 		thread.snippetSender = msg.senderID
@@ -1516,6 +1677,8 @@ func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID st
 
 func (c *messageCache) deleteThreadLocked(lightspeedID int64) {
 	id := c.mappedThreadIDLocked(lightspeedID)
+	delete(c.historyThreads, id)
+	delete(c.historyThreads, lightspeedID)
 	c.deletePendingReactionsForThreadLocked(id)
 	c.deletePendingReactionsForThreadLocked(lightspeedID)
 	delete(c.threads, id)
@@ -1568,10 +1731,75 @@ func (c *messageCache) sortedMessagesLocked(threadID int64) []*cachedMessage {
 }
 
 func (c *messageCache) boundMessagesLocked(threadID int64) {
+	limit := maxCachedMessages
+	if c.historyThreads[threadID] {
+		limit = maxHistoryCachedMessages
+	}
+	if len(c.messagesByThread[threadID]) <= limit {
+		return
+	}
 	ordered := c.sortedMessagesLocked(threadID)
-	for i := 0; i < len(ordered)-maxCachedMessages; i++ {
+	for i := 0; i < len(ordered)-limit; i++ {
 		c.removeMessageLocked(threadID, ordered[i].id)
 	}
+}
+
+func (c *messageCache) markHistoryThread(threadID int64) {
+	if threadID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.historyThreads == nil {
+		c.historyThreads = make(map[int64]bool)
+	}
+	c.historyThreads[threadID] = true
+	c.mu.Unlock()
+}
+
+func (c *messageCache) historyThreadIDs() []int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := make([]int64, 0, len(c.historyThreads))
+	for threadID, enabled := range c.historyThreads {
+		if enabled {
+			ids = append(ids, threadID)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+func (c *messageCache) oldestMessage(threadID int64) (cachedMessage, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, msg := range c.sortedMessagesLocked(threadID) {
+		if msg != nil && msg.id != "" && msg.timestamp > 0 {
+			return cloneCachedMessage(*msg), true
+		}
+	}
+	return cachedMessage{}, false
+}
+
+func (c *messageCache) messageIDSet(threadID int64) map[string]struct{} {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := make(map[string]struct{}, len(c.messagesByThread[threadID]))
+	for id := range c.messagesByThread[threadID] {
+		ids[id] = struct{}{}
+	}
+	return ids
+}
+
+func (c *messageCache) countNewMessages(threadID int64, before map[string]struct{}) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	added := 0
+	for id := range c.messagesByThread[threadID] {
+		if _, exists := before[id]; !exists {
+			added++
+		}
+	}
+	return added
 }
 
 func (c *messageCache) boundThreadsLocked() {
