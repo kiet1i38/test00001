@@ -143,3 +143,176 @@ func TestCacheOptimisticReplacementEditAndDelete(t *testing.T) {
 		t.Fatalf("delete left messages behind: %#v", messages)
 	}
 }
+
+func TestCacheRegularAttachmentsPreserveMediaNamesAndLookupScope(t *testing.T) {
+	cache := newMessageCache()
+	cache.setSelfID(1)
+	tbl := &table.LSTable{
+		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: 2, Name: "Alice"}},
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey: 2, ThreadType: table.ONE_TO_ONE,
+		}},
+		LSInsertMessage: []*table.LSInsertMessage{{
+			ThreadKey: 2, MessageId: "media", SenderId: 2, Text: "", TimestampMs: 10, PrimarySortKey: 10,
+		}},
+		LSInsertBlobAttachment: []*table.LSInsertBlobAttachment{
+			{
+				ThreadKey: 2, MessageId: "media", AttachmentFbid: "att-image", Filename: "photo.png",
+				AttachmentType: table.AttachmentTypeImage, PlayableUrl: "https://scontent.xx.fbcdn.net/photo",
+				PlayableUrlMimeType: "image/png",
+			},
+			{
+				ThreadKey: 2, MessageId: "media", AttachmentFbid: "att-file", Filename: "notes.txt",
+				AttachmentType: table.AttachmentTypeFile, PlayableUrl: "https://cdn.facebook.com/notes",
+				PlayableUrlMimeType: "text/plain",
+			},
+		},
+	}
+	cache.ingest(tbl)
+	cache.ingest(tbl)
+
+	messages := cache.messages(2)
+	if len(messages) != 2 {
+		t.Fatalf("got %d media entries, want 2: %#v", len(messages), messages)
+	}
+	if messages[0] != (message{Sender: "Alice", Text: "Shared an image: photo.png", AttachmentID: "att-image"}) {
+		t.Fatalf("unexpected image entry: %#v", messages[0])
+	}
+	if messages[1] != (message{Sender: "Alice", Text: "Shared a file: notes.txt", AttachmentID: "att-file"}) {
+		t.Fatalf("unexpected file entry: %#v", messages[1])
+	}
+	attachment, ok := cache.regularAttachment(2, "att-image")
+	if !ok || attachment.ThreadID != 2 || attachment.MessageID != "media" || attachment.Name != "photo.png" || !attachment.Image {
+		t.Fatalf("unexpected regular attachment lookup: %#v, %t", attachment, ok)
+	}
+	if _, ok := cache.regularAttachment(3, "att-image"); ok {
+		t.Fatal("attachment lookup crossed thread boundaries")
+	}
+	cache.mu.RLock()
+	orderLen := len(cache.attachmentOrder)
+	cache.mu.RUnlock()
+	if orderLen != 2 {
+		t.Fatalf("duplicate ingest produced %d attachment references, want 2", orderLen)
+	}
+
+	cache.ingest(&table.LSTable{LSDeleteMessage: []*table.LSDeleteMessage{{ThreadKey: 2, MessageId: "media"}}})
+	if _, ok := cache.regularAttachment(2, "att-image"); ok {
+		t.Fatal("deleted message left a downloadable attachment reference")
+	}
+}
+
+func TestCacheBoundsRegularAttachmentReferences(t *testing.T) {
+	cache := newMessageCache()
+	cache.ingest(routerTestThread(7, table.GROUP_THREAD))
+	attachments := make([]regularAttachment, maxCachedAttachments+1)
+	for i := range attachments {
+		attachments[i] = regularAttachment{
+			ThreadID: 7, MessageID: "media", Name: fmt.Sprintf("file-%d", i), id: fmt.Sprintf("att-%d", i),
+		}
+	}
+	cache.mu.Lock()
+	cache.putMessageLocked(7, "media", "", 2, "", 1, 1, 0, false, false, false, true)
+	cache.setRegularAttachmentsLocked(7, "media", attachments)
+	mapLen := len(cache.attachmentsByID)
+	orderLen := len(cache.attachmentOrder)
+	cache.mu.Unlock()
+	if mapLen != maxCachedAttachments || orderLen != maxCachedAttachments {
+		t.Fatalf("attachment store exceeded bound: map=%d order=%d", mapLen, orderLen)
+	}
+	if _, ok := cache.regularAttachment(7, "att-0"); ok {
+		t.Fatal("oldest attachment was not evicted")
+	}
+	if _, ok := cache.regularAttachment(7, fmt.Sprintf("att-%d", maxCachedAttachments)); !ok {
+		t.Fatal("newest attachment was evicted")
+	}
+	if _, ok := cache.regularAttachment(8, fmt.Sprintf("att-%d", maxCachedAttachments)); ok {
+		t.Fatal("bounded attachment lookup crossed threads")
+	}
+	messages := cache.messages(7)
+	if len(messages) != maxCachedAttachments {
+		t.Fatalf("got %d bounded media entries, want %d", len(messages), maxCachedAttachments)
+	}
+	if messages[0].AttachmentID != "att-1" {
+		t.Fatalf("unexpected first bounded media entry: %#v", messages[0])
+	}
+}
+
+func TestCacheHybridRowsCreateEncryptedInboxEntries(t *testing.T) {
+	tests := []struct {
+		name       string
+		threadType table.ThreadType
+		groupHint  bool
+		wantType   table.ThreadType
+	}{
+		{name: "explicit group", threadType: table.ENCRYPTED_OVER_WA_GROUP, wantType: table.ENCRYPTED_OVER_WA_GROUP},
+		{name: "default direct", threadType: table.UNKNOWN_THREAD_TYPE, wantType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE},
+		{name: "default group", threadType: table.UNKNOWN_THREAD_TYPE, groupHint: true, wantType: table.ENCRYPTED_OVER_WA_GROUP},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cache := newMessageCache()
+			cache.ingest(&table.LSTable{LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{
+				ThreadKey: 55, ThreadJID: 99, ThreadType: test.threadType, IsGroupThread: test.groupHint,
+				LastActivityTimestampMS: 123,
+			}}})
+			thread, ok := cache.thread(99)
+			if !ok || !thread.encrypted || thread.lightspeedID != 55 || thread.threadType != test.wantType {
+				t.Fatalf("unexpected hybrid inbox entry: %#v, %t", thread, ok)
+			}
+			if _, ok := cache.thread(55); ok {
+				t.Fatal("raw hybrid ID was exposed as a separate conversation")
+			}
+			conversations := cache.conversations()
+			if len(conversations) != 1 || conversations[0].ID != "99" || !conversations[0].Encrypted {
+				t.Fatalf("hybrid conversation missing encrypted flag: %#v", conversations)
+			}
+		})
+	}
+}
+
+func TestCacheLinkAndRealEventCreateMissingEncryptedThreads(t *testing.T) {
+	cache := newMessageCache()
+	cache.setSelfID(1)
+	cache.ingest(&table.LSTable{
+		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: 2, Name: "Alice"}},
+		LSCreateOpenToE2EEThreadLink: []*table.LSCreateOpenToE2EEThreadLink{{
+			OpenThreadID: 55, ArmadilloThreadID: 99, TimestampMS: 100,
+		}},
+	})
+	linkThread, ok := cache.thread(99)
+	if !ok || !linkThread.encrypted || linkThread.threadType != table.UNKNOWN_THREAD_TYPE || linkThread.lightspeedID != 55 {
+		t.Fatalf("unexpected link-only thread: %#v, %t", linkThread, ok)
+	}
+	cache.putEncryptedMessage(77, 2, "event-id", "hello", 200)
+	eventThread, ok := cache.thread(77)
+	cache.mu.RLock()
+	var eventActivity int64
+	if thread := cache.threads[77]; thread != nil {
+		eventActivity = thread.activity
+	}
+	cache.mu.RUnlock()
+	if !ok || !eventThread.encrypted || eventThread.threadType != table.UNKNOWN_THREAD_TYPE || eventActivity != 200 {
+		t.Fatalf("unexpected event-only thread: %#v, %t, activity %d", eventThread, ok, eventActivity)
+	}
+	messages := cache.messages(77)
+	if len(messages) != 1 || messages[0] != (message{Sender: "Alice", Text: "hello"}) {
+		t.Fatalf("event-only message missing: %#v", messages)
+	}
+	conversations := cache.conversations()
+	if len(conversations) != 2 || !conversations[0].Encrypted || !conversations[1].Encrypted {
+		t.Fatalf("missing encrypted inbox conversations: %#v", conversations)
+	}
+}
+
+func TestCacheEncryptedEventDoesNotOverwriteRegularThread(t *testing.T) {
+	cache := newMessageCache()
+	cache.ingest(routerTestThread(88, table.ONE_TO_ONE))
+	cache.putEncryptedMessage(88, 2, "event-id", "hello", 200)
+	thread, ok := cache.thread(88)
+	if !ok || thread.encrypted {
+		t.Fatalf("regular thread was overwritten by encrypted event: %#v", thread)
+	}
+	if messages := cache.messages(88); len(messages) != 0 {
+		t.Fatalf("encrypted event entered regular thread: %#v", messages)
+	}
+}

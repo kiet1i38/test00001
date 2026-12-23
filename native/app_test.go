@@ -234,3 +234,156 @@ func TestConfirmedMessageIDFailures(t *testing.T) {
 		})
 	}
 }
+
+type routerTestGroupCall struct {
+	threadID int64
+	group    bool
+}
+
+type routerTestAttachmentCall struct {
+	threadID int64
+	path     string
+	image    bool
+}
+
+type routerTestDownloadCall struct {
+	threadID  int64
+	messageID string
+}
+
+type routerTestConfirmedEncrypted struct {
+	groupCalls      []routerTestGroupCall
+	textCalls       []routerTestEncryptedCall
+	textID          string
+	textErr         error
+	attachmentCalls []routerTestAttachmentCall
+	attachmentID    string
+	attachmentErr   error
+	hasCalls        []routerTestDownloadCall
+	attachments     map[string]bool
+	hasAttachment   bool
+	downloadCalls   []routerTestDownloadCall
+	data            []byte
+	downloadErr     error
+}
+
+func (f *routerTestConfirmedEncrypted) Close() {}
+
+func (f *routerTestConfirmedEncrypted) SetGroup(threadID int64, group bool) {
+	f.groupCalls = append(f.groupCalls, routerTestGroupCall{threadID: threadID, group: group})
+}
+
+func (f *routerTestConfirmedEncrypted) SendText(_ context.Context, threadID int64, text string) (string, error) {
+	f.textCalls = append(f.textCalls, routerTestEncryptedCall{threadID: threadID, text: text})
+	return f.textID, f.textErr
+}
+
+func (f *routerTestConfirmedEncrypted) SendAttachment(_ context.Context, threadID int64, path string, image bool) (string, error) {
+	f.attachmentCalls = append(f.attachmentCalls, routerTestAttachmentCall{threadID: threadID, path: path, image: image})
+	return f.attachmentID, f.attachmentErr
+}
+
+func (f *routerTestConfirmedEncrypted) HasAttachment(threadID int64, messageID string) bool {
+	f.hasCalls = append(f.hasCalls, routerTestDownloadCall{threadID: threadID, messageID: messageID})
+	if f.attachments != nil {
+		return f.attachments[messageID]
+	}
+	return f.hasAttachment
+}
+
+func (f *routerTestConfirmedEncrypted) DownloadAttachment(_ context.Context, threadID int64, messageID string) ([]byte, error) {
+	f.downloadCalls = append(f.downloadCalls, routerTestDownloadCall{threadID: threadID, messageID: messageID})
+	return f.data, f.downloadErr
+}
+
+func TestSendEncryptedUsesConfirmedIDAndKnownGroup(t *testing.T) {
+	tests := []struct {
+		name       string
+		threadType table.ThreadType
+		group      bool
+	}{
+		{name: "group", threadType: table.ENCRYPTED_OVER_WA_GROUP, group: true},
+		{name: "direct", threadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE, group: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			a := newRouterTestApp(t, routerTestThread(99, test.threadType))
+			encrypted := &routerTestConfirmedEncrypted{textID: "confirmed-id"}
+			lightspeed := &routerTestLightspeed{}
+			a.encrypted = encrypted
+			a.lightspeed = lightspeed
+			if err := a.send(context.Background(), 99, "hello"); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			if len(encrypted.groupCalls) != 1 || encrypted.groupCalls[0] != (routerTestGroupCall{threadID: 99, group: test.group}) {
+				t.Fatalf("unexpected group calls: %#v", encrypted.groupCalls)
+			}
+			if len(encrypted.textCalls) != 1 || encrypted.textCalls[0] != (routerTestEncryptedCall{threadID: 99, text: "hello"}) {
+				t.Fatalf("unexpected text calls: %#v", encrypted.textCalls)
+			}
+			if len(lightspeed.tasks) != 0 {
+				t.Fatal("confirmed encrypted send used Lightspeed")
+			}
+			a.cache.mu.RLock()
+			msg := a.cache.messagesByThread[99]["confirmed-id"]
+			a.cache.mu.RUnlock()
+			if msg == nil || msg.local {
+				t.Fatalf("confirmed ID was not cached correctly: %#v", msg)
+			}
+		})
+	}
+}
+
+func TestSendEncryptedRequiresConfirmedID(t *testing.T) {
+	a := newRouterTestApp(t, routerTestThread(99, table.ENCRYPTED_OVER_WA_ONE_TO_ONE))
+	encrypted := &routerTestConfirmedEncrypted{}
+	a.encrypted = encrypted
+	a.lightspeed = &routerTestLightspeed{}
+	if err := a.send(context.Background(), 99, "hello"); err == nil || !strings.Contains(err.Error(), "no confirmed message ID") {
+		t.Fatalf("expected missing confirmation error, got %v", err)
+	}
+	if messages := a.cache.messages(99); len(messages) != 0 {
+		t.Fatalf("unconfirmed message was cached: %#v", messages)
+	}
+}
+
+func TestSendEncryptedRejectsUnknownTypeBeforeSend(t *testing.T) {
+	a := newRouterTestApp(t, &table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+		ThreadKey: 99, ThreadType: table.COMMUNITY_GROUP, FolderName: "e2ee_cutover",
+	}}})
+	encrypted := &routerTestConfirmedEncrypted{textID: "should-not-send"}
+	a.encrypted = encrypted
+	if err := a.send(context.Background(), 99, "hello"); err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("expected unsupported type error, got %v", err)
+	}
+	if len(encrypted.groupCalls) != 0 || len(encrypted.textCalls) != 0 {
+		t.Fatalf("unknown type reached encrypted sender: %#v %#v", encrypted.groupCalls, encrypted.textCalls)
+	}
+}
+
+func TestMessagesEncryptedAttachmentUsesRealMessageID(t *testing.T) {
+	a := newRouterTestApp(t, &table.LSTable{
+		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: 2, Name: "Alice"}},
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey: 99, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+		}},
+	})
+	a.cache.putEncryptedMessage(99, 2, "plain-id", "hello", 100)
+	a.cache.putEncryptedMessage(99, 2, "real-media-id", "Shared an image: photo.png", 200)
+	encrypted := &routerTestConfirmedEncrypted{attachments: map[string]bool{"real-media-id": true}}
+	a.encrypted = encrypted
+
+	messages, err := a.messages(context.Background(), 99)
+	if err != nil {
+		t.Fatalf("messages: %v", err)
+	}
+	if len(messages) != 2 || messages[0].AttachmentID != "" || messages[1].AttachmentID != "real-media-id" {
+		t.Fatalf("unexpected attachment IDs: %#v", messages)
+	}
+	if messages[1].Sender != "Alice" || messages[1].Text != "Shared an image: photo.png" {
+		t.Fatalf("media sender or description changed: %#v", messages[1])
+	}
+	if len(encrypted.hasCalls) != 2 || encrypted.hasCalls[1] != (routerTestDownloadCall{threadID: 99, messageID: "real-media-id"}) {
+		t.Fatalf("HasAttachment did not receive real message IDs: %#v", encrypted.hasCalls)
+	}
+}

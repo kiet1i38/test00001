@@ -9,6 +9,7 @@ func main() {
 }
 
 func runMain() int {
+	configureFacebookEndpoints()
 	a := newApp()
 	defer a.Close()
 	if err := serve(a.ctx, a, os.Stdin, os.Stdout); err != nil {

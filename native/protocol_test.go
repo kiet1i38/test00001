@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,11 @@ func TestTimeoutForOp(t *testing.T) {
 	}
 	if timeoutForOp("send") != requestTimeout {
 		t.Fatalf("send timeout = %v, want %v", timeoutForOp("send"), requestTimeout)
+	}
+	for _, op := range []string{"attach", "download"} {
+		if timeoutForOp(op) != 75*time.Second {
+			t.Fatalf("%s timeout = %v, want 75s", op, timeoutForOp(op))
+		}
 	}
 }
 
@@ -119,5 +126,88 @@ func TestReadRequestLineAcceptsFinalLineAtEOF(t *testing.T) {
 	line, tooLong, err := readRequestLine(bufio.NewReader(strings.NewReader(`{"op":"conversations"}`)))
 	if err != nil || tooLong || !strings.Contains(string(line), "conversations") {
 		t.Fatalf("final line was not returned: %q, %t, %v", line, tooLong, err)
+	}
+}
+
+func TestAttachmentJSONFields(t *testing.T) {
+	encryptedJSON, err := json.Marshal(conversation{ID: "1", Encrypted: true})
+	if err != nil || !strings.Contains(string(encryptedJSON), `"encrypted":true`) {
+		t.Fatalf("encrypted flag missing: %s, %v", encryptedJSON, err)
+	}
+	regularJSON, err := json.Marshal(conversation{ID: "2"})
+	if err != nil || !strings.Contains(string(regularJSON), `"encrypted":false`) {
+		t.Fatalf("false encrypted flag missing: %s, %v", regularJSON, err)
+	}
+	withAttachment, err := json.Marshal(message{Sender: "Alice", Text: "file", AttachmentID: "att-1"})
+	if err != nil || !strings.Contains(string(withAttachment), `"attachment_id":"att-1"`) {
+		t.Fatalf("attachment ID missing: %s, %v", withAttachment, err)
+	}
+	withoutAttachment, err := json.Marshal(message{Sender: "Alice", Text: "hello"})
+	if err != nil || strings.Contains(string(withoutAttachment), "attachment_id") {
+		t.Fatalf("empty attachment ID was not omitted: %s, %v", withoutAttachment, err)
+	}
+	var req request
+	if err := json.Unmarshal([]byte(`{"op":"download","id":"1","attachment_id":"att-1","path":"/tmp/out"}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Op != "download" || req.ID != "1" || req.AttachmentID != "att-1" || req.Path != "/tmp/out" {
+		t.Fatalf("unexpected download request: %#v", req)
+	}
+}
+
+func TestAttachDownloadRPCDelegateToPeer(t *testing.T) {
+	a := newRouterTestApp(t, routerTestThread(99, table.ENCRYPTED_OVER_WA_GROUP))
+	encrypted := &routerTestConfirmedEncrypted{
+		attachmentID: "mid.$media", hasAttachment: true, data: []byte("payload"),
+	}
+	a.encrypted = encrypted
+
+	if resp := a.handleRequest(context.Background(), request{Op: "attach", ID: "99"}); resp.Error == "" {
+		t.Fatal("attach without a path unexpectedly succeeded")
+	}
+	if resp := a.handleRequest(context.Background(), request{Op: "download", ID: "99", Path: "unused"}); resp.Error == "" {
+		t.Fatal("download without an attachment ID unexpectedly succeeded")
+	}
+	if len(encrypted.attachmentCalls) != 0 || len(encrypted.downloadCalls) != 0 {
+		t.Fatal("invalid transfer request reached the peer")
+	}
+
+	attachResp := a.handleRequest(context.Background(), request{
+		Op: "attach", ID: "99", Path: "/tmp/photo.png", Image: true,
+	})
+	if attachResp.Error != "" {
+		t.Fatalf("attach: %s", attachResp.Error)
+	}
+	if len(encrypted.attachmentCalls) != 1 || encrypted.attachmentCalls[0] != (routerTestAttachmentCall{
+		threadID: 99, path: "/tmp/photo.png", image: true,
+	}) {
+		t.Fatalf("unexpected attachment calls: %#v", encrypted.attachmentCalls)
+	}
+	if len(encrypted.groupCalls) != 1 || !encrypted.groupCalls[0].group {
+		t.Fatalf("attach did not set group routing: %#v", encrypted.groupCalls)
+	}
+
+	destination := filepath.Join(t.TempDir(), "download.bin")
+	downloadResp := a.handleRequest(context.Background(), request{
+		Op: "download", ID: "99", AttachmentID: "mid.$media", Path: destination,
+	})
+	if downloadResp.Error != "" {
+		t.Fatalf("download: %s", downloadResp.Error)
+	}
+	data, err := os.ReadFile(destination)
+	if err != nil || string(data) != "payload" {
+		t.Fatalf("unexpected downloaded data: %q, %v", data, err)
+	}
+	info, err := os.Stat(destination)
+	if err != nil {
+		t.Fatalf("stat download: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("download permissions = %v", info.Mode())
+	}
+	if len(encrypted.downloadCalls) != 1 || encrypted.downloadCalls[0] != (routerTestDownloadCall{
+		threadID: 99, messageID: "mid.$media",
+	}) {
+		t.Fatalf("unexpected download calls: %#v", encrypted.downloadCalls)
 	}
 }

@@ -15,6 +15,7 @@ import (
 const (
 	maxCachedMessages      = 200
 	maxCachedConversations = 500
+	maxCachedAttachments   = 256
 )
 
 type cachedThread struct {
@@ -30,17 +31,23 @@ type cachedThread struct {
 }
 
 type cachedMessage struct {
-	id        string
-	offlineID string
-	threadID  int64
-	senderID  int64
-	text      string
-	timestamp int64
-	primary   int64
-	secondary int64
-	sequence  uint64
-	fromMe    bool
-	local     bool
+	id            string
+	offlineID     string
+	threadID      int64
+	senderID      int64
+	text          string
+	timestamp     int64
+	primary       int64
+	secondary     int64
+	sequence      uint64
+	fromMe        bool
+	local         bool
+	attachmentIDs []string
+}
+
+type cachedRegularAttachmentKey struct {
+	threadID     int64
+	attachmentID string
 }
 
 type messageRef struct {
@@ -66,6 +73,8 @@ type messageCache struct {
 	messageThreads   map[string]int64
 	offlineMessages  map[string]messageRef
 	threadAliases    map[int64]int64
+	attachmentsByID  map[cachedRegularAttachmentKey]regularAttachment
+	attachmentOrder  []cachedRegularAttachmentKey
 	sequence         uint64
 	now              func() time.Time
 }
@@ -78,6 +87,7 @@ func newMessageCache() *messageCache {
 		messageThreads:   make(map[string]int64),
 		offlineMessages:  make(map[string]messageRef),
 		threadAliases:    make(map[int64]int64),
+		attachmentsByID:  make(map[cachedRegularAttachmentKey]regularAttachment),
 		now:              time.Now,
 	}
 }
@@ -92,6 +102,8 @@ func (c *messageCache) reset(selfID int64) {
 	c.messageThreads = make(map[string]int64)
 	c.offlineMessages = make(map[string]messageRef)
 	c.threadAliases = make(map[int64]int64)
+	c.attachmentsByID = make(map[cachedRegularAttachmentKey]regularAttachment)
+	c.attachmentOrder = nil
 	c.sequence = 0
 }
 
@@ -126,12 +138,45 @@ func (c *messageCache) mappedThreadIDLocked(lightspeedID int64) int64 {
 	return lightspeedID
 }
 
+func (c *messageCache) ensureEncryptedAliasThreadLocked(lightspeedID, encryptedID int64,
+	threadType, defaultType table.ThreadType, activity int64) {
+	if lightspeedID <= 0 || encryptedID <= 0 {
+		return
+	}
+	c.threadAliases[lightspeedID] = encryptedID
+	if lightspeedID != encryptedID {
+		c.migrateThreadLocked(lightspeedID, encryptedID)
+	}
+	thread := c.threads[encryptedID]
+	if thread == nil {
+		thread = &cachedThread{id: encryptedID, lightspeedID: lightspeedID}
+		c.threads[encryptedID] = thread
+	}
+	thread.lightspeedID = lightspeedID
+	if threadType != table.UNKNOWN_THREAD_TYPE && isConversationThread(threadType) {
+		thread.threadType = threadType
+	}
+	if thread.threadType == table.UNKNOWN_THREAD_TYPE && defaultType != table.UNKNOWN_THREAD_TYPE {
+		thread.threadType = defaultType
+	}
+	thread.encrypted = true
+	if activity > thread.activity {
+		thread.activity = activity
+	}
+}
+
 func (c *messageCache) ingest(tbl *table.LSTable) {
 	if tbl == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	attachmentsByMessage := make(map[messageRef][]regularAttachment)
+	for _, attachment := range regularAttachments(tbl) {
+		key := messageRef{threadID: c.mappedThreadIDLocked(attachment.ThreadID), id: attachment.MessageID}
+		attachmentsByMessage[key] = append(attachmentsByMessage[key], attachment)
+	}
 
 	for _, contact := range tbl.LSDeleteThenInsertContact {
 		c.putContactLocked(contact.Id, contact.Name)
@@ -143,19 +188,20 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 		c.putContactLocked(contact.ContactID, contact.Name)
 	}
 	for _, mapping := range tbl.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
-		if mapping.ThreadKey != 0 && mapping.ThreadJID != 0 {
-			c.threadAliases[mapping.ThreadKey] = mapping.ThreadJID
-		}
+		c.ensureEncryptedAliasThreadLocked(mapping.ThreadKey, mapping.ThreadJID,
+			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, 0)
 	}
 	for _, mapping := range tbl.LSVerifyHybridThreadExists {
-		if mapping.ThreadKey != 0 && mapping.ThreadJID != 0 {
-			c.threadAliases[mapping.ThreadKey] = mapping.ThreadJID
+		defaultType := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+		if mapping.IsGroupThread {
+			defaultType = table.ENCRYPTED_OVER_WA_GROUP
 		}
+		c.ensureEncryptedAliasThreadLocked(mapping.ThreadKey, mapping.ThreadJID,
+			mapping.ThreadType, defaultType, mapping.LastActivityTimestampMS)
 	}
 	for _, mapping := range tbl.LSCreateOpenToE2EEThreadLink {
-		if mapping.OpenThreadID != 0 && mapping.ArmadilloThreadID != 0 {
-			c.threadAliases[mapping.OpenThreadID] = mapping.ArmadilloThreadID
-		}
+		c.ensureEncryptedAliasThreadLocked(mapping.OpenThreadID, mapping.ArmadilloThreadID,
+			table.UNKNOWN_THREAD_TYPE, table.UNKNOWN_THREAD_TYPE, mapping.TimestampMS)
 	}
 
 	for _, thread := range tbl.LSDeleteThenInsertThread {
@@ -194,16 +240,19 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 	}
 
 	for _, msg := range tbl.LSUpsertMessage {
+		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSInsertMessage {
+		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
+		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, edit := range tbl.LSEditMessage {
 		if threadID, ok := c.messageThreads[edit.MessageID]; ok {
@@ -306,6 +355,7 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 			c.threads[newID] = thread
 		}
 	}
+	c.deleteThreadRegularAttachmentsLocked(oldID)
 	if messages := c.messagesByThread[oldID]; len(messages) > 0 {
 		delete(c.messagesByThread, oldID)
 		destination := c.messagesByThread[newID]
@@ -315,6 +365,7 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 		}
 		for id, msg := range messages {
 			msg.threadID = newID
+			msg.attachmentIDs = nil
 			destination[id] = msg
 			c.messageThreads[id] = newID
 		}
@@ -322,7 +373,7 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 }
 
 func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlineID string, senderID int64,
-	text string, timestamp, primary, secondary int64, unsent bool) {
+	text string, timestamp, primary, secondary int64, unsent bool, attachments []regularAttachment) {
 	threadID := c.mappedThreadIDLocked(lightspeedID)
 	thread := c.threads[threadID]
 	if thread == nil || thread.encrypted {
@@ -332,11 +383,17 @@ func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlin
 		c.removeMessageLocked(threadID, id)
 		return
 	}
-	c.putMessageLocked(threadID, id, offlineID, senderID, text, timestamp, primary, secondary, false, false, false)
+	if text == "" && len(attachments) == 0 {
+		return
+	}
+	c.putMessageLocked(threadID, id, offlineID, senderID, text, timestamp, primary, secondary, false, false, false, len(attachments) > 0)
+	if len(attachments) > 0 {
+		c.setRegularAttachmentsLocked(threadID, id, attachments)
+	}
 }
 
 func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text string, timestamp int64) {
-	if threadID == 0 || text == "" {
+	if threadID <= 0 || text == "" {
 		return
 	}
 	if id == "" {
@@ -351,11 +408,24 @@ func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text st
 	if timestamp <= 0 {
 		timestamp = c.now().UnixMilli()
 	}
-	fromMe := c.selfID != 0 && senderID == c.selfID
-	if fromMe && c.rekeyLocalEncryptedLocked(threadID, id, text, timestamp) {
-		return
+	thread := c.threads[threadID]
+	if thread == nil {
+		thread = &cachedThread{
+			id: threadID, lightspeedID: threadID, threadType: table.UNKNOWN_THREAD_TYPE, encrypted: true,
+		}
+		c.threads[threadID] = thread
 	}
-	c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, true)
+	if timestamp > thread.activity {
+		thread.activity = timestamp
+		thread.snippet = text
+		thread.snippetSender = senderID
+	}
+	fromMe := c.selfID != 0 && senderID == c.selfID
+	rekeyed := fromMe && c.rekeyLocalEncryptedLocked(threadID, id, text, timestamp)
+	if !rekeyed {
+		c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, true, false)
+	}
+	c.boundThreadsLocked()
 }
 
 func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string, timestamp int64) bool {
@@ -405,8 +475,8 @@ func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string
 }
 
 func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, senderID int64, text string,
-	timestamp, primary, secondary int64, fromMe, local, allowUnknownThread bool) {
-	if threadID == 0 || id == "" || text == "" {
+	timestamp, primary, secondary int64, fromMe, local, allowUnknownThread, allowEmpty bool) {
+	if threadID == 0 || id == "" || (text == "" && !allowEmpty) {
 		return
 	}
 	if thread := c.threads[threadID]; thread == nil && !allowUnknownThread {
@@ -433,6 +503,7 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 			msg.offlineID = previous.offlineID
 		}
 		msg.local = previous.local || local
+		msg.attachmentIDs = append([]string(nil), previous.attachmentIDs...)
 	}
 	c.messagesByThread[threadID][id] = msg
 	c.messageThreads[id] = threadID
@@ -442,6 +513,110 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 	c.boundMessagesLocked(threadID)
 }
 
+func regularAttachmentCacheID(attachment regularAttachment) string {
+	if attachment.id != "" {
+		return attachment.id
+	}
+	digest := sha256.Sum256([]byte(attachment.MessageID + "\x00" + strings.Join(attachment.urls, "\x00")))
+	return fmt.Sprintf("regular-%x", digest)
+}
+
+func cloneRegularAttachment(attachment regularAttachment) regularAttachment {
+	attachment.urls = append([]string(nil), attachment.urls...)
+	return attachment
+}
+
+func removeString(values []string, target string) []string {
+	result := values[:0]
+	for _, value := range values {
+		if value != target {
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
+func (c *messageCache) deleteRegularAttachmentLocked(key cachedRegularAttachmentKey) {
+	delete(c.attachmentsByID, key)
+	for i := 0; i < len(c.attachmentOrder); i++ {
+		if c.attachmentOrder[i] == key {
+			c.attachmentOrder = append(c.attachmentOrder[:i], c.attachmentOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
+func (c *messageCache) deleteThreadRegularAttachmentsLocked(threadID int64) {
+	for key := range c.attachmentsByID {
+		if key.threadID == threadID {
+			c.deleteRegularAttachmentLocked(key)
+		}
+	}
+}
+
+func (c *messageCache) setRegularAttachmentsLocked(threadID int64, messageID string, attachments []regularAttachment) {
+	msg := c.messagesByThread[threadID][messageID]
+	if msg == nil {
+		return
+	}
+	for _, attachmentID := range msg.attachmentIDs {
+		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
+	}
+	msg.attachmentIDs = nil
+	seen := make(map[string]struct{}, len(attachments))
+	for _, attachment := range attachments {
+		if c.mappedThreadIDLocked(attachment.ThreadID) != threadID || attachment.MessageID != messageID {
+			continue
+		}
+		attachmentID := regularAttachmentCacheID(attachment)
+		if _, duplicate := seen[attachmentID]; duplicate {
+			continue
+		}
+		key := cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID}
+		if existing, exists := c.attachmentsByID[key]; exists && existing.MessageID != messageID {
+			digest := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", threadID, messageID, attachmentID)))
+			attachmentID = fmt.Sprintf("regular-%x", digest)
+			key.attachmentID = attachmentID
+			if _, duplicate := seen[attachmentID]; duplicate {
+				continue
+			}
+		}
+		seen[attachmentID] = struct{}{}
+		if _, exists := c.attachmentsByID[key]; !exists {
+			c.attachmentOrder = append(c.attachmentOrder, key)
+		}
+		attachment.ThreadID = threadID
+		attachment.MessageID = messageID
+		c.attachmentsByID[key] = cloneRegularAttachment(attachment)
+		msg.attachmentIDs = append(msg.attachmentIDs, attachmentID)
+	}
+	c.boundRegularAttachmentsLocked()
+}
+
+func (c *messageCache) boundRegularAttachmentsLocked() {
+	for len(c.attachmentOrder) > maxCachedAttachments {
+		key := c.attachmentOrder[0]
+		attachment := c.attachmentsByID[key]
+		c.deleteRegularAttachmentLocked(key)
+		if msg := c.messagesByThread[key.threadID][attachment.MessageID]; msg != nil {
+			msg.attachmentIDs = removeString(msg.attachmentIDs, key.attachmentID)
+			if msg.text == "" && len(msg.attachmentIDs) == 0 {
+				c.removeMessageLocked(key.threadID, msg.id)
+			}
+		}
+	}
+}
+
+func (c *messageCache) regularAttachment(threadID int64, attachmentID string) (regularAttachment, bool) {
+	if threadID <= 0 || attachmentID == "" {
+		return regularAttachment{}, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	attachment, ok := c.attachmentsByID[cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID}]
+	return cloneRegularAttachment(attachment), ok
+}
+
 func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, timestamp int64, local bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -449,7 +624,7 @@ func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, t
 	if thread == nil {
 		return
 	}
-	c.putMessageLocked(threadID, id, offlineID, c.selfID, text, timestamp, timestamp, 0, true, local, false)
+	c.putMessageLocked(threadID, id, offlineID, c.selfID, text, timestamp, timestamp, 0, true, local, false, false)
 	if thread.snippet == "" || timestamp >= thread.activity {
 		thread.snippet = text
 		thread.snippetSender = c.selfID
@@ -480,6 +655,13 @@ func (c *messageCache) replaceOptimisticLocked(offlineID, newID string) {
 	delete(c.messageThreads, ref.id)
 	old.id = newID
 	old.local = false
+	for _, attachmentID := range old.attachmentIDs {
+		key := cachedRegularAttachmentKey{threadID: ref.threadID, attachmentID: attachmentID}
+		if attachment, ok := c.attachmentsByID[key]; ok {
+			attachment.MessageID = newID
+			c.attachmentsByID[key] = attachment
+		}
+	}
 	messages[newID] = old
 	c.messageThreads[newID] = ref.threadID
 	c.offlineMessages[offlineID] = messageRef{threadID: ref.threadID, id: newID}
@@ -491,6 +673,10 @@ func (c *messageCache) removeMessageLocked(threadID int64, id string) {
 	if msg == nil {
 		return
 	}
+	for _, attachmentID := range msg.attachmentIDs {
+		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
+	}
+	msg.attachmentIDs = nil
 	delete(messages, id)
 	if c.messageThreads[id] == threadID {
 		delete(c.messageThreads, id)
@@ -507,11 +693,8 @@ func (c *messageCache) deleteThreadLocked(lightspeedID int64) {
 	delete(c.threads, id)
 	delete(c.threads, lightspeedID)
 	for _, threadID := range []int64{id, lightspeedID} {
-		for messageID, msg := range c.messagesByThread[threadID] {
-			delete(c.messageThreads, messageID)
-			if msg.offlineID != "" {
-				delete(c.offlineMessages, msg.offlineID)
-			}
+		for messageID := range c.messagesByThread[threadID] {
+			c.removeMessageLocked(threadID, messageID)
 		}
 		delete(c.messagesByThread, threadID)
 	}
@@ -621,7 +804,7 @@ func (c *messageCache) conversations() []conversation {
 	items := make([]conversation, 0, len(threads))
 	for _, thread := range threads {
 		title := strings.TrimSpace(thread.name)
-		if thread.threadType.IsOneToOne() {
+		if thread.threadType.IsOneToOne() || thread.threadType == table.UNKNOWN_THREAD_TYPE {
 			if c.contacts[thread.id] != "" {
 				title = c.contacts[thread.id]
 			} else if c.contacts[thread.lightspeedID] != "" {
@@ -636,19 +819,66 @@ func (c *messageCache) conversations() []conversation {
 			preview = c.senderNameLocked(thread.snippetSender, false) + ": " + preview
 		}
 		items = append(items, conversation{
-			ID: strconv.FormatInt(thread.id, 10), Title: title, Preview: preview,
+			ID: strconv.FormatInt(thread.id, 10), Title: title, Preview: preview, Encrypted: thread.encrypted,
 		})
 	}
 	return items
 }
 
+func regularAttachmentMessageText(text string, attachment regularAttachment) string {
+	if text != "" {
+		return text
+	}
+	if attachment.Image {
+		return "Shared an image: " + attachment.Name
+	}
+	return "Shared a file: " + attachment.Name
+}
+
 func (c *messageCache) messages(id int64) []message {
+	return c.messagesWithAttachmentChecker(id, nil)
+}
+
+func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment func(string) bool) []message {
+	type pendingMessage struct {
+		item      message
+		messageID string
+	}
+
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	ordered := c.sortedMessagesLocked(id)
-	items := make([]message, 0, len(ordered))
+	pending := make([]pendingMessage, 0, len(ordered))
 	for _, msg := range ordered {
-		items = append(items, message{Sender: c.senderNameLocked(msg.senderID, msg.fromMe), Text: msg.text})
+		sender := c.senderNameLocked(msg.senderID, msg.fromMe)
+		emittedAttachment := false
+		for _, attachmentID := range msg.attachmentIDs {
+			attachment, ok := c.attachmentsByID[cachedRegularAttachmentKey{threadID: id, attachmentID: attachmentID}]
+			if !ok {
+				continue
+			}
+			pending = append(pending, pendingMessage{
+				item: message{
+					Sender: sender, Text: regularAttachmentMessageText(msg.text, attachment), AttachmentID: attachmentID,
+				},
+				messageID: msg.id,
+			})
+			emittedAttachment = true
+		}
+		if !emittedAttachment && (len(msg.attachmentIDs) == 0 || msg.text != "") {
+			pending = append(pending, pendingMessage{
+				item: message{Sender: sender, Text: msg.text}, messageID: msg.id,
+			})
+		}
+	}
+	c.mu.RUnlock()
+
+	items := make([]message, 0, len(pending))
+	for _, pending := range pending {
+		item := pending.item
+		if hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
+			item.AttachmentID = pending.messageID
+		}
+		items = append(items, item)
 	}
 	return items
 }

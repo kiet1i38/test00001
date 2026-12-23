@@ -33,8 +33,20 @@ type lightspeedAPI interface {
 }
 
 type encryptedTransport interface {
-	Send(ctx context.Context, threadID int64, text string) error
 	Close()
+}
+
+type encryptedLegacyTextSender interface {
+	Send(ctx context.Context, threadID int64, text string) error
+}
+
+type encryptedTextSender interface {
+	SetGroup(threadID int64, group bool)
+	SendText(ctx context.Context, threadID int64, text string) (string, error)
+}
+
+type encryptedAttachmentChecker interface {
+	HasAttachment(threadID int64, messageID string) bool
 }
 
 type app struct {
@@ -193,7 +205,8 @@ func (a *app) start(ctx context.Context) error {
 		a.encryptedErr = safeNetworkError(encryptedErr, "encrypted transport is unavailable; encrypted chats cannot be used until the helper is restarted")
 	}
 	a.mu.Unlock()
-	return nil
+	go a.backfill(sessionCtx, client)
+	return a.lookupRequestedGroup(ctx)
 }
 
 func (a *app) handleEvent(client *messagix.Client) messagix.EventHandler {
@@ -242,19 +255,25 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 	if thread.encrypted {
 		a.mu.Lock()
 		encryptedErr := a.encryptedErr
-		encryptedReady := a.encrypted != nil
+		encrypted := a.encrypted
 		started := a.started
 		a.mu.Unlock()
 		if !started {
 			return nil, errors.New("native helper is not started; send a start request first")
 		}
-		if !encryptedReady {
+		if encrypted == nil {
 			if encryptedErr == "" {
 				encryptedErr = "encrypted transport is unavailable; encrypted history cannot be loaded"
 			}
 			return nil, errors.New(encryptedErr)
 		}
-		return a.cache.messages(threadID), nil
+		checker, ok := encrypted.(encryptedAttachmentChecker)
+		if !ok {
+			return a.cache.messages(threadID), nil
+		}
+		return a.cache.messagesWithAttachmentChecker(threadID, func(messageID string) bool {
+			return checker.HasAttachment(threadID, messageID)
+		}), nil
 	}
 
 	a.mu.Lock()
@@ -311,7 +330,27 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 			}
 			return errors.New(encryptedErr)
 		}
-		if err := encrypted.Send(ctx, thread.id, text); err != nil {
+		if sender, ok := encrypted.(encryptedTextSender); ok {
+			group, known := transferEncryptedGroup(thread)
+			if !known || thread.id <= 0 {
+				return errors.New("encrypted conversation type is unsupported; the message was not sent")
+			}
+			sender.SetGroup(thread.id, group)
+			messageID, err := sender.SendText(ctx, thread.id, text)
+			if err != nil {
+				return errors.New(safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
+			}
+			if messageID == "" {
+				return errors.New("encrypted send returned no confirmed message ID; delivery is unconfirmed, so check the conversation before retrying")
+			}
+			a.cache.addOutgoing(thread.id, messageID, "", text, a.cache.currentTimestamp(), false)
+			return nil
+		}
+		legacy, ok := encrypted.(encryptedLegacyTextSender)
+		if !ok {
+			return errors.New("encrypted transport does not support text sending; the message was not sent")
+		}
+		if err := legacy.Send(ctx, thread.id, text); err != nil {
 			return errors.New(safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
 		}
 		otid := methods.GenerateEpochID()

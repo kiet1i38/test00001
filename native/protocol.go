@@ -21,9 +21,12 @@ const (
 )
 
 type request struct {
-	Op   string `json:"op"`
-	ID   string `json:"id"`
-	Text string `json:"text"`
+	Op           string `json:"op"`
+	ID           string `json:"id"`
+	Text         string `json:"text"`
+	Path         string `json:"path"`
+	Image        bool   `json:"image"`
+	AttachmentID string `json:"attachment_id"`
 }
 
 type response struct {
@@ -33,14 +36,16 @@ type response struct {
 }
 
 type conversation struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Preview string `json:"preview"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Preview   string `json:"preview"`
+	Encrypted bool   `json:"encrypted"`
 }
 
 type message struct {
-	Sender string `json:"sender"`
-	Text   string `json:"text"`
+	Sender       string `json:"sender"`
+	Text         string `json:"text"`
+	AttachmentID string `json:"attachment_id,omitempty"`
 }
 
 func errorResponse(format string, args ...any) response {
@@ -93,8 +98,35 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 			return response{Error: err.Error()}
 		}
 		return response{}
+	case "attach":
+		threadID, err := parseThreadID(req.ID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if req.Path == "" {
+			return errorResponse("attach requires a path")
+		}
+		if err := a.attach(ctx, threadID, req.Path, req.Image); err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{}
+	case "download":
+		threadID, err := parseThreadID(req.ID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if req.AttachmentID == "" {
+			return errorResponse("download requires an attachment_id")
+		}
+		if req.Path == "" {
+			return errorResponse("download requires a path")
+		}
+		if err := a.download(ctx, threadID, req.AttachmentID, req.Path); err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{}
 	default:
-		return errorResponse("unknown op %q; expected start, conversations, messages, or send", req.Op)
+		return errorResponse("unknown op %q; expected start, conversations, messages, send, attach, or download", req.Op)
 	}
 }
 
@@ -110,10 +142,12 @@ func parseThreadID(raw string) (int64, error) {
 }
 
 func timeoutForOp(op string) time.Duration {
-	if op == "start" {
+	switch op {
+	case "start", "attach", "download":
 		return startupTimeout
+	default:
+		return requestTimeout
 	}
-	return requestTimeout
 }
 
 func serve(ctx context.Context, a *app, input io.Reader, output io.Writer) error {
