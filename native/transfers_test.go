@@ -734,3 +734,25 @@ func TestFinishNewTransferFileRemovesPartialOnWriteError(t *testing.T) {
 	}
 	transferTestAssertNotExist(t, path)
 }
+
+func TestOutgoingAttachmentDescriptionDetectsVideoAndGIF(t *testing.T) {
+	tests := []struct {
+		name     string
+		data     []byte
+		image    bool
+		wantText string
+	}{
+		{name: "clip.bin", data: mediaTestMP4("isom", 640, 360, 1000, 2500), wantText: "Shared a video: clip.bin"},
+		{name: "animation.bin", data: regularTestImage(t, "gif"), wantText: "Shared a GIF: animation.bin"},
+		{name: "photo.bin", data: regularTestImage(t, "jpeg"), image: true, wantText: "Shared an image: photo.bin"},
+		{name: "notes.bin", data: []byte("hello"), wantText: "Shared a file: notes.bin"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := transferTestUpload(t, test.name, test.data)
+			if got := outgoingAttachmentDescription(path, test.image); got != test.wantText {
+				t.Fatalf("description = %q, want %q", got, test.wantText)
+			}
+		})
+	}
+}

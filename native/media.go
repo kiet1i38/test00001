@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	_ "image/jpeg"
+	"image/gif"
+	"image/jpeg"
 	_ "image/png"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -28,7 +30,7 @@ import (
 // maxMediaSize is the maximum allowed file size for media transfers (16 MiB).
 const maxMediaSize = 16 * 1024 * 1024
 
-// mediaRef represents a parsed incoming media message (image or document).
+// mediaRef represents a parsed incoming image, video/GIF, or document message.
 // It holds the transport metadata needed to download the encrypted payload.
 type mediaRef struct {
 	Name  string
@@ -57,57 +59,53 @@ func (m *mediaRef) Download(ctx context.Context, client *whatsmeow.Client) ([]by
 	return data, nil
 }
 
+type mediaKind uint8
+
+const (
+	mediaKindDocument mediaKind = iota
+	mediaKindImage
+	mediaKindGIF
+	mediaKindVideo
+)
+
+type mediaInfo struct {
+	kind          mediaKind
+	mimeType      string
+	width, height int
+	seconds       uint32
+}
+
 // sendEncryptedMedia uploads a local file as encrypted media and sends it to the given JID.
-// When image is true, the file must be a JPEG or PNG image; otherwise it is sent as a
-// generic document. Returns the server-assigned message ID on success.
+// The content determines whether it is sent as an image, video/GIF, or document.
 func sendEncryptedMedia(ctx context.Context, client *whatsmeow.Client, jid types.JID, path string, isImage bool) (string, error) {
-	data, mimeType, width, height, fileName, err := validateMediaFile(path, isImage)
+	data, info, fileName, err := readMediaFile(path, isImage)
 	if err != nil {
 		return "", fmt.Errorf("invalid media file: %w", err)
 	}
 
 	mediaType := whatsmeow.MediaDocument
-	if isImage {
+	switch info.kind {
+	case mediaKindImage:
 		mediaType = whatsmeow.MediaImage
+	case mediaKindGIF, mediaKindVideo:
+		mediaType = whatsmeow.MediaVideo
 	}
-
 	uploaded, err := client.Upload(ctx, data, mediaType)
 	if err != nil {
 		return "", fmt.Errorf("failed to upload media: %w", err)
 	}
 
-	transport := buildMediaTransport(uploaded, data, mimeType, width, height, isImage)
-
-	content := &waConsumerApplication.ConsumerApplication_Content{}
-	if isImage {
-		imageMsg := &waConsumerApplication.ConsumerApplication_ImageMessage{
-			Caption: &waCommon.MessageText{},
+	transport := buildMediaTransport(uploaded, data, info.mimeType, info.width, info.height, info.kind == mediaKindImage)
+	if info.kind == mediaKindVideo {
+		// Messenger requires streaming video uploads to omit the plain file length.
+		transport.Ancillary.FileLength = nil
+		if thumbnail := uploadVideoThumbnail(ctx, client, data); thumbnail != nil {
+			transport.Ancillary.Thumbnail = thumbnail
 		}
-		if err := imageMsg.Set(&waMediaTransport.ImageTransport{
-			Integral: &waMediaTransport.ImageTransport_Integral{
-				Transport: transport,
-			},
-			Ancillary: &waMediaTransport.ImageTransport_Ancillary{
-				Height: proto.Uint32(uint32(height)),
-				Width:  proto.Uint32(uint32(width)),
-			},
-		}); err != nil {
-			return "", fmt.Errorf("failed to encode image transport: %w", err)
-		}
-		content.Content = &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: imageMsg}
-	} else {
-		docMsg := &waConsumerApplication.ConsumerApplication_DocumentMessage{
-			FileName: &fileName,
-		}
-		if err := docMsg.Set(&waMediaTransport.DocumentTransport{
-			Integral: &waMediaTransport.DocumentTransport_Integral{
-				Transport: transport,
-			},
-			Ancillary: &waMediaTransport.DocumentTransport_Ancillary{},
-		}); err != nil {
-			return "", fmt.Errorf("failed to encode document transport: %w", err)
-		}
-		content.Content = &waConsumerApplication.ConsumerApplication_Content_DocumentMessage{DocumentMessage: docMsg}
+	}
+	content, err := buildEncryptedMediaContent(info, fileName, transport, uploaded)
+	if err != nil {
+		return "", err
 	}
 
 	consumerApp := &waConsumerApplication.ConsumerApplication{
@@ -133,8 +131,57 @@ func sendEncryptedMedia(ctx context.Context, client *whatsmeow.Client, jid types
 	return string(resp.ID), nil
 }
 
+func buildEncryptedMediaContent(info mediaInfo, fileName string, transport *waMediaTransport.WAMediaTransport, uploaded whatsmeow.UploadResponse) (*waConsumerApplication.ConsumerApplication_Content, error) {
+	content := &waConsumerApplication.ConsumerApplication_Content{}
+	switch info.kind {
+	case mediaKindImage:
+		imageMsg := &waConsumerApplication.ConsumerApplication_ImageMessage{Caption: &waCommon.MessageText{}}
+		if err := imageMsg.Set(&waMediaTransport.ImageTransport{
+			Integral: &waMediaTransport.ImageTransport_Integral{Transport: transport},
+			Ancillary: &waMediaTransport.ImageTransport_Ancillary{
+				Height: proto.Uint32(uint32(info.height)),
+				Width:  proto.Uint32(uint32(info.width)),
+			},
+		}); err != nil {
+			return nil, fmt.Errorf("failed to encode image transport: %w", err)
+		}
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: imageMsg}
+	case mediaKindGIF, mediaKindVideo:
+		caption := &waCommon.MessageText{}
+		ancillary := &waMediaTransport.VideoTransport_Ancillary{
+			Height:      proto.Uint32(uint32(info.height)),
+			Width:       proto.Uint32(uint32(info.width)),
+			Caption:     caption,
+			GifPlayback: proto.Bool(info.kind == mediaKindGIF),
+			IsHd:        proto.Bool(false),
+		}
+		if info.kind == mediaKindVideo {
+			ancillary.Seconds = proto.Uint32(info.seconds)
+			ancillary.Sidecar = uploaded.StreamingSidecar
+		}
+		videoMsg := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: caption}
+		if err := videoMsg.Set(&waMediaTransport.VideoTransport{
+			Integral:  &waMediaTransport.VideoTransport_Integral{Transport: transport},
+			Ancillary: ancillary,
+		}); err != nil {
+			return nil, fmt.Errorf("failed to encode video transport: %w", err)
+		}
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_VideoMessage{VideoMessage: videoMsg}
+	default:
+		docMsg := &waConsumerApplication.ConsumerApplication_DocumentMessage{FileName: &fileName}
+		if err := docMsg.Set(&waMediaTransport.DocumentTransport{
+			Integral:  &waMediaTransport.DocumentTransport_Integral{Transport: transport},
+			Ancillary: &waMediaTransport.DocumentTransport_Ancillary{},
+		}); err != nil {
+			return nil, fmt.Errorf("failed to encode document transport: %w", err)
+		}
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_DocumentMessage{DocumentMessage: docMsg}
+	}
+	return content, nil
+}
+
 // parseEncryptedMedia extracts media metadata from an incoming ConsumerApplication message.
-// Returns nil if the message does not contain a supported media payload (image or document).
+// Returns nil if the message does not contain a supported media payload.
 // ViewOnce (ephemeral) messages are explicitly rejected.
 func parseEncryptedMedia(msg *waConsumerApplication.ConsumerApplication) *mediaRef {
 	if msg == nil {
@@ -148,6 +195,8 @@ func parseEncryptedMedia(msg *waConsumerApplication.ConsumerApplication) *mediaR
 	switch c := content.GetContent().(type) {
 	case *waConsumerApplication.ConsumerApplication_Content_ImageMessage:
 		return parseImageMessage(c.ImageMessage)
+	case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
+		return parseVideoMessage(c.VideoMessage)
 	case *waConsumerApplication.ConsumerApplication_Content_DocumentMessage:
 		return parseDocumentMessage(c.DocumentMessage)
 	}
@@ -225,65 +274,393 @@ func parseDocumentMessage(msg *waConsumerApplication.ConsumerApplication_Documen
 	}
 }
 
-// validateMediaFile reads and validates a local file for media transfer.
-// It enforces: regular file, size <= 16 MiB, and for images: JPEG/PNG format.
-// Returns the file data, detected MIME type, image dimensions (0,0 for documents),
-// and the sanitized filename.
-func validateMediaFile(path string, isImage bool) (data []byte, mimeType string, width, height int, fileName string, err error) {
-	info, err := os.Stat(path)
+func parseVideoMessage(msg *waConsumerApplication.ConsumerApplication_VideoMessage) *mediaRef {
+	if msg == nil {
+		return nil
+	}
+	transport, err := msg.Decode()
 	if err != nil {
-		return nil, "", 0, 0, "", fmt.Errorf("cannot stat file: %w", err)
+		return nil
 	}
-	if !info.Mode().IsRegular() {
-		return nil, "", 0, 0, "", fmt.Errorf("not a regular file: %s", path)
+	wmTransport := transport.GetIntegral().GetTransport()
+	if wmTransport == nil {
+		return nil
 	}
-	if info.Size() > maxMediaSize {
-		return nil, "", 0, 0, "", fmt.Errorf("file too large: %d bytes (max %d)", info.Size(), maxMediaSize)
+	advertisedSize := wmTransport.GetAncillary().GetFileLength()
+	if advertisedSize > uint64(maxMediaSize) {
+		return nil
 	}
-	if info.Size() == 0 {
-		return nil, "", 0, 0, "", fmt.Errorf("file is empty: %s", path)
+	integral := wmTransport.GetIntegral()
+	if integral == nil {
+		return nil
+	}
+	name := "video.mp4"
+	if wmTransport.GetAncillary().GetMimetype() == "image/gif" || transport.GetAncillary().GetGifPlayback() {
+		name = "animation.gif"
+	}
+	return &mediaRef{
+		Name:           name,
+		Image:          false,
+		integral:       integral,
+		mediaType:      whatsmeow.MediaVideo,
+		advertisedSize: advertisedSize,
+	}
+}
+
+func readMediaFile(path string, isImage bool) ([]byte, mediaInfo, string, error) {
+	stat, err := os.Stat(path)
+	if err != nil {
+		return nil, mediaInfo{}, "", fmt.Errorf("cannot stat file: %w", err)
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, mediaInfo{}, "", fmt.Errorf("not a regular file: %s", path)
+	}
+	if stat.Size() > maxMediaSize {
+		return nil, mediaInfo{}, "", fmt.Errorf("file too large: %d bytes (max %d)", stat.Size(), maxMediaSize)
+	}
+	if stat.Size() == 0 {
+		return nil, mediaInfo{}, "", fmt.Errorf("file is empty: %s", path)
 	}
 
-	f, err := os.Open(path)
+	file, err := os.Open(path)
 	if err != nil {
-		return nil, "", 0, 0, "", fmt.Errorf("cannot open file: %w", err)
+		return nil, mediaInfo{}, "", fmt.Errorf("cannot open file: %w", err)
 	}
-	defer f.Close()
-
-	// Bound the read to maxMediaSize+1 to guard against TOCTOU (file growing between stat and read).
-	data, err = io.ReadAll(io.LimitReader(f, maxMediaSize+1))
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxMediaSize+1))
 	if err != nil {
-		return nil, "", 0, 0, "", fmt.Errorf("cannot read file: %w", err)
+		return nil, mediaInfo{}, "", fmt.Errorf("cannot read file: %w", err)
 	}
 	if len(data) > maxMediaSize {
-		return nil, "", 0, 0, "", fmt.Errorf("file too large: exceeds %d bytes", maxMediaSize)
+		return nil, mediaInfo{}, "", fmt.Errorf("file too large: exceeds %d bytes", maxMediaSize)
 	}
+	if isImage && http.DetectContentType(data) == "image/png" {
+		data = trimPNGTrailer(data)
+	}
+	info, err := inspectMedia(data, isImage)
+	if err != nil {
+		return nil, mediaInfo{}, "", err
+	}
+	return data, info, sanitizeFilename(filepath.Base(path)), nil
+}
 
-	fileName = sanitizeFilename(filepath.Base(path))
+// validateMediaFile retains the original helper signature for callers and tests.
+func validateMediaFile(path string, isImage bool) (data []byte, mimeType string, width, height int, fileName string, err error) {
+	data, info, fileName, err := readMediaFile(path, isImage)
+	if err != nil {
+		return nil, "", 0, 0, "", err
+	}
+	return data, info.mimeType, info.width, info.height, fileName, nil
+}
 
-	mimeType = http.DetectContentType(data)
+func detectMediaKind(data []byte) mediaKind {
+	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
+		return mediaKindGIF
+	}
+	if isMP4(data) {
+		return mediaKindVideo
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg", "image/png":
+		return mediaKindImage
+	default:
+		return mediaKindDocument
+	}
+}
 
-	if isImage {
-		switch mimeType {
-		case "image/jpeg", "image/png":
-			// OK
-		default:
-			return nil, "", 0, 0, "", fmt.Errorf("unsupported image type %q: only JPEG and PNG are allowed", mimeType)
+func inspectMedia(data []byte, isImage bool) (mediaInfo, error) {
+	info := mediaInfo{kind: detectMediaKind(data), mimeType: http.DetectContentType(data)}
+	switch info.kind {
+	case mediaKindGIF:
+		cfg, err := gif.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return info, fmt.Errorf("cannot decode GIF config: %w", err)
 		}
-		if mimeType == "image/png" {
-			data = trimPNGTrailer(data)
+		info.mimeType = "image/gif"
+		info.width, info.height = cfg.Width, cfg.Height
+	case mediaKindVideo:
+		width, height, seconds, err := parseMP4Metadata(data)
+		if err != nil {
+			// A video without reliable dimensions must remain a document.
+			info.kind = mediaKindDocument
+			return info, nil
+		}
+		info.mimeType = "video/mp4"
+		info.width, info.height, info.seconds = width, height, seconds
+		return info, nil
+	case mediaKindImage:
+		if !isImage {
+			info.kind = mediaKindDocument
+			return info, nil
 		}
 		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 		if err != nil {
-			return nil, "", 0, 0, "", fmt.Errorf("cannot decode image config: %w", err)
+			return info, fmt.Errorf("cannot decode image config: %w", err)
 		}
-		width, height = cfg.Width, cfg.Height
-		if width <= 0 || height <= 0 {
-			return nil, "", 0, 0, "", fmt.Errorf("invalid image dimensions: %dx%d", width, height)
+		info.width, info.height = cfg.Width, cfg.Height
+	default:
+		if isImage {
+			return info, fmt.Errorf("unsupported image type %q", info.mimeType)
+		}
+		return info, nil
+	}
+	if info.width <= 0 || info.height <= 0 {
+		return info, fmt.Errorf("invalid image dimensions: %dx%d", info.width, info.height)
+	}
+	return info, nil
+}
+
+func nextMP4Box(data []byte) (kind string, payload, rest []byte, err error) {
+	if len(data) < 8 {
+		return "", nil, nil, fmt.Errorf("truncated MP4 box header")
+	}
+	size := uint64(binary.BigEndian.Uint32(data[:4]))
+	header := 8
+	switch size {
+	case 0:
+		size = uint64(len(data))
+	case 1:
+		if len(data) < 16 {
+			return "", nil, nil, fmt.Errorf("truncated extended MP4 box header")
+		}
+		size = binary.BigEndian.Uint64(data[8:16])
+		header = 16
+	}
+	if size < uint64(header) || size > uint64(len(data)) {
+		return "", nil, nil, fmt.Errorf("invalid MP4 box size %d", size)
+	}
+	end := int(size)
+	return string(data[4:8]), data[header:end], data[end:], nil
+}
+
+func walkMP4Boxes(data []byte, visit func(kind string, payload []byte) error) error {
+	for len(data) > 0 {
+		kind, payload, rest, err := nextMP4Box(data)
+		if err != nil {
+			return err
+		}
+		if err = visit(kind, payload); err != nil {
+			return err
+		}
+		data = rest
+	}
+	return nil
+}
+
+func isMP4(data []byte) bool {
+	kind, payload, _, err := nextMP4Box(data)
+	if err != nil || kind != "ftyp" || len(payload) < 8 || len(payload)%4 != 0 {
+		return false
+	}
+	for offset := 0; offset < len(payload); offset += 4 {
+		if offset == 4 { // Minor version, not a brand.
+			continue
+		}
+		switch string(payload[offset : offset+4]) {
+		case "heic", "heif", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs",
+			"mif1", "msf1", "avif", "avis", "M4A ":
+			return false
 		}
 	}
+	return true
+}
 
-	return data, mimeType, width, height, fileName, nil
+func parseMP4Metadata(data []byte) (int, int, uint32, error) {
+	var mvhd []byte
+	var width, height int
+	foundVideo := false
+	err := walkMP4Boxes(data, func(kind string, payload []byte) error {
+		if kind != "moov" {
+			return nil
+		}
+		return walkMP4Boxes(payload, func(kind string, payload []byte) error {
+			switch kind {
+			case "mvhd":
+				mvhd = payload
+			case "trak":
+				if foundVideo {
+					return nil
+				}
+				w, h, video, err := parseMP4Track(payload)
+				if err != nil {
+					return err
+				}
+				if video {
+					width, height, foundVideo = w, h, true
+				}
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !foundVideo {
+		return 0, 0, 0, fmt.Errorf("MP4 has no video track")
+	}
+	seconds, err := parseMP4Duration(mvhd)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return width, height, seconds, nil
+}
+
+func parseMP4Track(data []byte) (int, int, bool, error) {
+	var tkhd []byte
+	video := false
+	err := walkMP4Boxes(data, func(kind string, payload []byte) error {
+		switch kind {
+		case "tkhd":
+			tkhd = payload
+		case "mdia":
+			return walkMP4Boxes(payload, func(kind string, payload []byte) error {
+				if kind != "hdlr" {
+					return nil
+				}
+				if len(payload) < 12 {
+					return fmt.Errorf("truncated MP4 handler box")
+				}
+				video = video || string(payload[8:12]) == "vide"
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil || !video {
+		return 0, 0, false, err
+	}
+	width, height, err := parseMP4TrackDimensions(tkhd)
+	return width, height, true, err
+}
+
+func parseMP4TrackDimensions(payload []byte) (int, int, error) {
+	if len(payload) < 1 {
+		return 0, 0, fmt.Errorf("missing MP4 track header")
+	}
+	offset := 76 // Version 0 width, after the full-box header and matrix.
+	if payload[0] == 1 {
+		offset = 88
+	} else if payload[0] != 0 {
+		return 0, 0, fmt.Errorf("unsupported MP4 track header version %d", payload[0])
+	}
+	if len(payload) < offset+8 {
+		return 0, 0, fmt.Errorf("truncated MP4 track header")
+	}
+	width := int(binary.BigEndian.Uint32(payload[offset:offset+4]) >> 16)
+	height := int(binary.BigEndian.Uint32(payload[offset+4:offset+8]) >> 16)
+	if width <= 0 || height <= 0 {
+		return 0, 0, fmt.Errorf("invalid MP4 dimensions %dx%d", width, height)
+	}
+	return width, height, nil
+}
+
+func parseMP4Duration(payload []byte) (uint32, error) {
+	if len(payload) < 4 {
+		return 0, fmt.Errorf("missing MP4 movie header")
+	}
+	var timescale, duration uint64
+	switch payload[0] {
+	case 0:
+		if len(payload) < 20 {
+			return 0, fmt.Errorf("truncated MP4 movie header")
+		}
+		timescale = uint64(binary.BigEndian.Uint32(payload[12:16]))
+		duration = uint64(binary.BigEndian.Uint32(payload[16:20]))
+	case 1:
+		if len(payload) < 32 {
+			return 0, fmt.Errorf("truncated MP4 movie header")
+		}
+		timescale = uint64(binary.BigEndian.Uint32(payload[20:24]))
+		duration = binary.BigEndian.Uint64(payload[24:32])
+	default:
+		return 0, fmt.Errorf("unsupported MP4 movie header version %d", payload[0])
+	}
+	if timescale == 0 {
+		return 0, fmt.Errorf("invalid MP4 timescale")
+	}
+	seconds := duration / timescale
+	if duration%timescale != 0 {
+		seconds++
+	}
+	if seconds > uint64(^uint32(0)) {
+		return 0, fmt.Errorf("MP4 duration is too large")
+	}
+	return uint32(seconds), nil
+}
+
+const maxVideoThumbnailSize = 1 << 20
+
+type boundedMediaBuffer struct {
+	data []byte
+	max  int
+}
+
+func (b *boundedMediaBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.max-len(b.data) {
+		return 0, fmt.Errorf("video thumbnail exceeds %d bytes", b.max)
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+func extractVideoThumbnail(ctx context.Context, data []byte) ([]byte, int, int, error) {
+	if ctx == nil {
+		return nil, 0, 0, fmt.Errorf("nil thumbnail context")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("ffmpeg is unavailable: %w", err)
+	}
+	thumbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(thumbCtx, ffmpeg,
+		"-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-frames:v", "1",
+		"-vf", "scale='if(gt(iw,ih),min(960,iw),-2)':'if(gt(iw,ih),-2,min(960,ih))'",
+		"-update", "1", "-c:v", "mjpeg", "-f", "image2", "pipe:1",
+	)
+	cmd.Stdin = bytes.NewReader(data)
+	stdout := &boundedMediaBuffer{max: maxVideoThumbnailSize}
+	cmd.Stdout = stdout
+	cmd.Stderr = io.Discard
+	if err = cmd.Run(); err != nil {
+		return nil, 0, 0, fmt.Errorf("ffmpeg thumbnail extraction failed: %w", err)
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(stdout.data))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("invalid JPEG thumbnail: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, 0, fmt.Errorf("invalid JPEG thumbnail dimensions")
+	}
+	return stdout.data, cfg.Width, cfg.Height, nil
+}
+
+func uploadVideoThumbnail(ctx context.Context, client *whatsmeow.Client, data []byte) *waMediaTransport.WAMediaTransport_Ancillary_Thumbnail {
+	if client == nil {
+		return nil
+	}
+	thumbData, width, height, err := extractVideoThumbnail(ctx, data)
+	if err != nil {
+		return nil
+	}
+	uploaded, err := client.Upload(ctx, thumbData, whatsmeow.MediaImage)
+	if err != nil {
+		return nil
+	}
+	return &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail{
+		DownloadableThumbnail: &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail_DownloadableThumbnail{
+			FileSHA256:        uploaded.FileSHA256,
+			FileEncSHA256:     uploaded.FileEncSHA256,
+			DirectPath:        &uploaded.DirectPath,
+			MediaKey:          uploaded.MediaKey,
+			MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+			ObjectID:          &uploaded.ObjectID,
+		},
+		ThumbnailWidth:  proto.Uint32(uint32(width)),
+		ThumbnailHeight: proto.Uint32(uint32(height)),
+	}
 }
 
 // buildMediaTransport constructs a WAMediaTransport from an upload response.

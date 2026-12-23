@@ -171,6 +171,11 @@ func (a *app) cacheOutgoingAttachment(threadID int64, messageID, path string, im
 	if messageID == "" {
 		return errors.New("Messenger did not confirm the attachment message ID; delivery is unconfirmed, so check the conversation before retrying")
 	}
+	a.cache.addOutgoing(threadID, messageID, "", outgoingAttachmentDescription(path, image), a.cache.currentTimestamp(), false)
+	return nil
+}
+
+func outgoingAttachmentDescription(path string, image bool) string {
 	name := regularSafeFilename(filepath.Base(path))
 	if name == "" {
 		name = "attachment"
@@ -179,8 +184,17 @@ func (a *app) cacheOutgoingAttachment(threadID int64, messageID, path string, im
 	if image {
 		description = "Shared an image: " + name
 	}
-	a.cache.addOutgoing(threadID, messageID, "", description, a.cache.currentTimestamp(), false)
-	return nil
+	_, info, _, err := readMediaFile(path, image)
+	if err != nil {
+		return description
+	}
+	switch info.kind {
+	case mediaKindGIF:
+		description = "Shared a GIF: " + name
+	case mediaKindVideo:
+		description = "Shared a video: " + name
+	}
+	return description
 }
 
 func validateRegularTransferUpload(path string, image bool) error {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -188,18 +189,17 @@ func TestValidateMediaFile_NonImageAsImage(t *testing.T) {
 func TestValidateMediaFile_GIFAsImage(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.gif")
-	// Minimal GIF89a header
-	gifData := []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+	gifData := regularTestImage(t, "gif")
 	if err := os.WriteFile(path, gifData, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	_, _, _, _, _, err := validateMediaFile(path, true)
-	if err == nil {
-		t.Error("expected error for GIF as image")
+	_, mimeType, width, height, _, err := validateMediaFile(path, true)
+	if err != nil {
+		t.Fatalf("GIF should be allowed regardless of the image flag: %v", err)
 	}
-	if !strings.Contains(err.Error(), "unsupported image type") {
-		t.Errorf("unexpected error: %v", err)
+	if mimeType != "image/gif" || width != 2 || height != 2 {
+		t.Fatalf("unexpected GIF metadata: MIME=%q dimensions=%dx%d", mimeType, width, height)
 	}
 }
 
@@ -672,5 +672,248 @@ func TestBuildMediaTransport_ImageZeroDims(t *testing.T) {
 	if thumb.GetThumbnailWidth() != 400 || thumb.GetThumbnailHeight() != 400 {
 		t.Errorf("zero-dim image thumbnail: got %dx%d, want 400x400",
 			thumb.GetThumbnailWidth(), thumb.GetThumbnailHeight())
+	}
+}
+
+func mediaTestBox(kind string, payload []byte) []byte {
+	box := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(box[:4], uint32(len(box)))
+	copy(box[4:8], kind)
+	copy(box[8:], payload)
+	return box
+}
+
+func mediaTestBoxes(boxes ...[]byte) []byte {
+	return bytes.Join(boxes, nil)
+}
+
+func mediaTestFTYP(majorBrand string) []byte {
+	payload := make([]byte, 16)
+	copy(payload[:4], majorBrand)
+	copy(payload[8:12], majorBrand)
+	copy(payload[12:16], "avc1")
+	return mediaTestBox("ftyp", payload)
+}
+
+func mediaTestMP4(majorBrand string, width, height, timescale, duration uint32) []byte {
+	mvhd := make([]byte, 20)
+	binary.BigEndian.PutUint32(mvhd[12:16], timescale)
+	binary.BigEndian.PutUint32(mvhd[16:20], duration)
+	tkhd := make([]byte, 84)
+	binary.BigEndian.PutUint32(tkhd[76:80], width<<16)
+	binary.BigEndian.PutUint32(tkhd[80:84], height<<16)
+	hdlr := make([]byte, 12)
+	copy(hdlr[8:12], "vide")
+	trak := mediaTestBox("trak", mediaTestBoxes(
+		mediaTestBox("tkhd", tkhd),
+		mediaTestBox("mdia", mediaTestBox("hdlr", hdlr)),
+	))
+	moov := mediaTestBox("moov", mediaTestBoxes(mediaTestBox("mvhd", mvhd), trak))
+	return mediaTestBoxes(mediaTestFTYP(majorBrand), moov, mediaTestBox("mdat", []byte{0, 0, 0, 0}))
+}
+
+func TestDetectMediaKindFromContent(t *testing.T) {
+	gif87a := regularTestImage(t, "gif")
+	copy(gif87a[:6], "GIF87a")
+	compatibleHEIC := mediaTestMP4("isom", 640, 360, 1000, 2500)
+	copy(compatibleHEIC[20:24], "heic")
+	tests := []struct {
+		name string
+		data []byte
+		want mediaKind
+	}{
+		{name: "GIF89a", data: regularTestImage(t, "gif"), want: mediaKindGIF},
+		{name: "GIF87a", data: gif87a, want: mediaKindGIF},
+		{name: "MP4", data: mediaTestMP4("isom", 640, 360, 1000, 2500), want: mediaKindVideo},
+		{name: "JPEG", data: regularTestImage(t, "jpeg"), want: mediaKindImage},
+		{name: "PNG", data: regularTestImage(t, "png"), want: mediaKindImage},
+		{name: "HEIC major brand", data: mediaTestMP4("heic", 640, 360, 1000, 2500), want: mediaKindDocument},
+		{name: "HEIC compatible brand", data: compatibleHEIC, want: mediaKindDocument},
+		{name: "AVIF", data: mediaTestMP4("avif", 640, 360, 1000, 2500), want: mediaKindDocument},
+		{name: "M4A", data: mediaTestMP4("M4A ", 640, 360, 1000, 2500), want: mediaKindDocument},
+		{name: "text", data: []byte("plain text"), want: mediaKindDocument},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := detectMediaKind(test.data); got != test.want {
+				t.Fatalf("detectMediaKind() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestInspectMediaRegardlessOfImageFlag(t *testing.T) {
+	mp4 := mediaTestMP4("isom", 640, 360, 1000, 2500)
+	gifData := regularTestImage(t, "gif")
+	for _, imageFlag := range []bool{false, true} {
+		info, err := inspectMedia(mp4, imageFlag)
+		if err != nil || info.kind != mediaKindVideo || info.mimeType != "video/mp4" ||
+			info.width != 640 || info.height != 360 || info.seconds != 3 {
+			t.Errorf("MP4 with image=%t: info=%+v err=%v", imageFlag, info, err)
+		}
+		info, err = inspectMedia(gifData, imageFlag)
+		if err != nil || info.kind != mediaKindGIF || info.mimeType != "image/gif" || info.width != 2 || info.height != 2 {
+			t.Errorf("GIF with image=%t: info=%+v err=%v", imageFlag, info, err)
+		}
+	}
+	if info, err := inspectMedia(regularTestImage(t, "jpeg"), false); err != nil || info.kind != mediaKindDocument {
+		t.Errorf("JPEG with image=false should remain a document: info=%+v err=%v", info, err)
+	}
+	if info, err := inspectMedia(regularTestImage(t, "jpeg"), true); err != nil || info.kind != mediaKindImage {
+		t.Errorf("JPEG with image=true should remain an image: info=%+v err=%v", info, err)
+	}
+	if _, err := inspectMedia([]byte("plain text"), true); err == nil {
+		t.Error("other content with image=true should fail")
+	}
+}
+
+func TestParseMP4MetadataRoundsDurationUp(t *testing.T) {
+	width, height, seconds, err := parseMP4Metadata(mediaTestMP4("isom", 640, 360, 1000, 2500))
+	if err != nil {
+		t.Fatalf("parseMP4Metadata: %v", err)
+	}
+	if width != 640 || height != 360 || seconds != 3 {
+		t.Fatalf("got %dx%d, %ds; want 640x360, 3s", width, height, seconds)
+	}
+}
+
+func TestMP4DimensionFailureFallsBackToDocument(t *testing.T) {
+	data := mediaTestBoxes(mediaTestFTYP("isom"), mediaTestBox("moov", nil))
+	info, err := inspectMedia(data, true)
+	if err != nil {
+		t.Fatalf("dimension fallback returned an error: %v", err)
+	}
+	if info.kind != mediaKindDocument || info.width != 0 || info.height != 0 {
+		t.Fatalf("unexpected fallback info: %+v", info)
+	}
+}
+
+func TestMP4ParserMalformedAndTruncatedNeverPanics(t *testing.T) {
+	valid := mediaTestMP4("isom", 640, 360, 1000, 2500)
+	for length := 0; length < len(valid); length++ {
+		_, _, _, _ = parseMP4Metadata(valid[:length])
+		_ = detectMediaKind(valid[:length])
+	}
+	malformed := [][]byte{
+		{0, 0, 0, 4, 'f', 't', 'y', 'p'},
+		{0, 0, 0, 1, 'f', 't', 'y', 'p'},
+		{0, 0, 0, 0xff, 'f', 't', 'y', 'p'},
+		mediaTestBox("moov", []byte{0, 0, 0}),
+	}
+	for _, data := range malformed {
+		_, _, _, _ = parseMP4Metadata(data)
+		_ = detectMediaKind(data)
+	}
+}
+
+func TestBuildEncryptedMediaContentGIF(t *testing.T) {
+	data := regularTestImage(t, "gif")
+	info, err := inspectMedia(data, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploaded := whatsmeow.UploadResponse{StreamingSidecar: []byte("not-for-gif")}
+	transport := buildMediaTransport(uploaded, data, info.mimeType, info.width, info.height, false)
+	content, err := buildEncryptedMediaContent(info, "animation.gif", transport, uploaded)
+	if err != nil {
+		t.Fatalf("buildEncryptedMediaContent: %v", err)
+	}
+	videoMsg := content.GetVideoMessage()
+	if videoMsg == nil {
+		t.Fatal("GIF was not encoded as a VideoMessage")
+	}
+	decoded, err := videoMsg.Decode()
+	if err != nil {
+		t.Fatalf("decode video transport: %v", err)
+	}
+	ancillary := decoded.GetAncillary()
+	if !ancillary.GetGifPlayback() || ancillary.GetIsHd() || ancillary.GetWidth() != 2 || ancillary.GetHeight() != 2 {
+		t.Errorf("unexpected GIF ancillary: %+v", ancillary)
+	}
+	if len(ancillary.GetSidecar()) != 0 || ancillary.Seconds != nil {
+		t.Errorf("GIF unexpectedly has video-only fields: %+v", ancillary)
+	}
+	if transport.GetAncillary().GetMimetype() != "image/gif" || transport.Ancillary.FileLength == nil {
+		t.Errorf("unexpected GIF transport: %+v", transport.GetAncillary())
+	}
+}
+
+func TestBuildEncryptedMediaContentVideo(t *testing.T) {
+	data := mediaTestMP4("isom", 640, 360, 1000, 2500)
+	info, err := inspectMedia(data, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploaded := whatsmeow.UploadResponse{StreamingSidecar: []byte("sidecar")}
+	transport := buildMediaTransport(uploaded, data, info.mimeType, info.width, info.height, false)
+	transport.Ancillary.FileLength = nil
+	content, err := buildEncryptedMediaContent(info, "video.mp4", transport, uploaded)
+	if err != nil {
+		t.Fatalf("buildEncryptedMediaContent: %v", err)
+	}
+	decoded, err := content.GetVideoMessage().Decode()
+	if err != nil {
+		t.Fatalf("decode video transport: %v", err)
+	}
+	ancillary := decoded.GetAncillary()
+	if ancillary.GetGifPlayback() || ancillary.GetIsHd() || ancillary.GetSeconds() != 3 ||
+		ancillary.GetWidth() != 640 || ancillary.GetHeight() != 360 || !bytes.Equal(ancillary.GetSidecar(), uploaded.StreamingSidecar) {
+		t.Errorf("unexpected video ancillary: %+v", ancillary)
+	}
+}
+
+func makeTestVideoMessage(t *testing.T, mimeType string, gifPlayback bool, fileLength uint64) *waConsumerApplication.ConsumerApplication {
+	t.Helper()
+	transport := makeTestMediaTransport(mimeType, fileLength, 640, 360)
+	videoMsg := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: &waCommon.MessageText{}}
+	if err := videoMsg.Set(&waMediaTransport.VideoTransport{
+		Integral: &waMediaTransport.VideoTransport_Integral{Transport: transport},
+		Ancillary: &waMediaTransport.VideoTransport_Ancillary{
+			Width:       proto.Uint32(640),
+			Height:      proto.Uint32(360),
+			GifPlayback: proto.Bool(gifPlayback),
+		},
+	}); err != nil {
+		t.Fatalf("failed to set video transport: %v", err)
+	}
+	return &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_VideoMessage{VideoMessage: videoMsg},
+				},
+			},
+		},
+	}
+}
+
+func TestParseEncryptedMediaVideo(t *testing.T) {
+	tests := []struct {
+		name        string
+		mimeType    string
+		gifPlayback bool
+		wantName    string
+	}{
+		{name: "video", mimeType: "video/mp4", wantName: "video.mp4"},
+		{name: "GIF", mimeType: "image/gif", gifPlayback: true, wantName: "animation.gif"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ref := parseEncryptedMedia(makeTestVideoMessage(t, test.mimeType, test.gifPlayback, 12345))
+			if ref == nil {
+				t.Fatal("expected video mediaRef, got nil")
+			}
+			if ref.Name != test.wantName || ref.Image || ref.mediaType != whatsmeow.MediaVideo ||
+				ref.integral == nil || ref.advertisedSize != 12345 {
+				t.Errorf("unexpected video ref: %+v", ref)
+			}
+		})
+	}
+}
+
+func TestParseEncryptedMediaOversizedVideoRejected(t *testing.T) {
+	msg := makeTestVideoMessage(t, "video/mp4", false, uint64(maxMediaSize)+1)
+	if ref := parseEncryptedMedia(msg); ref != nil {
+		t.Fatalf("expected oversized video to be rejected, got %+v", ref)
 	}
 }
