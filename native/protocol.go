@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxRequestBytes = 1 << 20
+	maxMessageRunes = 20000
+	requestTimeout  = 12 * time.Second
+	startupTimeout  = 75 * time.Second
+)
+
+type request struct {
+	Op   string `json:"op"`
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+type response struct {
+	Error         string          `json:"error,omitempty"`
+	Conversations *[]conversation `json:"conversations,omitempty"`
+	Messages      *[]message      `json:"messages,omitempty"`
+}
+
+type conversation struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Preview string `json:"preview"`
+}
+
+type message struct {
+	Sender string `json:"sender"`
+	Text   string `json:"text"`
+}
+
+func errorResponse(format string, args ...any) response {
+	return response{Error: fmt.Sprintf(format, args...)}
+}
+
+func conversationResponse(items []conversation) response {
+	return response{Conversations: &items}
+}
+
+func messageResponse(items []message) response {
+	return response{Messages: &items}
+}
+
+func (a *app) handleRequest(ctx context.Context, req request) response {
+	switch req.Op {
+	case "start":
+		if err := a.start(ctx); err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{}
+	case "conversations":
+		items, err := a.conversations()
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return conversationResponse(items)
+	case "messages":
+		threadID, err := parseThreadID(req.ID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		items, err := a.messages(ctx, threadID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return messageResponse(items)
+	case "send":
+		threadID, err := parseThreadID(req.ID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if req.Text == "" {
+			return errorResponse("send requires non-empty text")
+		}
+		if utf8.RuneCountInString(req.Text) > maxMessageRunes {
+			return errorResponse("send text exceeds the %d-character limit", maxMessageRunes)
+		}
+		if err := a.send(ctx, threadID, req.Text); err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{}
+	default:
+		return errorResponse("unknown op %q; expected start, conversations, messages, or send", req.Op)
+	}
+}
+
+func parseThreadID(raw string) (int64, error) {
+	if raw == "" {
+		return 0, errors.New("request requires a conversation id")
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
+		return 0, errors.New("conversation id must be a positive decimal integer from the conversations response")
+	}
+	return id, nil
+}
+
+func timeoutForOp(op string) time.Duration {
+	if op == "start" {
+		return startupTimeout
+	}
+	return requestTimeout
+}
+
+func serve(ctx context.Context, a *app, input io.Reader, output io.Writer) error {
+	reader := bufio.NewReader(input)
+	writer := bufio.NewWriter(output)
+	for {
+		line, tooLong, err := readRequestLine(reader)
+		if errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+
+		var resp response
+		if tooLong {
+			resp = errorResponse("request exceeds the %d-byte limit", maxRequestBytes)
+		} else {
+			line = bytes.TrimSuffix(line, []byte{'\n'})
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			var req request
+			if err := json.Unmarshal(line, &req); err != nil {
+				resp = errorResponse("invalid JSON request: %v", err)
+			} else {
+				requestCtx, cancel := context.WithTimeout(ctx, timeoutForOp(req.Op))
+				resp = a.handleRequest(requestCtx, req)
+				cancel()
+			}
+		}
+
+		encoded, err := json.Marshal(resp)
+		if err != nil {
+			return err
+		}
+		if _, err := writer.Write(encoded); err != nil {
+			return err
+		}
+		if err := writer.WriteByte('\n'); err != nil {
+			return err
+		}
+		if err := writer.Flush(); err != nil {
+			return err
+		}
+	}
+}
+
+func readRequestLine(reader *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
+	tooLong := false
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(fragment) > maxRequestBytes {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		switch err {
+		case nil:
+			return line, tooLong, nil
+		case bufio.ErrBufferFull:
+			continue
+		case io.EOF:
+			if len(line) == 0 && !tooLong {
+				return nil, false, io.EOF
+			}
+			return line, tooLong, nil
+		default:
+			return nil, false, err
+		}
+	}
+}
