@@ -1,0 +1,34 @@
+# Native binary and runtime state
+/bin/
+sessions/
+*.session
+cookies.json
+*.db*
+*.sqlite*
+secrets/
+secrets*
+*.secret
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Test and tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
