@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const cacheStoreSchemaVersion = 1
+const cacheStoreSchemaVersion = 2
 
 type cachedThreadAlias struct {
 	threadID int64
@@ -83,11 +83,7 @@ func (s cacheSnapshot) clone() cacheSnapshot {
 		cloned.nicknames[key] = nickname
 	}
 	for key, msg := range s.messages {
-		msg.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
-		if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
-			msg.attachmentIDs = make([]string, 0)
-		}
-		cloned.messages[key] = msg
+		cloned.messages[key] = cloneCachedMessage(msg)
 	}
 	for key, attachment := range s.attachments {
 		attachment.integral = append([]byte(nil), attachment.integral...)
@@ -260,6 +256,9 @@ CREATE TABLE IF NOT EXISTS messages (
 	from_me INTEGER NOT NULL,
 	local INTEGER NOT NULL,
 	attachment_ids TEXT NOT NULL,
+	reply_to TEXT NOT NULL DEFAULT '',
+	reactions TEXT NOT NULL DEFAULT 'null',
+	unsent INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (thread_id, id)
 );
 CREATE TABLE IF NOT EXISTS encrypted_attachments (
@@ -274,6 +273,122 @@ CREATE TABLE IF NOT EXISTS encrypted_attachments (
 	PRIMARY KEY (thread_id, message_id)
 );
 `
+
+func validateCacheStoreV1Schema(db *sql.DB) error {
+	for _, table := range []string{
+		"cache_meta", "contacts", "threads", "thread_aliases", "participant_nicknames", "messages", "encrypted_attachments",
+	} {
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil || count != 1 {
+			return errors.New("invalid version 1 cache schema")
+		}
+	}
+	rows, err := db.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		return errors.New("invalid version 1 cache schema")
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var position int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err = rows.Scan(&position, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return errors.New("invalid version 1 cache schema")
+		}
+		columns[name] = true
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return errors.New("invalid version 1 cache schema")
+	}
+	for _, column := range []string{
+		"thread_id", "id", "offline_id", "sender_id", "text", "timestamp", "primary_sort",
+		"secondary_sort", "sequence", "from_me", "local", "attachment_ids",
+	} {
+		if !columns[column] {
+			return errors.New("invalid version 1 cache schema")
+		}
+	}
+	return nil
+}
+
+func migrateCacheStoreV1ToV2(db *sql.DB) error {
+	if err := validateCacheStoreV1Schema(db); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return errors.New("could not begin cache migration")
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 1 {
+		return errors.New("cache schema changed during migration")
+	}
+	rows, err := tx.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		return errors.New("could not inspect cache migration")
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var position int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err = rows.Scan(&position, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return errors.New("could not inspect cache migration")
+		}
+		columns[name] = true
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return errors.New("could not inspect cache migration")
+	}
+	for _, migration := range []struct {
+		name       string
+		definition string
+	}{
+		{name: "reply_to", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "reactions", definition: "TEXT NOT NULL DEFAULT 'null'"},
+		{name: "unsent", definition: "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if columns[migration.name] {
+			continue
+		}
+		if _, err = tx.Exec("ALTER TABLE messages ADD COLUMN " + migration.name + " " + migration.definition); err != nil {
+			return errors.New("could not migrate cache messages")
+		}
+	}
+	if _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
+		return errors.New("could not version migrated cache schema")
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.New("could not commit cache migration")
+	}
+	return nil
+}
+
+func initializeCacheStoreSchema(db *sql.DB, userID int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return errors.New("could not begin cache initialization")
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(cacheStoreSchema); err != nil {
+		return errors.New("could not initialize cache schema")
+	}
+	if _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
+		return errors.New("could not version cache schema")
+	}
+	if _, err = tx.Exec("INSERT INTO cache_meta (id, user_id, sequence) VALUES (1, ?, 0)", userID); err != nil {
+		return errors.New("could not initialize cache metadata")
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.New("could not commit cache initialization")
+	}
+	return nil
+}
 
 func openCacheStore(userID int64) (*cacheStore, error) {
 	configDir, err := os.UserConfigDir()
@@ -305,7 +420,7 @@ func openCacheStore(userID int64) (*cacheStore, error) {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return closeWithError(errors.New("could not read cache schema version"))
 	}
-	if version != 0 && version != cacheStoreSchemaVersion {
+	if version != 0 && version != 1 && version != cacheStoreSchemaVersion {
 		return closeWithError(errors.New("unsupported cache schema version"))
 	}
 	var tableCount int
@@ -315,20 +430,25 @@ func openCacheStore(userID int64) (*cacheStore, error) {
 	if version == 0 && tableCount != 0 {
 		return closeWithError(errors.New("unversioned cache database is not empty"))
 	}
-	if version == cacheStoreSchemaVersion {
+	switch version {
+	case 0:
+		if err = initializeCacheStoreSchema(db, userID); err != nil {
+			return closeWithError(err)
+		}
+	case 1:
 		if err = checkCacheStoreIntegrity(db); err != nil {
 			return closeWithError(err)
 		}
-	} else {
-		if _, err = db.Exec(cacheStoreSchema); err != nil {
-			return closeWithError(errors.New("could not initialize cache schema"))
+		if err = migrateCacheStoreV1ToV2(db); err != nil {
+			return closeWithError(err)
 		}
-		if _, err = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
-			return closeWithError(errors.New("could not version cache schema"))
+	default:
+		if err = checkCacheStoreIntegrity(db); err != nil {
+			return closeWithError(err)
 		}
-		if _, err = db.Exec("INSERT INTO cache_meta (id, user_id, sequence) VALUES (1, ?, 0)", userID); err != nil {
-			return closeWithError(errors.New("could not initialize cache metadata"))
-		}
+	}
+	if err = checkCacheStoreIntegrity(db); err != nil {
+		return closeWithError(err)
 	}
 	store := &cacheStore{db: db, dbPath: dbPath, userID: userID}
 	if _, err = store.load(); err != nil {
@@ -441,7 +561,7 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 	}
 
 	rows, err = s.db.Query(`SELECT thread_id, id, offline_id, sender_id, text, timestamp, primary_sort,
-		secondary_sort, sequence, from_me, local, attachment_ids FROM messages`)
+		secondary_sort, sequence, from_me, local, attachment_ids, reply_to, reactions, unsent FROM messages`)
 	if err != nil {
 		return cacheSnapshot{}, errors.New("could not load cached messages")
 	}
@@ -449,10 +569,10 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 		var key messageRef
 		var msg cachedMessage
 		var msgSequence int64
-		var attachmentJSON []byte
+		var attachmentJSON, reactionJSON []byte
 		if err = rows.Scan(&key.threadID, &msg.id, &msg.offlineID, &msg.senderID, &msg.text,
 			&msg.timestamp, &msg.primary, &msg.secondary, &msgSequence, &msg.fromMe, &msg.local,
-			&attachmentJSON); err != nil {
+			&attachmentJSON, &msg.replyTo, &reactionJSON, &msg.unsent); err != nil {
 			rows.Close()
 			return cacheSnapshot{}, errors.New("invalid cached message")
 		}
@@ -461,6 +581,11 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 		if key.threadID == 0 || msg.id == "" || msgSequence < 0 || json.Unmarshal(attachmentJSON, &msg.attachmentIDs) != nil {
 			rows.Close()
 			return cacheSnapshot{}, errors.New("invalid cached message")
+		}
+		msg.reactions, err = unmarshalCachedReactions(reactionJSON)
+		if err != nil {
+			rows.Close()
+			return cacheSnapshot{}, errors.New("invalid cached message reactions")
 		}
 		msg.sequence = uint64(msgSequence)
 		snapshot.messages[key] = msg
@@ -504,11 +629,54 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 	return snapshot, nil
 }
 
+type cachedReactionRow struct {
+	SenderID  int64  `json:"sender_id"`
+	Emoji     string `json:"emoji"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+func marshalCachedReactions(reactions map[int64]cachedReaction) ([]byte, error) {
+	if reactions == nil {
+		return []byte("null"), nil
+	}
+	rows := make([]cachedReactionRow, 0, len(reactions))
+	for senderID, reaction := range reactions {
+		if senderID <= 0 || reaction.emoji == "" || reaction.timestamp < 0 {
+			return nil, errors.New("invalid cached reaction")
+		}
+		rows = append(rows, cachedReactionRow{SenderID: senderID, Emoji: reaction.emoji, Timestamp: reaction.timestamp})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].SenderID < rows[j].SenderID })
+	return json.Marshal(rows)
+}
+
+func unmarshalCachedReactions(data []byte) (map[int64]cachedReaction, error) {
+	var rows []cachedReactionRow
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		return nil, nil
+	}
+	reactions := make(map[int64]cachedReaction, len(rows))
+	for _, row := range rows {
+		if row.SenderID <= 0 || row.Emoji == "" || row.Timestamp < 0 {
+			return nil, errors.New("invalid cached reaction")
+		}
+		if _, exists := reactions[row.SenderID]; exists {
+			return nil, errors.New("duplicate cached reaction sender")
+		}
+		reactions[row.SenderID] = cachedReaction{emoji: row.Emoji, timestamp: row.Timestamp}
+	}
+	return reactions, nil
+}
+
 func cachedMessagesEqual(a, b cachedMessage) bool {
 	if a.id != b.id || a.offlineID != b.offlineID || a.threadID != b.threadID ||
 		a.senderID != b.senderID || a.text != b.text || a.timestamp != b.timestamp ||
 		a.primary != b.primary || a.secondary != b.secondary || a.sequence != b.sequence ||
-		a.fromMe != b.fromMe || a.local != b.local || len(a.attachmentIDs) != len(b.attachmentIDs) {
+		a.fromMe != b.fromMe || a.local != b.local || a.replyTo != b.replyTo || a.unsent != b.unsent ||
+		len(a.attachmentIDs) != len(b.attachmentIDs) || !cachedReactionsEqual(a.reactions, b.reactions) {
 		return false
 	}
 	for i := range a.attachmentIDs {
@@ -646,14 +814,20 @@ func (s *cacheStore) apply(snapshot cacheSnapshot) error {
 		if marshalErr != nil {
 			return errors.New("could not encode cached attachment IDs")
 		}
+		reactionJSON, marshalErr := marshalCachedReactions(msg.reactions)
+		if marshalErr != nil {
+			return errors.New("could not encode cached reactions")
+		}
 		if _, err = tx.Exec(`INSERT INTO messages (thread_id, id, offline_id, sender_id, text, timestamp,
-			primary_sort, secondary_sort, sequence, from_me, local, attachment_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			primary_sort, secondary_sort, sequence, from_me, local, attachment_ids, reply_to, reactions, unsent)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(thread_id, id) DO UPDATE SET offline_id = excluded.offline_id, sender_id = excluded.sender_id,
 			text = excluded.text, timestamp = excluded.timestamp, primary_sort = excluded.primary_sort,
 			secondary_sort = excluded.secondary_sort, sequence = excluded.sequence, from_me = excluded.from_me,
-			local = excluded.local, attachment_ids = excluded.attachment_ids`, key.threadID, msg.id, msg.offlineID,
+			local = excluded.local, attachment_ids = excluded.attachment_ids, reply_to = excluded.reply_to,
+			reactions = excluded.reactions, unsent = excluded.unsent`, key.threadID, msg.id, msg.offlineID,
 			msg.senderID, msg.text, msg.timestamp, msg.primary, msg.secondary, msgSequence, msg.fromMe, msg.local,
-			string(attachmentJSON)); err != nil {
+			string(attachmentJSON), msg.replyTo, string(reactionJSON), msg.unsent); err != nil {
 			return errors.New("could not save cached message")
 		}
 	}
@@ -756,11 +930,7 @@ func (c *messageCache) snapshot() cacheSnapshot {
 			if msg == nil {
 				continue
 			}
-			cloned := *msg
-			cloned.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
-			if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
-				cloned.attachmentIDs = make([]string, 0)
-			}
+			cloned := cloneCachedMessage(*msg)
 			snapshot.messages[messageRef{threadID: threadID, id: id}] = cloned
 		}
 	}
@@ -860,11 +1030,7 @@ func (c *messageCache) restoreSnapshotLocked(snapshot cacheSnapshot) {
 	})
 	var maxSequence uint64
 	for _, msg := range orderedMessages {
-		cloned := msg
-		cloned.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
-		if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
-			cloned.attachmentIDs = make([]string, 0)
-		}
+		cloned := cloneCachedMessage(msg)
 		if c.messagesByThread[cloned.threadID] == nil {
 			c.messagesByThread[cloned.threadID] = make(map[string]*cachedMessage)
 		}

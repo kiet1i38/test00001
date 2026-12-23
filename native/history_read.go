@@ -159,12 +159,17 @@ func (a *app) readHistoryPage(
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		evt, decodeErr := decodeEncryptedHistoryMessage(message, thread, userID, group)
-		if decodeErr != nil || evt == nil {
+		decodedEvents, decodeErr := decodeEncryptedHistoryEvents(message, thread, userID, group)
+		if decodeErr != nil {
 			continue
 		}
-		if err = a.dispatchEncryptedHistoryEvent(encrypted, evt); err != nil {
-			return fmt.Errorf("cache encrypted history message: %w", err)
+		for _, evt := range decodedEvents {
+			if evt == nil {
+				continue
+			}
+			if err = a.dispatchEncryptedHistoryEvent(encrypted, evt); err != nil {
+				return fmt.Errorf("cache encrypted history message: %w", err)
+			}
 		}
 	}
 	return nil
@@ -195,20 +200,27 @@ func compareEncryptedHistoryMessages(a, b *securehistory.DecryptedMessage) int {
 	)
 }
 
-func decodeEncryptedHistoryMessage(
+func decodeEncryptedHistoryMessageAndSupplementals(
 	message *securehistory.DecryptedMessage,
 	thread threadSnapshot,
 	userID int64,
 	group bool,
-) (*events.FBMessage, error) {
+) (*events.FBMessage, []*events.FBMessage, error) {
 	if message == nil || message.Message == nil {
-		return nil, errors.New("missing decrypted encrypted history message")
+		return nil, nil, errors.New("missing decrypted encrypted history message")
 	}
 	decoded, err := decodeEncryptedHistoryBackup(message.Message, thread, userID, group)
 	if err != nil || decoded == nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, supplemental := range message.Supplementals {
+	keys := make([]string, 0, len(message.Supplementals))
+	for key := range message.Supplementals {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	supplementals := make([]*events.FBMessage, 0, len(keys))
+	for _, key := range keys {
+		supplemental := message.Supplementals[key]
 		if supplemental == nil {
 			continue
 		}
@@ -216,16 +228,45 @@ func decodeEncryptedHistoryMessage(
 		if supplementalErr != nil || supplementalEvent == nil {
 			continue
 		}
+		supplementals = append(supplementals, supplementalEvent)
+	}
+	return decoded, supplementals, nil
+}
+
+func decodeEncryptedHistoryEvents(
+	message *securehistory.DecryptedMessage,
+	thread threadSnapshot,
+	userID int64,
+	group bool,
+) ([]*events.FBMessage, error) {
+	decoded, supplementals, err := decodeEncryptedHistoryMessageAndSupplementals(message, thread, userID, group)
+	if err != nil || decoded == nil {
+		return nil, err
+	}
+	return append([]*events.FBMessage{decoded}, supplementals...), nil
+}
+
+func decodeEncryptedHistoryMessage(
+	message *securehistory.DecryptedMessage,
+	thread threadSnapshot,
+	userID int64,
+	group bool,
+) (*events.FBMessage, error) {
+	decoded, supplementals, err := decodeEncryptedHistoryMessageAndSupplementals(message, thread, userID, group)
+	if err != nil || decoded == nil {
+		return nil, err
+	}
+	for _, supplementalEvent := range supplementals {
 		consumer := supplementalEvent.GetConsumerApplication()
 		if consumer == nil {
 			continue
 		}
 		revoke := consumer.GetPayload().GetApplicationData().GetRevoke()
-		if revoke == nil {
+		if revoke == nil || supplementalEvent.Info.Sender.User != decoded.Info.Sender.User {
 			continue
 		}
-		target := revoke.GetKey().GetID()
-		if target == "" || target == decoded.Info.ID {
+		target, targetErr := encryptedActionTargetID(decoded.Info.Chat, revoke.GetKey())
+		if targetErr == nil && target == decoded.Info.ID {
 			return nil, nil
 		}
 	}
@@ -302,41 +343,64 @@ func (a *app) dispatchEncryptedHistoryEvent(encrypted *encryptedClient, evt *eve
 	defer done()
 
 	var pending *encryptedIncomingMessage
+	var ref *mediaRef
 	// Decode separately from the live callback so history cannot overwrite live
 	// messages or recreate unknown threads; supported media is transferred below.
-	decoder := &encryptedClient{onMessage: func(threadID, senderID int64, messageID, text string, timestampMS int64) {
-		pending = &encryptedIncomingMessage{
-			threadID: threadID, senderID: senderID, messageID: messageID,
-			text: text, timestampMS: timestampMS,
-		}
+	decoder := &encryptedClient{onEvent: func(converted encryptedIncomingMessage, media *mediaRef) {
+		pending = &converted
+		ref = media
 	}}
 	decoder.handleEvent(evt)
-	if pending == nil {
+	if pending == nil || a == nil || a.cache == nil {
 		return nil
 	}
 	key := encryptedAttachmentKey{threadID: pending.threadID, messageID: pending.messageID}
-	decoder.attachmentsMu.RLock()
-	ref := decoder.attachments[key]
-	decoder.attachmentsMu.RUnlock()
-	if a == nil || a.cache == nil || !a.cache.putEncryptedHistoryMessage(
-		pending.threadID,
-		pending.senderID,
-		pending.messageID,
-		pending.text,
-		pending.timestampMS,
-		ref,
-	) {
-		return nil
+	switch pending.kind {
+	case encryptedIncomingText:
+		if !a.cache.putEncryptedHistoryMessageWithReply(
+			pending.threadID,
+			pending.senderID,
+			pending.messageID,
+			pending.text,
+			pending.timestampMS,
+			pending.replyTo,
+			ref,
+		) {
+			return nil
+		}
+		if ref != nil {
+			encrypted.storeEncryptedAttachment(key.threadID, key.messageID, ref)
+		}
+	case encryptedIncomingReaction:
+		if !a.cache.applyEncryptedReaction(
+			pending.threadID,
+			pending.senderID,
+			pending.actionTargetID,
+			pending.actionEmoji,
+			pending.actionTimestampMS,
+		) {
+			return nil
+		}
+	case encryptedIncomingRevoke:
+		if !a.cache.applyEncryptedRevoke(
+			pending.threadID,
+			pending.senderID,
+			pending.actionTargetID,
+			pending.actionTimestampMS,
+		) {
+			return nil
+		}
+		encrypted.ForgetAttachment(pending.threadID, pending.actionTargetID)
 	}
-
 	encrypted.rememberEncryptedThread(evt.Info.Chat)
-	if ref != nil {
-		encrypted.storeEncryptedAttachment(key.threadID, key.messageID, ref)
-	}
 	return nil
 }
 
 func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, text string, timestamp int64, media ...*mediaRef) bool {
+	return c.putEncryptedHistoryMessageWithReply(threadID, senderID, id, text, timestamp, "", media...)
+}
+
+func (c *messageCache) putEncryptedHistoryMessageWithReply(threadID, senderID int64, id, text string, timestamp int64, replyTo string, media ...*mediaRef) bool {
 	if c == nil || threadID <= 0 || senderID <= 0 || id == "" || text == "" {
 		return false
 	}
@@ -356,6 +420,9 @@ func (c *messageCache) putEncryptedHistoryMessage(threadID, senderID int64, id, 
 	}
 	fromMe := c.selfID != 0 && senderID == c.selfID
 	c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, false, false)
+	if stored := c.messagesByThread[threadID][id]; stored != nil && replyTo != "" {
+		stored.replyTo = replyTo
+	}
 	if hasAttachment {
 		c.putEncryptedAttachmentLocked(threadID, id, attachment)
 	}

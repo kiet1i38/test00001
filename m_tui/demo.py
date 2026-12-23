@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import BackendClosedError, BackendError, Conversation, Message
+from .models import BackendClosedError, BackendError, Conversation, Message, Reaction, ReplyTo
 
 YOU = "You"
 
@@ -36,11 +38,17 @@ class _Thread:
     conversation: Conversation
     messages: list[Message] = field(default_factory=list)
     attachments: dict[str, bytes] = field(default_factory=dict)
+    reactions: dict[str, dict[str, str]] = field(default_factory=dict)
     _attachment_counter: int = 0
+    _message_counter: int = 0
 
     def next_attachment_id(self) -> str:
         self._attachment_counter += 1
         return f"att-{self.conversation.id}-{self._attachment_counter}"
+
+    def next_message_id(self) -> str:
+        self._message_counter += 1
+        return f"msg-{self.conversation.id}-{self._message_counter}"
 
 
 def _seed_threads() -> dict[str, _Thread]:
@@ -98,7 +106,15 @@ def _seed_threads() -> dict[str, _Thread]:
     for conversation, messages in seeds:
         threads[conversation.id] = _Thread(
             conversation=conversation,
-            messages=[Message(sender=s, text=t) for s, t in messages],
+            messages=[
+                Message(
+                    sender=sender,
+                    text=text,
+                    id=f"{conversation.id}-seed-{position}",
+                    from_me=sender == YOU,
+                )
+                for position, (sender, text) in enumerate(messages, start=1)
+            ],
         )
     return threads
 
@@ -116,6 +132,35 @@ class DemoBackend:
         if self._closed or not self._started:
             raise BackendClosedError("demo backend is not running")
 
+    def _thread(self, thread_id: str) -> _Thread:
+        thread = self._threads.get(thread_id)
+        if thread is None:
+            raise KeyError(f"unknown conversation: {thread_id!r}")
+        return thread
+
+    @staticmethod
+    def _action_target(thread: _Thread, message_id: str) -> Message:
+        for message in thread.messages:
+            if message.id == message_id:
+                if message.unsent:
+                    raise BackendError("message is unsent and not actionable")
+                return message
+        raise BackendError("unknown message in this conversation")
+
+    @staticmethod
+    def _sync_reactions(thread: _Thread, message: Message) -> None:
+        aggregated: dict[str, Reaction] = {}
+        for sender, emoji in thread.reactions.get(message.id, {}).items():
+            if not emoji:
+                continue
+            current = aggregated.get(emoji)
+            aggregated[emoji] = Reaction(
+                emoji=emoji,
+                count=(current.count if current else 0) + 1,
+                mine=(current.mine if current else False) or sender == YOU,
+            )
+        message.reactions = [aggregated[emoji] for emoji in sorted(aggregated)]
+
     async def start(self) -> None:
         await asyncio.sleep(0)  # yield once, mirroring real backend startup
         self._started = True
@@ -129,23 +174,84 @@ class DemoBackend:
         thread = self._threads.get(thread_id)
         if thread is None:
             return []
-        return list(thread.messages)
+        return copy.deepcopy(thread.messages)
 
     async def send(self, thread_id: str, text: str) -> None:
         self._ensure_running()
-        thread = self._threads.get(thread_id)
-        if thread is None:
-            raise KeyError(f"unknown conversation: {thread_id!r}")
+        thread = self._thread(thread_id)
         if not text.strip():
             raise ValueError("cannot send an empty message")
-        thread.messages.append(Message(sender=YOU, text=text))
+        thread.messages.append(
+            Message(
+                sender=YOU,
+                text=text,
+                id=thread.next_message_id(),
+                from_me=True,
+            )
+        )
         thread.conversation.preview = text
+
+    async def reply(self, thread_id: str, message_id: str, text: str) -> None:
+        self._ensure_running()
+        thread = self._thread(thread_id)
+        target = self._action_target(thread, message_id)
+        if not text.strip():
+            raise ValueError("cannot send an empty reply")
+        preview = target.text
+        if not preview:
+            preview = "Shared an attachment" if target.attachment_id else "Unavailable message"
+        thread.messages.append(
+            Message(
+                sender=YOU,
+                text=text,
+                id=thread.next_message_id(),
+                from_me=True,
+                reply_to=ReplyTo(sender=target.sender, text=preview[:120]),
+            )
+        )
+        thread.conversation.preview = text
+
+    async def react(self, thread_id: str, message_id: str, emoji: str) -> None:
+        self._ensure_running()
+        thread = self._thread(thread_id)
+        target = self._action_target(thread, message_id)
+        if len(emoji.encode("utf-8")) > 64 or any(
+            unicodedata.category(character) == "Cc" for character in emoji
+        ):
+            raise ValueError("invalid reaction emoji")
+        reactions = thread.reactions.setdefault(target.id, {})
+        if emoji:
+            reactions[YOU] = emoji
+        else:
+            reactions.pop(YOU, None)
+        if not reactions:
+            thread.reactions.pop(target.id, None)
+        self._sync_reactions(thread, target)
+
+    async def unsend(self, thread_id: str, message_id: str) -> None:
+        self._ensure_running()
+        thread = self._thread(thread_id)
+        target = self._action_target(thread, message_id)
+        if not target.from_me and target.sender != YOU:
+            raise BackendError("only your own messages can be unsent")
+        if target.attachment_id:
+            data = thread.attachments.pop(target.attachment_id, None)
+            if data is not None:
+                self._total_attachment_bytes = max(
+                    0, self._total_attachment_bytes - len(data)
+                )
+        target.attachment_id = ""
+        target.text = ""
+        target.reply_to = None
+        target.reactions = []
+        target.unsent = True
+        thread.reactions.pop(target.id, None)
+        if thread.messages and thread.messages[-1] is target:
+            thread.conversation.preview = "Message unsent"
 
     async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
         self._ensure_running()
-        thread = self._threads.get(thread_id)
-        if thread is None:
-            raise KeyError(f"unknown conversation: {thread_id!r}")
+        thread = self._thread(thread_id)
 
         file_path = Path(os.path.expanduser(path))
         if not file_path.exists():
@@ -183,7 +289,13 @@ class DemoBackend:
         thread.attachments[attachment_id] = data
         self._total_attachment_bytes += size
         thread.messages.append(
-            Message(sender=YOU, text=description, attachment_id=attachment_id)
+            Message(
+                sender=YOU,
+                text=description,
+                attachment_id=attachment_id,
+                id=thread.next_message_id(),
+                from_me=True,
+            )
         )
         thread.conversation.preview = description
 

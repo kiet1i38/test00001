@@ -23,6 +23,7 @@ const (
 type request struct {
 	Op           string `json:"op"`
 	ID           string `json:"id"`
+	MessageID    string `json:"message_id"`
 	Text         string `json:"text"`
 	Path         string `json:"path"`
 	Image        bool   `json:"image"`
@@ -43,10 +44,26 @@ type conversation struct {
 	ThreadKey string `json:"thread_key,omitempty"`
 }
 
+type messageReplyTo struct {
+	Sender string `json:"sender"`
+	Text   string `json:"text"`
+}
+
+type messageReaction struct {
+	Emoji string `json:"emoji"`
+	Count int    `json:"count"`
+	Mine  bool   `json:"mine"`
+}
+
 type message struct {
-	Sender       string `json:"sender"`
-	Text         string `json:"text"`
-	AttachmentID string `json:"attachment_id,omitempty"`
+	Sender       string             `json:"sender"`
+	Text         string             `json:"text"`
+	AttachmentID string             `json:"attachment_id,omitempty"`
+	ID           string             `json:"id,omitempty"`
+	FromMe       bool               `json:"from_me,omitempty"`
+	ReplyTo      *messageReplyTo    `json:"reply_to,omitempty"`
+	Reactions    *[]messageReaction `json:"reactions,omitempty"`
+	Unsent       bool               `json:"unsent,omitempty"`
 }
 
 func errorResponse(format string, args ...any) response {
@@ -99,6 +116,31 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 			return response{Error: err.Error()}
 		}
 		return response{}
+	case "reply", "react", "unsend":
+		threadID, messageID, err := parseMessageActionRequest(req)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		switch req.Op {
+		case "reply":
+			if req.Text == "" {
+				return errorResponse("reply requires non-empty text")
+			}
+			if utf8.RuneCountInString(req.Text) > maxMessageRunes {
+				return errorResponse("reply text exceeds the %d-character limit", maxMessageRunes)
+			}
+			err = a.reply(ctx, threadID, messageID, req.Text)
+		case "react":
+			if err = validateEncryptedReactionEmoji(req.Text); err == nil {
+				err = a.react(ctx, threadID, messageID, req.Text)
+			}
+		case "unsend":
+			err = a.unsend(ctx, threadID, messageID)
+		}
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{}
 	case "attach":
 		threadID, err := parseThreadID(req.ID)
 		if err != nil {
@@ -127,7 +169,7 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 		}
 		return response{}
 	default:
-		return errorResponse("unknown op %q; expected start, conversations, messages, send, attach, or download", req.Op)
+		return errorResponse("unknown op %q; expected start, conversations, messages, send, reply, react, unsend, attach, or download", req.Op)
 	}
 }
 
@@ -140,6 +182,17 @@ func parseThreadID(raw string) (int64, error) {
 		return 0, errors.New("conversation id must be a positive decimal integer from the conversations response")
 	}
 	return id, nil
+}
+
+func parseMessageActionRequest(req request) (int64, string, error) {
+	threadID, err := parseThreadID(req.ID)
+	if err != nil {
+		return 0, "", err
+	}
+	if req.MessageID == "" {
+		return 0, "", errors.New("message action requires a message_id")
+	}
+	return threadID, req.MessageID, nil
 }
 
 func timeoutForOp(op string) time.Duration {

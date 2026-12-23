@@ -11,6 +11,9 @@ Requests::
     {"op": "conversations"}
     {"op": "messages", "id": "<thread id>"}
     {"op": "send", "id": "<thread id>", "text": "<message>"}
+    {"op": "reply", "id": "<thread id>", "message_id": "<id>", "text": "<message>"}
+    {"op": "react", "id": "<thread id>", "message_id": "<id>", "text": "<emoji or empty>"}
+    {"op": "unsend", "id": "<thread id>", "message_id": "<id>"}
     {"op": "attach", "id": "<thread id>", "path": "<abs path>", "image": <bool>}
     {"op": "download", "id": "<thread id>", "attachment_id": "<id>", "path": "<abs path>"}
 
@@ -18,7 +21,8 @@ Responses::
 
     {"error": "optional message"}                      (any op)
     {"conversations": [{"id", "title", "preview", "encrypted"?}, ...]}
-    {"messages": [{"sender", "text", "attachment_id"?}, ...]}
+    {"messages": [{"sender", "text", "attachment_id"?, "id"?, "from_me"?,
+                   "reply_to"?, "reactions"?, "unsent"?}, ...]}
 
 Safety rules implemented here:
 
@@ -46,6 +50,8 @@ from .models import (
     BackendUnavailableError,
     Conversation,
     Message,
+    Reaction,
+    ReplyTo,
 )
 
 BINARY_NAME = "m-tui-protocol"
@@ -62,6 +68,10 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 class ProtocolError(BackendError):
     """The native backend misbehaved (timeout, desync, EOF, error response)."""
+
+    def __init__(self, message: str, *, unconfirmed: bool = False) -> None:
+        super().__init__(message)
+        self.unconfirmed = unconfirmed
 
 
 def _default_binary_path() -> str:
@@ -179,6 +189,41 @@ class ProtocolBackend:
                 "check the conversation before retrying."
             ) from exc
 
+    async def reply(self, thread_id: str, message_id: str, text: str) -> None:
+        await self._message_action(
+            {"op": "reply", "id": thread_id, "message_id": message_id, "text": text}
+        )
+
+    async def react(self, thread_id: str, message_id: str, emoji: str) -> None:
+        await self._message_action(
+            {"op": "react", "id": thread_id, "message_id": message_id, "text": emoji}
+        )
+
+    async def unsend(self, thread_id: str, message_id: str) -> None:
+        await self._message_action(
+            {"op": "unsend", "id": thread_id, "message_id": message_id}
+        )
+
+    async def _message_action(self, payload: dict[str, Any]) -> None:
+        try:
+            await self._request(payload)
+        except ProtocolError as exc:
+            if exc.unconfirmed and "delivery is unconfirmed" not in str(exc).casefold():
+                raise ProtocolError(
+                    f"{exc} Delivery is unconfirmed; check the conversation "
+                    "before retrying. No automatic retry was attempted.",
+                    unconfirmed=True,
+                ) from exc
+            raise
+        except BackendClosedError as exc:
+            if self._broken and self._proc is not None:
+                raise ProtocolError(
+                    f"{exc} Delivery is unconfirmed; check the conversation "
+                    "before retrying. No automatic retry was attempted.",
+                    unconfirmed=True,
+                ) from exc
+            raise
+
     async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
         abs_path = os.path.abspath(os.path.expanduser(path))
         try:
@@ -231,7 +276,8 @@ class ProtocolBackend:
                 self._broken = True
                 raise ProtocolError(
                     f"timed out after {self._timeout:g}s waiting for the "
-                    f"'{payload['op']}' response"
+                    f"'{payload['op']}' response",
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 ) from exc
             except asyncio.CancelledError:
                 # The caller was cancelled mid-RPC; a response may still
@@ -244,7 +290,8 @@ class ProtocolBackend:
                 self._broken = True
                 raise ProtocolError(
                     f"oversize response to '{payload['op']}': line exceeded "
-                    f"the {STREAM_LIMIT}-byte stream buffer"
+                    f"the {STREAM_LIMIT}-byte stream buffer",
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 ) from exc
             if raw == b"":
                 self._broken = True
@@ -255,19 +302,22 @@ class ProtocolBackend:
                 self._broken = True
                 raise ProtocolError(
                     f"oversize response to '{payload['op']}': {len(raw)} bytes "
-                    f"exceeds the {MAX_RESPONSE_BYTES}-byte limit"
+                    f"exceeds the {MAX_RESPONSE_BYTES}-byte limit",
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 )
             try:
                 response = json.loads(raw)
             except json.JSONDecodeError as exc:
                 self._broken = True
                 raise ProtocolError(
-                    "protocol desync: response was not valid JSON"
+                    "protocol desync: response was not valid JSON",
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 ) from exc
             if not isinstance(response, dict):
                 self._broken = True
                 raise ProtocolError(
-                    "protocol desync: response was not a JSON object"
+                    "protocol desync: response was not a JSON object",
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
                 )
             error = response.get("error")
             if error:
@@ -307,6 +357,56 @@ class ProtocolBackend:
         if not isinstance(sender, str) or not isinstance(text, str):
             return self._desync("message fields must be strings")
         attachment_id = item.get("attachment_id", "")
-        if not isinstance(attachment_id, str):
-            return self._desync("message 'attachment_id' field must be a string")
-        return Message(sender=sender, text=text, attachment_id=attachment_id)
+        message_id = item.get("id", "")
+        if not isinstance(attachment_id, str) or not isinstance(message_id, str):
+            return self._desync("message 'attachment_id' and 'id' fields must be strings")
+        from_me = item.get("from_me", False)
+        unsent = item.get("unsent", False)
+        if not isinstance(from_me, bool) or not isinstance(unsent, bool):
+            return self._desync("message 'from_me' and 'unsent' fields must be bools")
+
+        reply_to: ReplyTo | None = None
+        if "reply_to" in item:
+            raw_reply = item["reply_to"]
+            if not isinstance(raw_reply, dict):
+                return self._desync("message 'reply_to' field must be an object")
+            try:
+                reply_sender, reply_text = raw_reply["sender"], raw_reply["text"]
+            except KeyError as exc:
+                return self._desync(f"message reply_to entry missing key {exc}")
+            if not isinstance(reply_sender, str) or not isinstance(reply_text, str):
+                return self._desync("message reply_to fields must be strings")
+            if len(reply_text) > 120:
+                return self._desync("message reply_to preview exceeds 120 characters")
+            reply_to = ReplyTo(sender=reply_sender, text=reply_text)
+
+        reactions: list[Reaction] = []
+        if "reactions" in item:
+            raw_reactions = item["reactions"]
+            if not isinstance(raw_reactions, list):
+                return self._desync("message 'reactions' field must be a list")
+            for raw_reaction in raw_reactions:
+                if not isinstance(raw_reaction, dict):
+                    return self._desync("message reaction entry was not an object")
+                try:
+                    emoji = raw_reaction["emoji"]
+                    count = raw_reaction["count"]
+                    mine = raw_reaction["mine"]
+                except KeyError as exc:
+                    return self._desync(f"message reaction entry missing key {exc}")
+                if not isinstance(emoji, str) or type(count) is not int or count < 0:
+                    return self._desync("message reaction emoji/count fields are invalid")
+                if not isinstance(mine, bool):
+                    return self._desync("message reaction 'mine' field must be a bool")
+                reactions.append(Reaction(emoji=emoji, count=count, mine=mine))
+
+        return Message(
+            sender=sender,
+            text=text,
+            attachment_id=attachment_id,
+            id=message_id,
+            from_me=from_me,
+            reply_to=reply_to,
+            reactions=reactions,
+            unsent=unsent,
+        )

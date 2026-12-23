@@ -13,6 +13,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Static
 
+from .models import Message
+
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 _EMOJI_COLUMNS = 10
 _EMOJIS = (
@@ -97,9 +99,17 @@ class EmojiPicker(ModalScreen[str | None]):
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", show=False),
+        Binding("backspace", "remove", "Remove my reaction", show=False),
     ]
 
+    def __init__(self, *, allow_remove: bool = False) -> None:
+        super().__init__()
+        self.allow_remove = allow_remove
+
     def compose(self) -> ComposeResult:
+        help_text = "Arrows browse | Enter select | Esc cancel"
+        if self.allow_remove:
+            help_text = "Arrows browse | Enter select | Backspace remove mine | Esc cancel"
         with Vertical(id="emoji-dialog"):
             yield Static(
                 Text("Choose an emoji", style="bold #5eead4"),
@@ -114,7 +124,7 @@ class EmojiPicker(ModalScreen[str | None]):
                 cell_padding=1,
             )
             yield Static(
-                Text("Arrows browse | Enter select | Esc cancel", style="#86aeb2"),
+                Text(help_text, style="#86aeb2"),
                 id="emoji-help",
                 markup=False,
             )
@@ -136,6 +146,100 @@ class EmojiPicker(ModalScreen[str | None]):
         event.stop()
         if isinstance(event.value, str) and event.value:
             self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_remove(self) -> None:
+        if self.allow_remove:
+            self.dismiss("")
+
+
+class ConfirmUnsendDialog(ModalScreen[str | None]):
+    """Confirm an unsend for everyone, with Cancel focused by default."""
+
+    CSS = """
+    ConfirmUnsendDialog {
+        align: center middle;
+        background: #071418 80%;
+    }
+
+    ConfirmUnsendDialog #unsend-dialog {
+        width: 64;
+        max-width: 100%;
+        height: auto;
+        padding: 1 1 0 1;
+        background: #0b2227;
+        border: round #28545a;
+    }
+
+    ConfirmUnsendDialog #unsend-title {
+        height: 1;
+        color: #fecdd3;
+        text-style: bold;
+    }
+
+    ConfirmUnsendDialog #unsend-body {
+        height: auto;
+        max-height: 4;
+        margin-top: 1;
+        color: #e6f4f3;
+        overflow-y: auto;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons {
+        height: 3;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons Button {
+        min-width: 14;
+        margin-left: 1;
+    }
+
+    ConfirmUnsendDialog #unsend-help {
+        height: 1;
+        color: #86aeb2;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, message: Message) -> None:
+        super().__init__()
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        preview = self.message.text or "Shared an attachment"
+        with Vertical(id="unsend-dialog"):
+            yield Static("Unsend for everyone?", id="unsend-title", markup=False)
+            yield Static(
+                Text(f"{self.message.sender}: {preview}", style="#e6f4f3"),
+                id="unsend-body",
+                markup=False,
+            )
+            with Horizontal(id="unsend-buttons"):
+                yield Button("Cancel", id="cancel", variant="primary")
+                yield Button("Unsend", id="confirm", variant="error")
+            yield Static(
+                "Enter chooses the focused button | Esc cancel",
+                id="unsend-help",
+                markup=False,
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#cancel", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            event.stop()
+            self.dismiss(None)
+        elif event.button.id == "confirm":
+            event.stop()
+            self.dismiss("unsend")
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -359,4 +463,4 @@ class TransferDialog(ModalScreen[str | None]):
         return None
 
 
-__all__ = ["EmojiPicker", "TransferDialog"]
+__all__ = ["ConfirmUnsendDialog", "EmojiPicker", "TransferDialog"]

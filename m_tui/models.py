@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -16,6 +16,23 @@ class Conversation:
     encrypted: bool = False
 
 
+@dataclass(frozen=True)
+class ReplyTo:
+    """A bounded preview of the message quoted by a reply."""
+
+    sender: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Reaction:
+    """An aggregated emoji reaction on a message."""
+
+    emoji: str
+    count: int
+    mine: bool = False
+
+
 @dataclass
 class Message:
     """A single message inside a conversation."""
@@ -23,6 +40,11 @@ class Message:
     sender: str
     text: str
     attachment_id: str = ""
+    id: str = ""
+    from_me: bool = False
+    reply_to: ReplyTo | None = None
+    reactions: list[Reaction] = field(default_factory=list)
+    unsent: bool = False
 
 
 class BackendError(Exception):
@@ -54,6 +76,18 @@ class Backend(Protocol):
 
     async def send(self, thread_id: str, text: str) -> None:
         """Send an outgoing message (sender 'You') to a conversation."""
+        ...
+
+    async def reply(self, thread_id: str, message_id: str, text: str) -> None:
+        """Reply to a confirmed message in the same conversation."""
+        ...
+
+    async def react(self, thread_id: str, message_id: str, emoji: str) -> None:
+        """Add, change, or remove (with an empty emoji) my reaction."""
+        ...
+
+    async def unsend(self, thread_id: str, message_id: str) -> None:
+        """Unsend one of my confirmed messages for everyone."""
         ...
 
     async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:

@@ -9,6 +9,8 @@ import (
 	"unicode"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
@@ -247,4 +249,267 @@ func (ec *encryptedClient) SendRevoke(ctx context.Context, threadID int64, targe
 		return "", err
 	}
 	return ec.sendEncryptedAction(ctx, threadJID, message, &waMsgApplication.MessageApplication_Metadata{}, "revoke")
+}
+
+type encryptedMessageActionSender interface {
+	SetGroup(threadID int64, group bool)
+	SendReply(ctx context.Context, threadID int64, text string, target encryptedMessageTarget) (string, error)
+	SendReaction(ctx context.Context, threadID int64, emoji string, target encryptedMessageTarget) (string, error)
+	SendRevoke(ctx context.Context, threadID int64, target encryptedMessageTarget) (string, error)
+}
+
+type preparedMessageAction struct {
+	thread        threadSnapshot
+	target        messageActionTarget
+	lightspeed    lightspeedAPI
+	encrypted     encryptedTransport
+	encryptedErr  string
+	connectionErr string
+}
+
+func (a *app) prepareMessageAction(threadID int64, messageID string) (preparedMessageAction, error) {
+	if a == nil || a.cache == nil {
+		return preparedMessageAction{}, errors.New("native helper is not initialized")
+	}
+	thread, ok := a.cache.thread(threadID)
+	if !ok {
+		return preparedMessageAction{}, errors.New("unknown conversation id; use an id from the conversations response")
+	}
+	target, err := a.cache.actionTarget(threadID, messageID)
+	if err != nil {
+		return preparedMessageAction{}, err
+	}
+	if target.senderID <= 0 {
+		return preparedMessageAction{}, errors.New("message action target has an invalid sender")
+	}
+	a.mu.Lock()
+	started := a.started
+	prepared := preparedMessageAction{
+		thread:        thread,
+		target:        target,
+		lightspeed:    a.lightspeed,
+		encrypted:     a.encrypted,
+		encryptedErr:  a.encryptedErr,
+		connectionErr: a.connectionErr,
+	}
+	a.mu.Unlock()
+	if !started {
+		return preparedMessageAction{}, errors.New("native helper is not started; send a start request first")
+	}
+	return prepared, nil
+}
+
+func messageActionNetworkError(action string, err error) error {
+	return fmt.Errorf("%s; delivery is unconfirmed; check the conversation before retrying",
+		safeNetworkError(err, action+" failed"))
+}
+
+func (p preparedMessageAction) encryptedSender(action string) (encryptedMessageActionSender, bool, error) {
+	if p.encrypted == nil {
+		if p.encryptedErr != "" {
+			return nil, false, errors.New(p.encryptedErr)
+		}
+		return nil, false, fmt.Errorf("encrypted transport is unavailable; %s was not attempted", action)
+	}
+	sender, ok := p.encrypted.(encryptedMessageActionSender)
+	if !ok {
+		return nil, false, fmt.Errorf("encrypted transport does not support %s; the action was not attempted", action)
+	}
+	if p.target.senderID <= 0 {
+		return nil, false, errors.New("message action target has an invalid sender")
+	}
+	group, known := transferEncryptedGroup(p.thread)
+	if !known {
+		return nil, false, fmt.Errorf("encrypted conversation type is unsupported; %s was not attempted", action)
+	}
+	sender.SetGroup(p.thread.id, group)
+	return sender, group, nil
+}
+
+func (p preparedMessageAction) regularClient(action string) (lightspeedAPI, error) {
+	if p.lightspeed == nil {
+		return nil, fmt.Errorf("Messenger transport is unavailable; %s was not attempted", action)
+	}
+	if p.connectionErr != "" {
+		return nil, errors.New(p.connectionErr)
+	}
+	return p.lightspeed, nil
+}
+
+func ownMessageActionTarget(target messageActionTarget) bool {
+	return target.selfID > 0 && target.senderID == target.selfID && target.fromMe
+}
+
+func encryptedActionTarget(target messageActionTarget) encryptedMessageTarget {
+	return encryptedMessageTarget{messageID: target.messageID, senderID: target.senderID, fromMe: target.fromMe}
+}
+
+func (a *app) ingestRegularActionResponse(client lightspeedAPI, tbl *table.LSTable) {
+	if tbl == nil {
+		return
+	}
+	a.cache.ingest(tbl)
+	client.PostHandlePublishResponse(tbl)
+}
+
+func (a *app) reply(ctx context.Context, threadID int64, messageID, text string) error {
+	if text == "" {
+		return errors.New("reply requires non-empty text")
+	}
+	prepared, err := a.prepareMessageAction(threadID, messageID)
+	if err != nil {
+		return err
+	}
+	if prepared.thread.encrypted {
+		sender, _, err := prepared.encryptedSender("reply")
+		if err != nil {
+			return err
+		}
+		confirmedID, err := sender.SendReply(ctx, threadID, text, encryptedActionTarget(prepared.target))
+		if err != nil {
+			return messageActionNetworkError("encrypted reply failed", err)
+		}
+		if confirmedID == "" {
+			return errors.New("encrypted reply returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
+		}
+		a.cache.addOutgoingWithReply(threadID, confirmedID, "", text, a.cache.currentTimestamp(), false, messageID)
+		return nil
+	}
+
+	client, err := prepared.regularClient("reply")
+	if err != nil {
+		return err
+	}
+	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
+		return messageActionNetworkError("Messenger reply failed", err)
+	}
+	otid := methods.GenerateEpochID()
+	task := regularSendTask(prepared.thread, text, otid)
+	task.ReplyMetaData = &socket.ReplyMetaData{
+		ReplyMessageId:  messageID,
+		ReplySourceType: 1,
+		ReplyType:       0,
+		ReplySender:     prepared.target.senderID,
+	}
+	tbl, err := client.ExecuteTasks(ctx, task)
+	if err != nil {
+		return messageActionNetworkError("Messenger reply failed", err)
+	}
+	a.ingestRegularActionResponse(client, tbl)
+	confirmedID, err := confirmedMessageID(tbl, otid)
+	if errors.Is(err, errSendRejected) {
+		return errors.New("Messenger rejected the reply; it was not confirmed as sent")
+	} else if err != nil {
+		return errors.New("Messenger did not confirm the reply message ID; delivery is unconfirmed; check the conversation before retrying")
+	}
+	timestamp := a.cache.currentTimestamp()
+	if parsed, parseErr := methods.ParseMessageID(confirmedID); parseErr == nil {
+		delta := timestamp - parsed
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta <= time.Hour.Milliseconds() {
+			timestamp = parsed
+		}
+	}
+	a.cache.addOutgoingWithReply(threadID, confirmedID, strconv.FormatInt(otid, 10), text, timestamp, false, messageID)
+	return nil
+}
+
+func (a *app) react(ctx context.Context, threadID int64, messageID, emoji string) error {
+	if err := validateEncryptedReactionEmoji(emoji); err != nil {
+		return err
+	}
+	prepared, err := a.prepareMessageAction(threadID, messageID)
+	if err != nil {
+		return err
+	}
+	if prepared.target.selfID <= 0 {
+		return errors.New("message reaction account is unavailable; the action was not attempted")
+	}
+	if prepared.thread.encrypted {
+		sender, _, err := prepared.encryptedSender("reaction")
+		if err != nil {
+			return err
+		}
+		confirmedID, err := sender.SendReaction(ctx, threadID, emoji, encryptedActionTarget(prepared.target))
+		if err != nil {
+			return messageActionNetworkError("encrypted reaction failed", err)
+		}
+		if confirmedID == "" {
+			return errors.New("encrypted reaction returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
+		}
+		a.cache.applyEncryptedReaction(threadID, prepared.target.selfID, messageID, emoji, a.cache.currentTimestamp())
+		return nil
+	}
+
+	client, err := prepared.regularClient("reaction")
+	if err != nil {
+		return err
+	}
+	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
+		return messageActionNetworkError("Messenger reaction failed", err)
+	}
+	timestamp := a.cache.currentTimestamp()
+	task := &socket.SendReactionTask{
+		ThreadKey:       prepared.thread.lightspeedID,
+		TimestampMs:     timestamp,
+		MessageID:       messageID,
+		ActorID:         prepared.target.selfID,
+		Reaction:        emoji,
+		ReactionStyle:   nil,
+		SyncGroup:       syncGroupFor(prepared.thread.threadType),
+		SendAttribution: table.MESSENGER_INBOX_IN_THREAD,
+	}
+	tbl, err := client.ExecuteTasks(ctx, task)
+	if err != nil {
+		return messageActionNetworkError("Messenger reaction failed", err)
+	}
+	a.ingestRegularActionResponse(client, tbl)
+	a.cache.applyRegularReaction(threadID, prepared.target.selfID, messageID, emoji, timestamp)
+	return nil
+}
+
+func (a *app) unsend(ctx context.Context, threadID int64, messageID string) error {
+	prepared, err := a.prepareMessageAction(threadID, messageID)
+	if err != nil {
+		return err
+	}
+	if !ownMessageActionTarget(prepared.target) {
+		return errors.New("only your own messages can be unsent")
+	}
+	if prepared.thread.encrypted {
+		sender, _, err := prepared.encryptedSender("unsend")
+		if err != nil {
+			return err
+		}
+		confirmedID, err := sender.SendRevoke(ctx, threadID, encryptedActionTarget(prepared.target))
+		if err != nil {
+			return messageActionNetworkError("encrypted unsend failed", err)
+		}
+		if confirmedID == "" {
+			return errors.New("encrypted unsend returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
+		}
+		if a.cache.applyEncryptedRevoke(threadID, prepared.target.senderID, messageID, a.cache.currentTimestamp()) {
+			if forgetter, ok := prepared.encrypted.(interface{ ForgetAttachment(int64, string) }); ok {
+				forgetter.ForgetAttachment(threadID, messageID)
+			}
+		}
+		return nil
+	}
+
+	client, err := prepared.regularClient("unsend")
+	if err != nil {
+		return err
+	}
+	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
+		return messageActionNetworkError("Messenger unsend failed", err)
+	}
+	tbl, err := client.ExecuteTasks(ctx, &socket.DeleteMessageTask{MessageId: messageID})
+	if err != nil {
+		return messageActionNetworkError("Messenger unsend failed", err)
+	}
+	a.ingestRegularActionResponse(client, tbl)
+	a.cache.removeMessage(threadID, messageID)
+	return nil
 }

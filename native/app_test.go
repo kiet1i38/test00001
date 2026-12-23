@@ -108,7 +108,8 @@ func TestSendEncryptedUsesOnlyPeerTransport(t *testing.T) {
 		t.Fatalf("encrypted send downgraded to Lightspeed: %#v", lightspeed.tasks)
 	}
 	messages := a.cache.messages(99)
-	if len(messages) != 1 || messages[0] != (message{Sender: "You", Text: "hello"}) {
+	if len(messages) != 1 || messages[0].Sender != "You" || messages[0].Text != "hello" ||
+		messages[0].ID == "" || !messages[0].FromMe {
 		t.Fatalf("outgoing encrypted message missing: %#v", messages)
 	}
 }
@@ -166,7 +167,7 @@ func TestSendLightspeedUsesTextTaskAndRequiresConfirmation(t *testing.T) {
 		t.Fatalf("invalid Lightspeed text task: %#v", task)
 	}
 	messages := a.cache.messages(2)
-	if len(messages) != 1 || messages[0] != (message{Sender: "You", Text: "hello"}) {
+	if len(messages) != 1 || messages[0] != (message{Sender: "You", Text: "hello", ID: "mid.$confirmed", FromMe: true}) {
 		t.Fatalf("confirmed outgoing message missing: %#v", messages)
 	}
 }
@@ -197,7 +198,7 @@ func TestMessagesFetchesKnownPlaintextThreadOnlyWhenCacheEmpty(t *testing.T) {
 	}}
 	a.lightspeed = lightspeed
 	messages, err := a.messages(context.Background(), 2)
-	if err != nil || len(messages) != 1 || messages[0] != (message{Sender: "Alice", Text: "history"}) {
+	if err != nil || len(messages) != 1 || messages[0] != (message{Sender: "Alice", Text: "history", ID: "m1"}) {
 		t.Fatalf("unexpected history response: %#v, %v", messages, err)
 	}
 	if len(lightspeed.tasks) != 1 {

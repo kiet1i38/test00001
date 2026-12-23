@@ -68,14 +68,21 @@ Available keys:
 | Key | Action |
 | --- | --- |
 | `/` | Search |
-| Enter | Open a search result or send the composed message |
-| Esc | Go back |
+| Enter | Open a search result, send the composed message or reply, or leave message selection |
+| Up | From the composer, select the latest message; move up within the message selection |
+| Down | Move down within the message selection |
+| `r` | Reply to the selected message; the reply bar shows the captured target |
+| `e` | React to the selected message with the emoji picker; Backspace removes your existing reaction |
+| `u` | Unsend the selected own message after an explicit confirmation (Cancel is the default) |
+| Esc | Leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
 | Ctrl+r | Refresh |
 | Ctrl+q | Quit |
 | F2 | Open the emoji picker and insert an emoji at the cursor |
 | F3 | Choose a JPEG or PNG image to send |
 | F4 | Choose a document or other file to send |
 | F5 | Save an attachment to a new local path |
+
+Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. Regular-chat unsend removes the message from the local cache.
 
 Text messages support Unicode, including emoji. Image attachments must be JPEG or PNG; file attachments can be documents. Attachments are limited to 16 MiB per file.
 
@@ -85,7 +92,7 @@ The native helper uses `go.mau.fi/mautrix-meta` `v0.2612.0`: `messagix` `LoadMes
 
 Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`. The local message cache is a separate **plaintext SQLite** database at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/messages.db`, beside the encrypted device state. Their directory is set to `0700`, and the databases plus any `-wal`/`-shm` files are set to `0600`.
 
-The message cache persists contacts, thread metadata and aliases, participant nicknames, messages, and encrypted media download references. It keeps the existing bounds of 200 messages per thread, 500 threads, 256 regular attachment references, 1,024 participant nicknames, and 128 encrypted media references, and prunes persisted rows to the applicable bounds. Regular attachment CDN URLs, cookies, and tokens are not written to `messages.db`; regular attachments whose URLs are unavailable after a restart render as generic attachment messages. With the app closed, deleting `messages.db` clears the local message cache without deleting the encrypted device state. Treat session, cookie, encrypted device, and message cache files as private, and never commit or share them.
+The message cache uses schema version 2 and migrates existing version 1 databases in place without dropping their rows. It persists contacts, thread metadata and aliases, participant nicknames, messages, reply targets, per-sender reactions, unsent tombstones, and encrypted media download references. It keeps the existing bounds of 200 messages per thread, 500 threads, 256 regular attachment references, 1,024 participant nicknames, and 128 encrypted media references, and prunes persisted rows to the applicable bounds. Regular attachment CDN URLs, cookies, and tokens are not written to `messages.db`; regular attachments whose URLs are unavailable after a restart render as generic attachment messages. With the app closed, deleting `messages.db` clears the local message cache without deleting the encrypted device state. Treat session, cookie, encrypted device, and message cache files as private, and never commit or share them.
 
 ### Regional hosts and known group links
 
@@ -112,7 +119,7 @@ M_TUI_DIRECT_ID='<positive-decimal-direct-id>' uv run m-tui
 
 This is only needed the first time the link-opened chat is added. Later starts keep that chat in the inbox through the local cache without the environment variable. Using the variable again still performs the same identity and conflict validation.
 
-History combines fresh sync and live events with the local cache, so earlier messages can reopen after a restart; each thread is still refreshed once per session. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send may fail or remain unconfirmed, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
+History combines fresh sync and live events with the local cache, so earlier messages can reopen after a restart; each thread is still refreshed once per session. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send, reply, reaction, or unsend may fail or remain unconfirmed. The client never retries these actions automatically, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
 
 ## Testing
 

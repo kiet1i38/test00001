@@ -17,6 +17,8 @@ from m_tui.models import (
     BackendUnavailableError,
     Conversation,
     Message,
+    Reaction,
+    ReplyTo,
 )
 from m_tui.protocol import ProtocolBackend, ProtocolError
 
@@ -386,3 +388,126 @@ def test_conversation_parser_tolerates_optional_thread_key():
     assert conversation == Conversation(
         id="1000002", title="Example", preview="Preview", encrypted=True
     )
+
+
+def test_message_parser_reads_optional_action_metadata() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {
+            "sender": "You",
+            "text": "Message unsent",
+            "id": "message-1",
+            "from_me": True,
+            "reply_to": {"sender": "Alice", "text": "quoted text"},
+            "reactions": [{"emoji": "👍", "count": 2, "mine": True}],
+            "unsent": True,
+        }
+    )
+    assert message == Message(
+        sender="You",
+        text="Message unsent",
+        id="message-1",
+        from_me=True,
+        reply_to=ReplyTo(sender="Alice", text="quoted text"),
+        reactions=[Reaction(emoji="👍", count=2, mine=True)],
+        unsent=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"id": 7},
+        {"from_me": "yes"},
+        {"unsent": 1},
+        {"reply_to": None},
+        {"reply_to": {"sender": "Alice"}},
+        {"reply_to": {"sender": "Alice", "text": "x" * 121}},
+        {"reactions": {}},
+        {"reactions": [{"emoji": "👍", "count": True, "mine": False}]},
+        {"reactions": [{"emoji": "👍", "count": 1}]},
+    ],
+)
+def test_message_parser_rejects_malformed_action_metadata(override) -> None:
+    backend = ProtocolBackend("unused")
+    item = {"sender": "Alice", "text": "hello", **override}
+    with pytest.raises(ProtocolError, match="desync"):
+        backend._parse_message(item)
+
+
+ACTION_BODY = '''
+import json
+import sys
+
+LOG = __LOG_PATH__
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps(req) + "\\n")
+    op = req.get("op")
+    if op == "start":
+        out({})
+    elif op == "messages":
+        out({"messages": [{
+            "sender": "You", "text": "reply", "id": "m2", "from_me": True,
+            "reply_to": {"sender": "Alice", "text": "original"},
+            "reactions": [{"emoji": "👍", "count": 1, "mine": True}],
+        }]})
+    elif op in {"reply", "react", "unsend"}:
+        out({})
+    else:
+        out({"error": "unknown op"})
+'''
+
+
+async def test_message_action_request_shapes(tmp_path):
+    log = tmp_path / "requests.log"
+    binary = make_binary(
+        tmp_path, ACTION_BODY.replace("__LOG_PATH__", json.dumps(str(log)))
+    )
+    backend = ProtocolBackend(binary)
+    await backend.start()
+
+    messages = await backend.messages("thread-1")
+    assert messages[0].id == "m2"
+    assert messages[0].reply_to == ReplyTo(sender="Alice", text="original")
+    assert messages[0].reactions == [Reaction(emoji="👍", count=1, mine=True)]
+    await backend.reply("thread-1", "m1", "reply text")
+    await backend.react("thread-1", "m1", "👍")
+    await backend.react("thread-1", "m1", "")
+    await backend.unsend("thread-1", "m2")
+    await backend.close()
+
+    assert read_log(log)[1:] == [
+        {"op": "messages", "id": "thread-1"},
+        {"op": "reply", "id": "thread-1", "message_id": "m1", "text": "reply text"},
+        {"op": "react", "id": "thread-1", "message_id": "m1", "text": "👍"},
+        {"op": "react", "id": "thread-1", "message_id": "m1", "text": ""},
+        {"op": "unsend", "id": "thread-1", "message_id": "m2"},
+    ]
+
+
+async def test_message_action_timeout_is_unconfirmed_and_not_retried(tmp_path):
+    log = tmp_path / "requests.log"
+    body = HANG_ON_SEND_BODY.replace(
+        'if op == "send":', 'if op in {"send", "reply"}:'
+    )
+    binary = make_binary(
+        tmp_path, body.replace("__LOG_PATH__", json.dumps(str(log)))
+    )
+    backend = ProtocolBackend(binary, timeout=0.3, close_timeout=0.2)
+    await backend.start()
+
+    with pytest.raises(ProtocolError, match="Delivery is unconfirmed") as excinfo:
+        await backend.reply("thread-1", "m1", "hello")
+    assert excinfo.value.unconfirmed
+    assert "No automatic retry" in str(excinfo.value)
+    assert [r for r in read_log(log) if r.get("op") == "reply"] == [
+        {"op": "reply", "id": "thread-1", "message_id": "m1", "text": "hello"}
+    ]
+    await backend.close()

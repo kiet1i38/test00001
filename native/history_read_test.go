@@ -290,7 +290,7 @@ func TestDecodeEncryptedHistoryMessageSkipsRevokedContent(t *testing.T) {
 		want   bool
 	}{
 		{name: "matching revoke", target: "parent-id", want: false},
-		{name: "empty revoke target", target: "", want: false},
+		{name: "empty revoke target", target: "", want: true},
 		{name: "unrelated revoke", target: "another-id", want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -419,6 +419,99 @@ func TestReadHistoryPageFetchFailures(t *testing.T) {
 	if err := a.readHistoryPage(context.Background(), thread, &historyTestFetcher{},
 		&encryptedClient{}, device, 1000, nil); err == nil {
 		t.Fatal("nil history page unexpectedly succeeded")
+	}
+}
+
+func historyTestSetQuotedTarget(t *testing.T, decrypted *securehistory.DecryptedProtobuf, target string) {
+	t.Helper()
+	var application waMsgApplication.MessageApplication
+	if err := proto.Unmarshal(decrypted.Message.GetEncryptedTransportMessage(), &application); err != nil {
+		t.Fatal(err)
+	}
+	application.Metadata = &waMsgApplication.MessageApplication_Metadata{
+		QuotedMessage: &waMsgApplication.MessageApplication_Metadata_QuotedMessage{StanzaID: proto.String(target)},
+	}
+	encoded, err := proto.Marshal(&application)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted.Message.Payload = &waArmadilloBackupMessage.BackupMessage_EncryptedTransportMessage{
+		EncryptedTransportMessage: encoded,
+	}
+}
+
+func TestDispatchEncryptedHistoryReplyReactionAndRevoke(t *testing.T) {
+	const threadID = int64(12345)
+	a, thread := historyTestApp(t, threadID, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
+	encrypted := &encryptedClient{}
+	parent := historyTestDecrypted(t, newEncryptedTextMessage("parent text"), "parent", "67890", 1000)
+	forged := historyTestDecrypted(t, historyTestRevoke("parent"), "forged-revoke", "999", 1001)
+	archived := &securehistory.DecryptedMessage{
+		ID: "archive-parent", Message: parent,
+		Supplementals: map[string]*securehistory.DecryptedProtobuf{"forged": forged},
+	}
+	decodedEvents, err := decodeEncryptedHistoryEvents(archived, thread, 999, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, evt := range decodedEvents {
+		if err = a.dispatchEncryptedHistoryEvent(encrypted, evt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parentMessage, ok := historyTestCachedMessage(a, threadID, "parent")
+	if !ok || parentMessage.unsent || parentMessage.text != "parent text" {
+		t.Fatalf("forged history revoke changed parent: %#v", parentMessage)
+	}
+
+	chat := waTypes.JID{User: "12345", Server: waTypes.MessengerServer}
+	reaction, err := makeEncryptedReactionMessage(chat, encryptedMessageTarget{messageID: "parent", senderID: 67890}, "👍", 1002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactionEvent, err := decodeEncryptedHistoryMessage(&securehistory.DecryptedMessage{
+		Message: historyTestDecrypted(t, reaction, "reaction-id", "67890", 1002),
+	}, thread, 999, false)
+	if err != nil || reactionEvent == nil {
+		t.Fatalf("decode history reaction: %v", err)
+	}
+	if err = a.dispatchEncryptedHistoryEvent(encrypted, reactionEvent); err != nil {
+		t.Fatal(err)
+	}
+	parentMessage, _ = historyTestCachedMessage(a, threadID, "parent")
+	if parentMessage.reactions[67890].emoji != "👍" {
+		t.Fatalf("history reaction was not applied: %#v", parentMessage.reactions)
+	}
+	if _, visible := historyTestCachedMessage(a, threadID, "reaction-id"); visible {
+		t.Fatal("history reaction became a visible message")
+	}
+
+	reply := historyTestDecrypted(t, newEncryptedTextMessage("reply text"), "reply", "999", 1003)
+	historyTestSetQuotedTarget(t, reply, "parent")
+	replyEvent, err := decodeEncryptedHistoryMessage(&securehistory.DecryptedMessage{Message: reply}, thread, 999, false)
+	if err != nil || replyEvent == nil {
+		t.Fatalf("decode history reply: %v", err)
+	}
+	if err = a.dispatchEncryptedHistoryEvent(encrypted, replyEvent); err != nil {
+		t.Fatal(err)
+	}
+	replyMessage, ok := historyTestCachedMessage(a, threadID, "reply")
+	if !ok || replyMessage.replyTo != "parent" {
+		t.Fatalf("history reply quote was not applied: %#v", replyMessage)
+	}
+
+	revokeEvent, err := decodeEncryptedHistoryMessage(&securehistory.DecryptedMessage{
+		Message: historyTestDecrypted(t, historyTestRevoke("parent"), "valid-revoke", "67890", 1004),
+	}, thread, 999, false)
+	if err != nil || revokeEvent == nil {
+		t.Fatalf("decode history revoke: %v", err)
+	}
+	if err = a.dispatchEncryptedHistoryEvent(encrypted, revokeEvent); err != nil {
+		t.Fatal(err)
+	}
+	parentMessage, _ = historyTestCachedMessage(a, threadID, "parent")
+	if !parentMessage.unsent || parentMessage.text != "" || parentMessage.reactions != nil {
+		t.Fatalf("valid history revoke did not tombstone parent: %#v", parentMessage)
 	}
 }
 

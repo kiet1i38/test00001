@@ -19,13 +19,28 @@ var (
 	errViewOnceEncryptedMessage    = errors.New("view-once encrypted message ignored")
 )
 
+type encryptedIncomingKind uint8
+
+const (
+	encryptedIncomingText encryptedIncomingKind = iota
+	encryptedIncomingReaction
+	encryptedIncomingRevoke
+)
+
 type encryptedIncomingMessage struct {
-	threadID    int64
-	senderID    int64
-	messageID   string
-	text        string
-	timestampMS int64
+	threadID          int64
+	senderID          int64
+	messageID         string
+	text              string
+	timestampMS       int64
+	replyTo           string
+	kind              encryptedIncomingKind
+	actionTargetID    string
+	actionEmoji       string
+	actionTimestampMS int64
 }
+
+type encryptedEventHandler func(encryptedIncomingMessage, *mediaRef)
 
 func encryptedNumericID(value, kind string) (int64, error) {
 	if value == "" || strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") {
@@ -59,6 +74,46 @@ func normalizeEncryptedSendJID(jid waTypes.JID) (waTypes.JID, error) {
 	default:
 		return waTypes.JID{}, errors.New("unsupported encrypted thread server")
 	}
+}
+
+func encryptedSameChat(a, b waTypes.JID) bool {
+	normalizedA, errA := normalizeEncryptedSendJID(a)
+	normalizedB, errB := normalizeEncryptedSendJID(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return normalizedA.User == normalizedB.User &&
+		(normalizedA.Server == waTypes.GroupServer) == (normalizedB.Server == waTypes.GroupServer)
+}
+
+func encryptedActionTargetID(chat waTypes.JID, key *waCommon.MessageKey) (string, error) {
+	if key == nil || key.GetID() == "" {
+		return "", errors.New("encrypted action has an empty target message ID")
+	}
+	if remote := key.GetRemoteJID(); remote != "" {
+		remoteJID, err := waTypes.ParseJID(remote)
+		if err != nil || !encryptedSameChat(chat, remoteJID) {
+			return "", errors.New("encrypted action target is in a different chat")
+		}
+	}
+	return key.GetID(), nil
+}
+
+func encryptedQuotedTarget(evt *events.FBMessage) string {
+	if evt == nil || evt.FBApplication == nil {
+		return ""
+	}
+	quoted := evt.FBApplication.GetMetadata().GetQuotedMessage()
+	if quoted == nil || quoted.GetStanzaID() == "" {
+		return ""
+	}
+	if remote := quoted.GetRemoteJID(); remote != "" {
+		remoteJID, err := waTypes.ParseJID(remote)
+		if err != nil || !encryptedSameChat(evt.Info.Chat, remoteJID) {
+			return ""
+		}
+	}
+	return quoted.GetStanzaID()
 }
 
 func makeEncryptedMessageID(otid int64) waTypes.MessageID {
@@ -128,6 +183,7 @@ func encryptedIncomingMetadata(evt *events.FBMessage) (encryptedIncomingMessage,
 		senderID:    senderID,
 		messageID:   evt.Info.ID,
 		timestampMS: timestampMS,
+		replyTo:     encryptedQuotedTarget(evt),
 	}, nil
 }
 
@@ -153,23 +209,57 @@ func convertEncryptedIncomingMessage(evt *events.FBMessage) (encryptedIncomingMe
 	if !ok || consumer == nil {
 		return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
 	}
-	content := consumer.GetPayload().GetContent()
-	if content == nil {
+	payload := consumer.GetPayload()
+	if payload == nil {
 		return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
 	}
-	if _, viewOnce := content.GetContent().(*waConsumerApplication.ConsumerApplication_Content_ViewOnceMessage); viewOnce {
-		return encryptedIncomingMessage{}, nil, errViewOnceEncryptedMessage
+	if content := payload.GetContent(); content != nil {
+		if _, viewOnce := content.GetContent().(*waConsumerApplication.ConsumerApplication_Content_ViewOnceMessage); viewOnce {
+			return encryptedIncomingMessage{}, nil, errViewOnceEncryptedMessage
+		}
+		if reaction := content.GetReactionMessage(); reaction != nil {
+			targetID, targetErr := encryptedActionTargetID(evt.Info.Chat, reaction.GetKey())
+			if targetErr != nil {
+				return encryptedIncomingMessage{}, nil, targetErr
+			}
+			if validateErr := validateEncryptedReactionEmoji(reaction.GetText()); validateErr != nil {
+				return encryptedIncomingMessage{}, nil, validateErr
+			}
+			timestampMS := reaction.GetSenderTimestampMS()
+			if timestampMS < 0 {
+				return encryptedIncomingMessage{}, nil, errors.New("encrypted reaction has a negative sender timestamp")
+			}
+			if timestampMS == 0 {
+				timestampMS = converted.timestampMS
+			}
+			converted.kind = encryptedIncomingReaction
+			converted.actionTargetID = targetID
+			converted.actionEmoji = reaction.GetText()
+			converted.actionTimestampMS = timestampMS
+			return converted, nil, nil
+		}
+		if media := parseEncryptedMedia(consumer); media != nil {
+			converted.text = encryptedMediaDescription(media)
+			return converted, media, nil
+		}
+		text, ok := encryptedPlaintext(consumer)
+		if !ok {
+			return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
+		}
+		converted.text = text
+		return converted, nil, nil
 	}
-	if media := parseEncryptedMedia(consumer); media != nil {
-		converted.text = encryptedMediaDescription(media)
-		return converted, media, nil
+	if revoke := payload.GetApplicationData().GetRevoke(); revoke != nil {
+		targetID, targetErr := encryptedActionTargetID(evt.Info.Chat, revoke.GetKey())
+		if targetErr != nil {
+			return encryptedIncomingMessage{}, nil, targetErr
+		}
+		converted.kind = encryptedIncomingRevoke
+		converted.actionTargetID = targetID
+		converted.actionTimestampMS = converted.timestampMS
+		return converted, nil, nil
 	}
-	text, ok := encryptedPlaintext(consumer)
-	if !ok {
-		return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
-	}
-	converted.text = text
-	return converted, nil, nil
+	return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
 }
 
 func encryptedMediaDescription(media *mediaRef) string {

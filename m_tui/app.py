@@ -15,8 +15,8 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static
 
-from .actions import EmojiPicker, TransferDialog
-from .models import Backend, Conversation, Message
+from .actions import ConfirmUnsendDialog, EmojiPicker, TransferDialog
+from .models import Backend, Conversation, Message, ReplyTo
 
 
 class ConversationItem(ListItem):
@@ -38,9 +38,25 @@ class ConversationItem(ListItem):
 
 
 class ConversationLog(RichLog):
-    """A focusable, scrollable message log."""
+    """A focusable, scrollable message log with ID-based selection."""
 
     can_focus = True
+
+    async def _on_key(self, event: events.Key) -> None:
+        handler = getattr(self.app, "_handle_message_log_key", None)
+        if handler is not None:
+            await handler(event)
+
+
+class ComposerInput(Input):
+    """Single-line composer which enters message selection on Up."""
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "up":
+            handler = getattr(self.app, "_handle_composer_up", None)
+            if handler is not None and handler(event):
+                return
+        await super()._on_key(event)
 
 
 class AttachmentItem(ListItem):
@@ -315,6 +331,21 @@ class MessengerApp(App[None]):
         border: round #5eead4;
     }
 
+    #reply-bar {
+        display: none;
+        height: auto;
+        max-height: 2;
+        margin: 1 1 0 1;
+        padding: 0 1;
+        background: #0b2227;
+        color: #86aeb2;
+        overflow-y: auto;
+    }
+
+    #reply-bar.visible {
+        display: block;
+    }
+
     #composer {
         margin: 1;
         background: #0e242a;
@@ -427,6 +458,10 @@ class MessengerApp(App[None]):
         self._highlighted_id: str | None = None
         self._rendered_thread_id: str | None = None
         self._current_messages: list[Message] = []
+        self._message_cursor_id: str | None = None
+        self._message_cursor_thread_id: str | None = None
+        self._rendered_cursor_id: str | None = None
+        self._reply_target: tuple[str, str, ReplyTo] | None = None
         self._drafts: dict[str, str] = {}
         self._pending_composer_values: list[str] = []
 
@@ -481,10 +516,12 @@ class MessengerApp(App[None]):
                     min_width=0,
                     max_lines=2000,
                 ),
-                Input(
+                Static(Text(""), id="reply-bar", markup=False),
+                ComposerInput(
                     placeholder="Select a conversation to reply",
                     id="composer",
                     disabled=True,
+                    select_on_focus=False,
                 ),
                 id="chat-pane",
             ),
@@ -543,8 +580,21 @@ class MessengerApp(App[None]):
             return
         narrow = self._width < self.NARROW_WIDTH
         actions = "F2 emoji | F3 image | F4 file | F5 save"
-        if narrow and self._selected_id is not None:
-            value = f"{actions}\nEnter send | Esc inbox | Ctrl+r refresh | Ctrl+q quit"
+        if self._message_cursor_id is not None:
+            value = (
+                "Up/Down select | r reply | e react | u unsend (own only) | "
+                "Enter/Esc composer\nCtrl+r refresh | Ctrl+q quit"
+            )
+        elif self._reply_target is not None:
+            value = (
+                f"{actions} | Enter send reply | Esc cancel reply\n"
+                "Up select message | Ctrl+r refresh | Ctrl+q quit"
+            )
+        elif narrow and self._selected_id is not None:
+            value = (
+                f"{actions}\nEnter send | Up select message | Esc inbox | "
+                "Ctrl+r refresh | Ctrl+q quit"
+            )
         elif narrow:
             value = (
                 f"Enter open | / search | Ctrl+r refresh | Ctrl+q quit\n"
@@ -552,7 +602,7 @@ class MessengerApp(App[None]):
             )
         elif self._selected_id is not None:
             value = (
-                f"{actions} | Enter send | Esc back\n"
+                f"{actions} | Enter send | Up select message | Esc back\n"
                 "/ search | Ctrl+r refresh | Ctrl+q quit"
             )
         else:
@@ -668,6 +718,196 @@ class MessengerApp(App[None]):
         self._pending_composer_values.append(value)
         composer.value = value
 
+    def _update_reply_bar(self) -> None:
+        if not self._ui_ready:
+            return
+        bar = self.query_one("#reply-bar", Static)
+        target = self._reply_target
+        if target is None:
+            bar.set_class(False, "visible")
+            bar.update(Text(""))
+        else:
+            _, _, reply_to = target
+            bar.set_class(True, "visible")
+            bar.update(Text(f"Replying to {reply_to.sender}: {reply_to.text}"))
+        self._update_shortcuts()
+
+    def _clear_reply_target(self) -> None:
+        self._reply_target = None
+        self._update_reply_bar()
+
+    def _clear_message_selection(self) -> None:
+        self._message_cursor_id = None
+        self._message_cursor_thread_id = None
+
+    def _selectable_message_ids(self) -> list[str]:
+        return list(
+            dict.fromkeys(
+                message.id for message in self._current_messages if message.id
+            )
+        )
+
+    def _message_for_cursor(self) -> Message | None:
+        if (
+            self._selected_id is None
+            or self._message_cursor_id is None
+            or self._message_cursor_thread_id != self._selected_id
+        ):
+            return None
+        for message in self._current_messages:
+            if message.id == self._message_cursor_id:
+                return message
+        return None
+
+    def _refresh_message_render(self) -> None:
+        thread_id = self._selected_id
+        if (
+            thread_id is not None
+            and self._rendered_thread_id == thread_id
+        ):
+            self._render_messages(
+                thread_id,
+                self._current_messages,
+                preserve_scroll=True,
+            )
+        self._update_shortcuts()
+
+    def _handle_composer_up(self, event: events.Key) -> bool:
+        if (
+            event.key != "up"
+            or self._shutting_down
+            or self._modal_depth
+            or self._sending
+            or self._transferring
+            or self._selected_id is None
+            or self._rendered_thread_id != self._selected_id
+            or self._loading_messages
+        ):
+            return False
+        event.stop()
+        event.prevent_default()
+        self._select_latest_message()
+        return True
+
+    def _select_latest_message(self) -> None:
+        message_ids = self._selectable_message_ids()
+        if self._selected_id is None or not message_ids:
+            self._set_status(
+                "No messages with stable IDs are available to select.",
+                tone="busy",
+                priority=1,
+                force=True,
+            )
+            return
+        self._save_draft()
+        self._message_cursor_thread_id = self._selected_id
+        self._message_cursor_id = message_ids[-1]
+        self.query_one("#conversation", ConversationLog).focus()
+        self._refresh_message_render()
+        self._set_status(
+            "Message selected. Up/Down move; r replies; e reacts; u unsends own; Esc keeps the draft.",
+            priority=1,
+            force=True,
+        )
+
+    def _move_message_selection(self, delta: int) -> None:
+        message_ids = self._selectable_message_ids()
+        current_id = self._message_cursor_id
+        if current_id not in message_ids:
+            return
+        current_index = message_ids.index(current_id)
+        new_index = max(0, min(len(message_ids) - 1, current_index + delta))
+        self._message_cursor_id = message_ids[new_index]
+        self._refresh_message_render()
+
+    def _exit_message_selection(self) -> None:
+        thread_id = self._selected_id
+        self._clear_message_selection()
+        self._refresh_message_render()
+        if thread_id is not None and not self._sending and not self._transferring:
+            self.query_one("#composer", Input).focus()
+        self._set_status(
+            "Composer focused; draft preserved.",
+            priority=1,
+            force=True,
+        )
+
+    async def _handle_message_log_key(self, event: events.Key) -> None:
+        if (
+            self._shutting_down
+            or self._modal_depth
+            or self._message_cursor_id is None
+            or not self.query_one("#conversation", ConversationLog).has_focus
+        ):
+            return
+        if event.key in {"up", "down"}:
+            event.stop()
+            event.prevent_default()
+            self._move_message_selection(-1 if event.key == "up" else 1)
+        elif event.key in {"escape", "enter"}:
+            event.stop()
+            event.prevent_default()
+            self._exit_message_selection()
+        elif event.key == "r":
+            event.stop()
+            event.prevent_default()
+            await self._begin_reply()
+        elif event.key == "e":
+            event.stop()
+            event.prevent_default()
+            await self._begin_reaction()
+        elif event.key == "u":
+            event.stop()
+            event.prevent_default()
+            await self._begin_unsend()
+
+    def _action_message(self, action: str) -> tuple[str, str, Message] | None:
+        thread_id = self._selected_id
+        message = self._message_for_cursor()
+        if thread_id is None or self._message_cursor_id is None or message is None:
+            self._set_status(
+                f"Select a message before using {action}.",
+                tone="error",
+                priority=2,
+                force=True,
+            )
+            return None
+        if self._sending or self._transferring:
+            self._set_status(
+                "Another action is already in progress; your draft is safe.",
+                tone="busy",
+                priority=1,
+                force=True,
+            )
+            return None
+        if message.unsent:
+            self._set_status(
+                "Unsent messages are not actionable.",
+                tone="busy",
+                priority=1,
+                force=True,
+            )
+            return None
+        return thread_id, str(message.id), message
+
+    def _restore_action_focus(self, thread_id: str, message_id: str) -> None:
+        if (
+            self._shutting_down
+            or self._modal_depth
+            or self._sending
+            or self._transferring
+            or self._selected_id != thread_id
+        ):
+            return
+        if (
+            self._message_cursor_thread_id == thread_id
+            and self._message_cursor_id == message_id
+            and self._message_for_cursor() is not None
+        ):
+            self.query_one("#conversation", ConversationLog).focus()
+        else:
+            self.query_one("#composer", Input).focus()
+
     def _conversation_for(self, thread_id: str | None) -> Conversation | None:
         if thread_id is None:
             return None
@@ -730,6 +970,8 @@ class MessengerApp(App[None]):
         log.write(Text("Nothing is opened automatically.", style="#527a80"))
         self._rendered_thread_id = None
         self._current_messages = []
+        self._clear_message_selection()
+        self._rendered_cursor_id = None
         self._update_header()
 
     def _render_loading(self) -> None:
@@ -738,6 +980,8 @@ class MessengerApp(App[None]):
         log.write(Text("Loading messages...", style="#5eead4"))
         self._rendered_thread_id = None
         self._current_messages = []
+        self._clear_message_selection()
+        self._rendered_cursor_id = None
         self._update_header()
 
     def _render_messages(
@@ -747,8 +991,27 @@ class MessengerApp(App[None]):
         *,
         preserve_scroll: bool = False,
     ) -> None:
+        selection_lost = False
+        cursor_id = (
+            self._message_cursor_id
+            if self._message_cursor_thread_id == thread_id
+            else None
+        )
+        if self._message_cursor_thread_id is not None and cursor_id is None:
+            self._clear_message_selection()
+            selection_lost = True
+        elif cursor_id is not None and not any(
+            message.id == cursor_id for message in messages
+        ):
+            self._clear_message_selection()
+            cursor_id = None
+            selection_lost = True
         same_thread = self._rendered_thread_id == thread_id
-        if same_thread and messages == self._current_messages:
+        if (
+            same_thread
+            and messages == self._current_messages
+            and cursor_id == self._rendered_cursor_id
+        ):
             return
         log = self.query_one("#conversation", ConversationLog)
         scroll_offset = log.scroll_offset if preserve_scroll and same_thread else None
@@ -756,23 +1019,56 @@ class MessengerApp(App[None]):
         if not messages:
             log.write(Text("No messages yet. Say hello.", style="#86aeb2"))
         for message in messages:
+            selected = bool(message.id) and message.id == cursor_id
             sender = str(message.sender)
+            if message.reply_to is not None:
+                quoted = Text(
+                    f"Reply to {message.reply_to.sender}: {message.reply_to.text}",
+                    style="#86aeb2",
+                )
+                if selected:
+                    quoted.stylize("reverse")
+                log.write(quoted)
             line = Text()
             line.append(
                 sender,
                 style="bold #5eead4" if sender == "You" else "bold #f0abfc",
             )
             line.append("  ")
-            line.append(str(message.text))
-            if message.attachment_id:
+            if message.unsent:
+                line.append("Message unsent", style="dim #86aeb2")
+            else:
+                line.append(str(message.text))
+            if message.attachment_id and not message.unsent:
                 line.append(
                     f" [attachment: {message.attachment_id}]",
                     style="#86aeb2",
                 )
+            if selected:
+                line.stylize("reverse")
             log.write(line)
+            if message.reactions and not message.unsent:
+                reaction_line = Text("Reactions: ", style="#86aeb2")
+                for position, reaction in enumerate(message.reactions):
+                    if position:
+                        reaction_line.append("  ")
+                    label = f"{reaction.emoji} {reaction.count}"
+                    if reaction.mine:
+                        label += " (you)"
+                    reaction_line.append(
+                        label,
+                        style="#5eead4" if reaction.mine else "#d7e6e8",
+                    )
+                if selected:
+                    reaction_line.stylize("reverse")
+                log.write(reaction_line)
         self._current_messages = list(messages)
         self._rendered_thread_id = thread_id
+        self._rendered_cursor_id = cursor_id
         self._update_header()
+        self._update_shortcuts()
+        if selection_lost and log.has_focus:
+            self.call_after_refresh(self._restore_composer_focus, thread_id)
         if scroll_offset is None:
             self.call_after_refresh(self._scroll_to_end, thread_id)
         else:
@@ -938,11 +1234,15 @@ class MessengerApp(App[None]):
             return
         composer = self.query_one("#composer", Input)
         if self._selected_id == thread_id:
-            if not self._sending and not self._transferring and not self._modal_depth:
+            if self._message_cursor_id is not None:
+                self._exit_message_selection()
+            elif not self._sending and not self._transferring and not self._modal_depth:
                 composer.focus()
             return
 
         self._save_draft()
+        self._clear_reply_target()
+        self._clear_message_selection()
         self._modal_generation += 1
         self._selected_id = str(thread_id)
         self._highlighted_id = str(thread_id)
@@ -1002,13 +1302,19 @@ class MessengerApp(App[None]):
             )
             return
 
+        reply_target = self._reply_target
+        if reply_target is not None and reply_target[0] != thread_id:
+            self._clear_reply_target()
+            reply_target = None
         self._save_draft()
         self._send_generation += 1
         send_generation = self._send_generation
         self._sending = True
         composer.disabled = True
         self._set_status(
-            "Sending... composer locked to prevent duplicate sends.",
+            "Sending reply... composer locked to prevent duplicate sends."
+            if reply_target is not None
+            else "Sending... composer locked to prevent duplicate sends.",
             tone="busy",
             priority=1,
             force=True,
@@ -1020,7 +1326,10 @@ class MessengerApp(App[None]):
                     if self._shutting_down:
                         return
                     await self._ensure_started_locked()
-                    await self.backend.send(thread_id, text)
+                    if reply_target is None:
+                        await self.backend.send(thread_id, text)
+                    else:
+                        await self.backend.reply(thread_id, reply_target[1], text)
             except Exception as exc:
                 error = exc
 
@@ -1031,14 +1340,17 @@ class MessengerApp(App[None]):
                     self._drafts[thread_id] = text
                 if self._selected_id == thread_id and not composer.value:
                     self._set_composer_value(text)
+                action = "Reply" if reply_target is not None else "Send"
                 self._set_status(
-                    f"Send failed: {self._exception_text(error)}. Draft kept; press Enter to retry.",
+                    f"{action} failed: {self._exception_text(error)}. Draft kept; press Enter to retry.",
                     tone="error",
                     priority=2,
                     force=True,
                 )
                 return
 
+            if reply_target is not None and self._reply_target == reply_target:
+                self._clear_reply_target()
             if self._drafts.get(thread_id) == text:
                 self._drafts.pop(thread_id, None)
             if self._selected_id == thread_id and composer.value == text:
@@ -1047,7 +1359,12 @@ class MessengerApp(App[None]):
             await self._refresh_conversations()
             if self._selected_id == thread_id and not self._shutting_down:
                 await self._load_messages(thread_id)
-            self._set_status("Message sent.", tone="ok", priority=2, force=True)
+            self._set_status(
+                "Reply sent." if reply_target is not None else "Message sent.",
+                tone="ok",
+                priority=2,
+                force=True,
+            )
         finally:
             if send_generation == self._send_generation:
                 self._sending = False
@@ -1211,6 +1528,171 @@ class MessengerApp(App[None]):
                 force=True,
             )
         self.call_after_refresh(self._restore_composer_focus, thread_id)
+
+    async def _begin_reply(self) -> None:
+        captured = self._action_message("reply")
+        if captured is None:
+            return
+        thread_id, message_id, message = captured
+        preview = message.text
+        if not preview:
+            preview = (
+                "Shared an attachment"
+                if message.attachment_id
+                else "Unavailable message"
+            )
+        self._save_draft()
+        self._reply_target = (
+            thread_id,
+            message_id,
+            ReplyTo(sender=str(message.sender), text=preview[:120]),
+        )
+        self._clear_message_selection()
+        self._refresh_message_render()
+        self._update_reply_bar()
+        self.query_one("#composer", Input).focus()
+        self._set_status(
+            "Reply target captured. Enter sends the reply; Esc cancels it and keeps the draft.",
+            priority=1,
+            force=True,
+        )
+
+    async def _begin_reaction(self) -> None:
+        captured = self._action_message("reaction")
+        if captured is None:
+            return
+        thread_id, message_id, message = captured
+        can_remove = any(reaction.mine for reaction in message.reactions)
+        await self._push_modal(
+            EmojiPicker(allow_remove=can_remove),
+            thread_id,
+            lambda result: self._reaction_closed(thread_id, message_id, result),
+        )
+
+    async def _reaction_closed(
+        self,
+        thread_id: str,
+        message_id: str,
+        result: str | None,
+    ) -> None:
+        if result is None:
+            self._set_status(
+                "Reaction cancelled; draft preserved.",
+                priority=2,
+                force=True,
+            )
+            self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
+            return
+        await self._perform_message_action(thread_id, message_id, "react", result)
+
+    async def _begin_unsend(self) -> None:
+        captured = self._action_message("unsend")
+        if captured is None:
+            return
+        thread_id, message_id, message = captured
+        if not message.from_me and message.sender != "You":
+            self._set_status(
+                "Only your own messages can be unsent.",
+                tone="error",
+                priority=2,
+                force=True,
+            )
+            return
+        await self._push_modal(
+            ConfirmUnsendDialog(message),
+            thread_id,
+            lambda result: self._unsend_closed(thread_id, message_id, result),
+        )
+
+    async def _unsend_closed(
+        self,
+        thread_id: str,
+        message_id: str,
+        result: str | None,
+    ) -> None:
+        if result != "unsend":
+            self._set_status(
+                "Unsend cancelled; message and draft preserved.",
+                priority=2,
+                force=True,
+            )
+            self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
+            return
+        await self._perform_message_action(thread_id, message_id, "unsend")
+
+    async def _perform_message_action(
+        self,
+        thread_id: str,
+        message_id: str,
+        operation: str,
+        emoji: str = "",
+    ) -> None:
+        if operation not in {"react", "unsend"}:
+            raise ValueError(f"unknown message action: {operation}")
+        if (
+            self._shutting_down
+            or self._modal_depth
+            or self._selected_id != thread_id
+            or self._sending
+            or self._transferring
+        ):
+            return
+        label = "Reaction" if operation == "react" else "Unsend"
+        self._send_generation += 1
+        generation = self._send_generation
+        self._sending = True
+        self._set_chat_chrome()
+        self._set_status(
+            f"{label} in progress... composer locked to prevent duplicate actions.",
+            tone="busy",
+            priority=1,
+            force=True,
+        )
+        error: Exception | None = None
+        try:
+            try:
+                async with self._backend_lock:
+                    if self._shutting_down:
+                        return
+                    await self._ensure_started_locked()
+                    if operation == "react":
+                        await self.backend.react(thread_id, message_id, emoji)
+                    else:
+                        await self.backend.unsend(thread_id, message_id)
+            except Exception as exc:
+                error = exc
+
+            if self._shutting_down:
+                return
+            if error is not None:
+                self._set_status(
+                    f"{label} failed: {self._exception_text(error)}. "
+                    "Draft kept; no automatic retry was attempted.",
+                    tone="error",
+                    priority=2,
+                    force=True,
+                )
+                return
+
+            await self._refresh_conversations()
+            if self._selected_id == thread_id and not self._shutting_down:
+                await self._load_messages(thread_id, preserve_scroll=True)
+            self._set_status(
+                "Reaction updated." if operation == "react" else "Message unsent.",
+                tone="ok",
+                priority=2,
+                force=True,
+            )
+        finally:
+            if generation == self._send_generation:
+                self._sending = False
+                if self._ui_ready and not self._shutting_down:
+                    self._set_chat_chrome()
+                    self.call_after_refresh(
+                        self._restore_action_focus,
+                        thread_id,
+                        message_id,
+                    )
 
     async def action_send_image(self) -> None:
         await self._open_upload("image")
@@ -1515,6 +1997,8 @@ class MessengerApp(App[None]):
         if self._shutting_down or self._modal_depth:
             return
         if self._width < self.NARROW_WIDTH and self._selected_id is not None:
+            self._clear_message_selection()
+            self._clear_reply_target()
             self.action_back()
         self._set_status(
             "Search conversations; Enter opens the first match.",
@@ -1526,8 +2010,24 @@ class MessengerApp(App[None]):
     def action_back(self) -> None:
         if self._shutting_down or self._modal_depth:
             return
+        if self._message_cursor_id is not None:
+            self._exit_message_selection()
+            return
+        if self._reply_target is not None:
+            self._save_draft()
+            self._clear_reply_target()
+            if self._selected_id is not None:
+                self.query_one("#composer", Input).focus()
+            self._set_status(
+                "Reply cancelled; draft preserved.",
+                priority=2,
+                force=True,
+            )
+            return
         if self._selected_id is not None:
             self._save_draft()
+            self._clear_reply_target()
+            self._clear_message_selection()
             self._modal_generation += 1
             self._selected_id = None
             self._message_generation += 1

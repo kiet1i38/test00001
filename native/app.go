@@ -95,6 +95,7 @@ func callOpenEncrypted(
 	userID int64,
 	onMessage func(threadID, senderID int64, messageID, text string, timestampMS int64),
 	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef),
+	handlers ...encryptedEventHandler,
 ) (result *encryptedClient, err error) {
 	defer func() {
 		if recover() != nil {
@@ -102,7 +103,7 @@ func callOpenEncrypted(
 			err = errors.New("encrypted transport initialization panicked")
 		}
 	}()
-	return openEncryptedWithMedia(ctx, client, userID, onMessage, onMessageWithMedia)
+	return openEncryptedWithMedia(ctx, client, userID, onMessage, onMessageWithMedia, handlers...)
 }
 
 func asEncryptedTransport(client *encryptedClient) encryptedTransport {
@@ -177,7 +178,7 @@ func (a *app) start(ctx context.Context) error {
 	sessionCtx, sessionCancel := context.WithCancel(a.ctx)
 	openResult := make(chan encryptedOpenResult, 1)
 	go func() {
-		encrypted, err := callOpenEncrypted(sessionCtx, client, userID, a.putEncryptedMessage, a.putEncryptedMessageWithMedia)
+		encrypted, err := callOpenEncrypted(sessionCtx, client, userID, a.putEncryptedMessage, a.putEncryptedMessageWithMedia, a.handleEncryptedEvent)
 		openResult <- encryptedOpenResult{client: encrypted, err: err}
 	}()
 	var encrypted *encryptedClient
@@ -295,6 +296,47 @@ func (a *app) putEncryptedMessageWithMedia(threadID, senderID int64, messageID, 
 	a.cache.putEncryptedMessage(threadID, senderID, messageID, text, timestampMS, media)
 }
 
+func (a *app) handleEncryptedEvent(converted encryptedIncomingMessage, media *mediaRef) {
+	if a == nil || a.cache == nil {
+		return
+	}
+	switch converted.kind {
+	case encryptedIncomingText:
+		a.cache.putEncryptedMessageWithReply(
+			converted.threadID,
+			converted.senderID,
+			converted.messageID,
+			converted.text,
+			converted.timestampMS,
+			converted.replyTo,
+			media,
+		)
+	case encryptedIncomingReaction:
+		a.cache.applyEncryptedReaction(
+			converted.threadID,
+			converted.senderID,
+			converted.actionTargetID,
+			converted.actionEmoji,
+			converted.actionTimestampMS,
+		)
+	case encryptedIncomingRevoke:
+		if !a.cache.applyEncryptedRevoke(
+			converted.threadID,
+			converted.senderID,
+			converted.actionTargetID,
+			converted.actionTimestampMS,
+		) {
+			return
+		}
+		a.mu.Lock()
+		encrypted := a.encrypted
+		a.mu.Unlock()
+		if forgetter, ok := encrypted.(interface{ ForgetAttachment(int64, string) }); ok {
+			forgetter.ForgetAttachment(converted.threadID, converted.actionTargetID)
+		}
+	}
+}
+
 func (a *app) conversations() ([]conversation, error) {
 	a.mu.Lock()
 	started := a.started
@@ -381,6 +423,22 @@ func syncGroupFor(threadType table.ThreadType) int {
 	return 1
 }
 
+func regularSendTask(thread threadSnapshot, text string, otid int64) *socket.SendMessageTask {
+	task := &socket.SendMessageTask{
+		ThreadId:         thread.lightspeedID,
+		Otid:             otid,
+		Source:           table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX,
+		SendType:         table.TEXT,
+		SyncGroup:        int64(syncGroupFor(thread.threadType)),
+		Text:             text,
+	}
+	if thread.folder == "pending" {
+		task.Source = table.MESSENGER_INBOX_PENDING_REQUESTS
+	}
+	return task
+}
+
 func (a *app) send(ctx context.Context, threadID int64, text string) error {
 	thread, ok := a.cache.thread(threadID)
 	if !ok {
@@ -443,18 +501,7 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 		return errors.New(safeNetworkError(err, "Messenger is not ready to send; delivery is unconfirmed, so check the conversation before retrying"))
 	}
 	otid := methods.GenerateEpochID()
-	task := &socket.SendMessageTask{
-		ThreadId:         thread.lightspeedID,
-		Otid:             otid,
-		Source:           table.MESSENGER_INBOX_IN_THREAD,
-		InitiatingSource: table.FACEBOOK_INBOX,
-		SendType:         table.TEXT,
-		SyncGroup:        int64(syncGroupFor(thread.threadType)),
-		Text:             text,
-	}
-	if thread.folder == "pending" {
-		task.Source = table.MESSENGER_INBOX_PENDING_REQUESTS
-	}
+	task := regularSendTask(thread, text, otid)
 	tbl, err := client.ExecuteTasks(ctx, task)
 	if err != nil {
 		return errors.New(safeNetworkError(err, "Messenger send failed and delivery is unconfirmed; check the conversation before retrying"))

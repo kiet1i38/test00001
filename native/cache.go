@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -17,6 +18,9 @@ const (
 	maxCachedConversations        = 500
 	maxCachedAttachments          = 256
 	maxCachedParticipantNicknames = 1024
+	maxReplyPreviewRunes          = 120
+	unsentMessageText             = "Message unsent"
+	unavailableMessageText        = "Unavailable message"
 )
 
 type cachedThread struct {
@@ -32,6 +36,11 @@ type cachedThread struct {
 	groupHint     bool
 }
 
+type cachedReaction struct {
+	emoji     string
+	timestamp int64
+}
+
 type cachedMessage struct {
 	id            string
 	offlineID     string
@@ -45,6 +54,51 @@ type cachedMessage struct {
 	fromMe        bool
 	local         bool
 	attachmentIDs []string
+	replyTo       string
+	reactions     map[int64]cachedReaction
+	unsent        bool
+}
+
+func cloneCachedReactions(reactions map[int64]cachedReaction) map[int64]cachedReaction {
+	if reactions == nil {
+		return nil
+	}
+	cloned := make(map[int64]cachedReaction, len(reactions))
+	for senderID, reaction := range reactions {
+		cloned[senderID] = reaction
+	}
+	return cloned
+}
+
+func cloneCachedMessage(msg cachedMessage) cachedMessage {
+	msg.attachmentIDs = append([]string(nil), msg.attachmentIDs...)
+	if msg.attachmentIDs != nil && len(msg.attachmentIDs) == 0 {
+		msg.attachmentIDs = make([]string, 0)
+	}
+	msg.reactions = cloneCachedReactions(msg.reactions)
+	if msg.reactions != nil && len(msg.reactions) == 0 {
+		msg.reactions = make(map[int64]cachedReaction)
+	}
+	return msg
+}
+
+func cachedReactionsEqual(a, b map[int64]cachedReaction) bool {
+	if len(a) != len(b) || (a == nil) != (b == nil) {
+		return false
+	}
+	for senderID, reaction := range a {
+		if other, ok := b[senderID]; !ok || other != reaction {
+			return false
+		}
+	}
+	return true
+}
+
+type messageActionTarget struct {
+	messageID string
+	senderID  int64
+	fromMe    bool
+	selfID    int64
 }
 
 type cachedRegularAttachmentKey struct {
@@ -331,7 +385,7 @@ func (c *messageCache) ingest(tbl *table.LSTable) {
 	}
 	for _, edit := range tbl.LSEditMessage {
 		if threadID, ok := c.messageThreads[edit.MessageID]; ok {
-			if msg := c.messagesByThread[threadID][edit.MessageID]; msg != nil {
+			if msg := c.messagesByThread[threadID][edit.MessageID]; msg != nil && !msg.unsent {
 				msg.text = edit.Text
 			}
 		}
@@ -639,6 +693,10 @@ func (c *messageCache) migrateEncryptedAttachmentsLocked(oldID, newID int64) {
 }
 
 func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text string, timestamp int64, media ...*mediaRef) {
+	c.putEncryptedMessageWithReply(threadID, senderID, id, text, timestamp, "", media...)
+}
+
+func (c *messageCache) putEncryptedMessageWithReply(threadID, senderID int64, id, text string, timestamp int64, replyTo string, media ...*mediaRef) {
 	if threadID <= 0 || text == "" {
 		return
 	}
@@ -655,6 +713,15 @@ func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text st
 	if thread := c.threads[threadID]; thread != nil && !thread.encrypted {
 		c.mu.Unlock()
 		return
+	}
+	if existing := c.messagesByThread[threadID][id]; existing != nil && existing.unsent {
+		if existing.senderID == senderID {
+			c.mu.Unlock()
+			return
+		}
+		// A revoke that arrived before its target is provisional until the
+		// original author is known. A different author proves it was forged.
+		c.removeMessageLocked(threadID, id)
 	}
 	if timestamp <= 0 {
 		timestamp = c.now().UnixMilli()
@@ -675,6 +742,9 @@ func (c *messageCache) putEncryptedMessage(threadID, senderID int64, id, text st
 	rekeyed := fromMe && c.rekeyLocalEncryptedLocked(threadID, id, text, timestamp)
 	if !rekeyed {
 		c.putMessageLocked(threadID, id, "", senderID, text, timestamp, timestamp, 0, fromMe, false, true, false)
+	}
+	if stored := c.messagesByThread[threadID][id]; stored != nil && replyTo != "" {
+		stored.replyTo = replyTo
 	}
 	if hasAttachment {
 		c.putEncryptedAttachmentLocked(threadID, id, attachment)
@@ -739,6 +809,13 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 	if thread := c.threads[threadID]; thread == nil && !allowUnknownThread {
 		return
 	}
+	if c.messagesByThread[threadID] == nil {
+		c.messagesByThread[threadID] = make(map[string]*cachedMessage)
+	}
+	previous := c.messagesByThread[threadID][id]
+	if previous != nil && previous.unsent {
+		return
+	}
 	if timestamp <= 0 {
 		timestamp = c.now().UnixMilli()
 	}
@@ -751,16 +828,15 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 		timestamp: timestamp, primary: primary, secondary: secondary, sequence: c.sequence,
 		fromMe: fromMe, local: local,
 	}
-	if c.messagesByThread[threadID] == nil {
-		c.messagesByThread[threadID] = make(map[string]*cachedMessage)
-	}
-	if previous := c.messagesByThread[threadID][id]; previous != nil {
+	if previous != nil {
 		msg.sequence = previous.sequence
 		if msg.offlineID == "" {
 			msg.offlineID = previous.offlineID
 		}
 		msg.local = previous.local || local
 		msg.attachmentIDs = append([]string(nil), previous.attachmentIDs...)
+		msg.replyTo = previous.replyTo
+		msg.reactions = cloneCachedReactions(previous.reactions)
 	}
 	c.messagesByThread[threadID][id] = msg
 	c.messageThreads[id] = threadID
@@ -875,6 +951,10 @@ func (c *messageCache) regularAttachment(threadID int64, attachmentID string) (r
 }
 
 func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, timestamp int64, local bool) {
+	c.addOutgoingWithReply(threadID, id, offlineID, text, timestamp, local, "")
+}
+
+func (c *messageCache) addOutgoingWithReply(threadID int64, id, offlineID, text string, timestamp int64, local bool, replyTo string) {
 	c.mu.Lock()
 	thread := c.threads[threadID]
 	if thread == nil {
@@ -882,6 +962,9 @@ func (c *messageCache) addOutgoing(threadID int64, id, offlineID, text string, t
 		return
 	}
 	c.putMessageLocked(threadID, id, offlineID, c.selfID, text, timestamp, timestamp, 0, true, local, false, false)
+	if stored := c.messagesByThread[threadID][id]; stored != nil && replyTo != "" {
+		stored.replyTo = replyTo
+	}
 	if thread.snippet == "" || timestamp >= thread.activity {
 		thread.snippet = text
 		thread.snippetSender = c.selfID
@@ -946,6 +1029,145 @@ func (c *messageCache) removeMessageLocked(threadID int64, id string) {
 		if ref, ok := c.offlineMessages[msg.offlineID]; ok && ref.threadID == threadID && ref.id == id {
 			delete(c.offlineMessages, msg.offlineID)
 		}
+	}
+}
+
+func (c *messageCache) removeMessage(threadID int64, id string) {
+	c.mu.Lock()
+	c.removeMessageLocked(threadID, id)
+	c.mu.Unlock()
+	c.flush()
+}
+
+func (c *messageCache) actionTarget(threadID int64, messageID string) (messageActionTarget, error) {
+	if threadID <= 0 || messageID == "" {
+		return messageActionTarget{}, errors.New("message action target: a conversation and message ID are required")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	msg := c.messagesByThread[threadID][messageID]
+	if msg == nil {
+		return messageActionTarget{}, errors.New("message action target: unknown message in this conversation")
+	}
+	if msg.unsent {
+		return messageActionTarget{}, errors.New("message action target: message is unsent and not actionable")
+	}
+	if msg.local {
+		return messageActionTarget{}, errors.New("message action target: message is not confirmed yet")
+	}
+	fromMe := msg.fromMe || (c.selfID != 0 && msg.senderID == c.selfID)
+	return messageActionTarget{
+		messageID: msg.id,
+		senderID:  msg.senderID,
+		fromMe:    fromMe,
+		selfID:    c.selfID,
+	}, nil
+}
+
+func (c *messageCache) applyEncryptedReaction(threadID, senderID int64, targetID, emoji string, timestamp int64) bool {
+	return c.applyReaction(threadID, senderID, targetID, emoji, timestamp, true)
+}
+
+func (c *messageCache) applyRegularReaction(threadID, senderID int64, targetID, emoji string, timestamp int64) bool {
+	return c.applyReaction(threadID, senderID, targetID, emoji, timestamp, false)
+}
+
+func (c *messageCache) applyReaction(threadID, senderID int64, targetID, emoji string, timestamp int64, encryptedOnly bool) bool {
+	if threadID <= 0 || senderID <= 0 || targetID == "" || validateEncryptedReactionEmoji(emoji) != nil {
+		return false
+	}
+	c.mu.Lock()
+	thread := c.threads[threadID]
+	if thread == nil || (encryptedOnly && !thread.encrypted) {
+		c.mu.Unlock()
+		return false
+	}
+	msg := c.messagesByThread[threadID][targetID]
+	if msg == nil || msg.unsent {
+		c.mu.Unlock()
+		return false
+	}
+	if timestamp <= 0 {
+		timestamp = c.now().UnixMilli()
+	}
+	previous, exists := msg.reactions[senderID]
+	if exists && timestamp < previous.timestamp {
+		c.mu.Unlock()
+		return false
+	}
+	if msg.reactions == nil {
+		msg.reactions = make(map[int64]cachedReaction)
+	}
+	if emoji == "" {
+		delete(msg.reactions, senderID)
+	} else {
+		msg.reactions[senderID] = cachedReaction{emoji: emoji, timestamp: timestamp}
+	}
+	c.mu.Unlock()
+	c.flush()
+	return true
+}
+
+func (c *messageCache) applyEncryptedRevoke(threadID, authorID int64, targetID string, timestamp int64) bool {
+	if threadID <= 0 || authorID <= 0 || targetID == "" {
+		return false
+	}
+	c.mu.Lock()
+	thread := c.threads[threadID]
+	if thread == nil || !thread.encrypted {
+		c.mu.Unlock()
+		return false
+	}
+	msg := c.messagesByThread[threadID][targetID]
+	if msg != nil && (msg.unsent || msg.senderID != authorID) {
+		c.mu.Unlock()
+		return false
+	}
+	c.unsentMessageLocked(threadID, authorID, targetID, timestamp)
+	c.mu.Unlock()
+	c.flush()
+	return true
+}
+
+func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID string, timestamp int64) {
+	messages := c.messagesByThread[threadID]
+	msg := messages[targetID]
+	created := msg == nil
+	if created {
+		fromMe := c.selfID != 0 && authorID == c.selfID
+		c.putMessageLocked(threadID, targetID, "", authorID, "", timestamp, timestamp, 0, fromMe, false, false, true)
+		msg = messages[targetID]
+		if msg == nil {
+			return
+		}
+	}
+	oldText := msg.text
+	c.deleteEncryptedAttachmentLocked(encryptedAttachmentKey{threadID: threadID, messageID: targetID})
+	for _, attachmentID := range msg.attachmentIDs {
+		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
+	}
+	msg.attachmentIDs = nil
+	if msg.offlineID != "" {
+		if ref, ok := c.offlineMessages[msg.offlineID]; ok && ref.threadID == threadID && ref.id == targetID {
+			delete(c.offlineMessages, msg.offlineID)
+		}
+	}
+	msg.offlineID = ""
+	msg.text = ""
+	msg.replyTo = ""
+	msg.reactions = nil
+	msg.unsent = true
+	msg.local = false
+	if thread := c.threads[threadID]; thread != nil && ((created && thread.snippet == "") ||
+		(!created && thread.snippet == oldText && thread.snippetSender == msg.senderID)) {
+		thread.snippet = unsentMessageText
+		thread.snippetSender = msg.senderID
+		if msg.timestamp > thread.activity {
+			thread.activity = msg.timestamp
+		}
+	}
+	if created {
+		c.boundMessagesLocked(threadID)
 	}
 }
 
@@ -1147,6 +1369,68 @@ func (c *messageCache) messages(id int64) []message {
 	return c.messagesWithAttachmentChecker(id, nil)
 }
 
+func truncateReplyPreview(text string) string {
+	runes := []rune(text)
+	if len(runes) > maxReplyPreviewRunes {
+		return string(runes[:maxReplyPreviewRunes])
+	}
+	return text
+}
+
+func (c *messageCache) replyPreviewLocked(threadID int64, msg *cachedMessage) *messageReplyTo {
+	if msg.replyTo == "" {
+		return nil
+	}
+	target := c.messagesByThread[threadID][msg.replyTo]
+	if target == nil {
+		return &messageReplyTo{Sender: "Unknown", Text: unavailableMessageText}
+	}
+	fromMe := target.fromMe || (c.selfID != 0 && target.senderID == c.selfID)
+	text := target.text
+	switch {
+	case target.unsent:
+		text = unsentMessageText
+	case text == "" && len(target.attachmentIDs) > 0:
+		text = "Shared an attachment"
+	case text == "":
+		text = unavailableMessageText
+	}
+	return &messageReplyTo{
+		Sender: c.senderNameInThreadLocked(threadID, target.senderID, fromMe),
+		Text:   truncateReplyPreview(text),
+	}
+}
+
+func (c *messageCache) reactionsLocked(msg *cachedMessage) *[]messageReaction {
+	if len(msg.reactions) == 0 {
+		return nil
+	}
+	byEmoji := make(map[string]*messageReaction)
+	for senderID, reaction := range msg.reactions {
+		if reaction.emoji == "" {
+			continue
+		}
+		aggregate := byEmoji[reaction.emoji]
+		if aggregate == nil {
+			aggregate = &messageReaction{Emoji: reaction.emoji}
+			byEmoji[reaction.emoji] = aggregate
+		}
+		aggregate.Count++
+		if c.selfID != 0 && senderID == c.selfID {
+			aggregate.Mine = true
+		}
+	}
+	if len(byEmoji) == 0 {
+		return nil
+	}
+	ordered := make([]messageReaction, 0, len(byEmoji))
+	for _, reaction := range byEmoji {
+		ordered = append(ordered, *reaction)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Emoji < ordered[j].Emoji })
+	return &ordered
+}
+
 func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment func(string) bool) []message {
 	type pendingMessage struct {
 		item      message
@@ -1157,30 +1441,39 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 	ordered := c.sortedMessagesLocked(id)
 	pending := make([]pendingMessage, 0, len(ordered))
 	for _, msg := range ordered {
-		sender := c.senderNameInThreadLocked(id, msg.senderID, msg.fromMe)
+		fromMe := msg.fromMe || (c.selfID != 0 && msg.senderID == c.selfID)
+		base := message{
+			Sender: c.senderNameInThreadLocked(id, msg.senderID, fromMe),
+			Text:   msg.text,
+			ID:     msg.id,
+			FromMe: fromMe,
+			Unsent: msg.unsent,
+		}
+		if msg.unsent {
+			base.Text = unsentMessageText
+			pending = append(pending, pendingMessage{item: base})
+			continue
+		}
+		base.ReplyTo = c.replyPreviewLocked(id, msg)
+		base.Reactions = c.reactionsLocked(msg)
 		emittedAttachment := false
 		for _, attachmentID := range msg.attachmentIDs {
 			attachment, ok := c.attachmentsByID[cachedRegularAttachmentKey{threadID: id, attachmentID: attachmentID}]
 			if !ok {
 				continue
 			}
-			pending = append(pending, pendingMessage{
-				item: message{
-					Sender: sender, Text: regularAttachmentMessageText(msg.text, attachment), AttachmentID: attachmentID,
-				},
-				messageID: msg.id,
-			})
+			item := base
+			item.Text = regularAttachmentMessageText(msg.text, attachment)
+			item.AttachmentID = attachmentID
+			pending = append(pending, pendingMessage{item: item, messageID: msg.id})
 			emittedAttachment = true
 		}
 		if !emittedAttachment {
-			text := msg.text
-			if text == "" && len(msg.attachmentIDs) > 0 {
-				text = "Shared an attachment"
+			if base.Text == "" && len(msg.attachmentIDs) > 0 {
+				base.Text = "Shared an attachment"
 			}
-			if text != "" || len(msg.attachmentIDs) == 0 {
-				pending = append(pending, pendingMessage{
-					item: message{Sender: sender, Text: text}, messageID: msg.id,
-				})
+			if base.Text != "" || len(msg.attachmentIDs) == 0 {
+				pending = append(pending, pendingMessage{item: base, messageID: msg.id})
 			}
 		}
 	}
@@ -1189,7 +1482,7 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 	items := make([]message, 0, len(pending))
 	for _, pending := range pending {
 		item := pending.item
-		if hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
+		if !item.Unsent && hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
 			item.AttachmentID = pending.messageID
 		}
 		items = append(items, item)

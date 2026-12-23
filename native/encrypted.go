@@ -39,6 +39,7 @@ type encryptedClient struct {
 	deviceStore        *sqlstore.Container
 	onMessage          func(threadID, senderID int64, messageID, text string, timestampMS int64)
 	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef)
+	onEvent            encryptedEventHandler
 	cancel             context.CancelFunc
 	runCtx             context.Context
 
@@ -72,6 +73,7 @@ func openEncryptedWithMedia(
 	userID int64,
 	onMessage func(threadID, senderID int64, messageID, text string, timestampMS int64),
 	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef),
+	handlers ...encryptedEventHandler,
 ) (result *encryptedClient, retErr error) {
 	if ctx == nil {
 		return nil, errors.New("open encrypted client with nil context")
@@ -82,7 +84,14 @@ func openEncryptedWithMedia(
 	if userID <= 0 {
 		return nil, errors.New("invalid encrypted account ID")
 	}
-	if onMessage == nil && onMessageWithMedia == nil {
+	if len(handlers) > 1 {
+		return nil, errors.New("open encrypted client with multiple event callbacks")
+	}
+	var onEvent encryptedEventHandler
+	if len(handlers) == 1 {
+		onEvent = handlers[0]
+	}
+	if onMessage == nil && onMessageWithMedia == nil && onEvent == nil {
 		return nil, errors.New("open encrypted client with nil message callback")
 	}
 	if err := ctx.Err(); err != nil {
@@ -139,6 +148,7 @@ func openEncryptedWithMedia(
 		deviceStore:        deviceStore,
 		onMessage:          onMessage,
 		onMessageWithMedia: onMessageWithMedia,
+		onEvent:            onEvent,
 		cancel:             cancel,
 		runCtx:             runCtx,
 		threads:            make(map[int64]waTypes.JID),
@@ -424,6 +434,22 @@ func (ec *encryptedClient) HasAttachment(threadID int64, messageID string) bool 
 	return ok
 }
 
+func (ec *encryptedClient) ForgetAttachment(threadID int64, messageID string) {
+	if ec == nil || threadID <= 0 || messageID == "" {
+		return
+	}
+	key := encryptedAttachmentKey{threadID: threadID, messageID: messageID}
+	ec.attachmentsMu.Lock()
+	defer ec.attachmentsMu.Unlock()
+	delete(ec.attachments, key)
+	for i := 0; i < len(ec.attachmentOrder); i++ {
+		if ec.attachmentOrder[i] == key {
+			ec.attachmentOrder = append(ec.attachmentOrder[:i], ec.attachmentOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
 func (ec *encryptedClient) DownloadAttachment(ctx context.Context, threadID int64, messageID string) ([]byte, error) {
 	if ec == nil {
 		return nil, errors.New("download attachment on nil encrypted client")
@@ -530,7 +556,14 @@ func (ec *encryptedClient) handleEvent(rawEvent any) {
 		return
 	}
 	converted, media, err := ec.acceptEvent(evt)
-	if err != nil || ec.isClosed() || (ec.onMessage == nil && ec.onMessageWithMedia == nil) {
+	if err != nil || ec.isClosed() {
+		return
+	}
+	if ec.onEvent != nil {
+		ec.onEvent(converted, media)
+		return
+	}
+	if converted.kind != encryptedIncomingText || (ec.onMessage == nil && ec.onMessageWithMedia == nil) {
 		return
 	}
 	if ec.onMessageWithMedia != nil {
