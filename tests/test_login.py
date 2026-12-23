@@ -203,6 +203,34 @@ def test_collector_uses_headed_fresh_context_and_closes_before_return(
     assert "secret-xs" not in stdout.getvalue()
 
 
+def test_collector_accepts_web_facebook_regional_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser, _, context = make_browser("https://web.facebook.com/")
+    patch_playwright(monkeypatch, browser)
+    clock = FakeClock()
+    stdout = io.StringIO()
+
+    with redirect_stdout(stdout):
+        result = login.collect_session_cookies(clock=clock, sleep=clock.sleep)
+
+    assert result == VALID_COOKIES
+    assert context.cookie_calls == 1
+    assert browser.closed
+    assert "https://web.facebook.com/" in stdout.getvalue()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://web.facebook.com.evil.test/",
+        "https://web.facebook.com@evil.test/",
+    ],
+)
+def test_facebook_home_rejects_lookalike_hostnames(url: str) -> None:
+    assert not login._is_facebook_home(url)
+
+
 def test_cookie_filter_rejects_lookalike_domains_and_non_root_paths() -> None:
     cookies = [
         driver_cookie("c_user", "12345", domain=".facebook.com.evil.test"),

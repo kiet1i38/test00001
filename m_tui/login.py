@@ -87,7 +87,7 @@ def _is_facebook_home(url: str) -> bool:
         return False
     return (
         parts.scheme == "https"
-        and parts.hostname in {"facebook.com", "www.facebook.com"}
+        and parts.hostname in {"facebook.com", "www.facebook.com", "web.facebook.com"}
         and parts.path in {"", "/", "/home.php"}
         and port in {None, 443}
     )
@@ -216,8 +216,9 @@ def collect_session_cookies(
                 print(
                     "Sign in only to your own personal Facebook account in the "
                     "Chromium window, including any MFA or checkpoint. When "
-                    "finished, leave the logged-in https://www.facebook.com/ "
-                    "home page open for detection.\n"
+                    "finished, leave the logged-in Facebook home page open for "
+                    "detection (https://www.facebook.com/ or "
+                    "https://web.facebook.com/).\n"
                     "m-tui does not read or enter your password. Closing the "
                     "window cancels login."
                 )
