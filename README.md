@@ -1,0 +1,95 @@
+# m-tui
+
+A Textual terminal UI for Facebook Messenger with a native Go protocol helper. It does not scrape the DOM. Chromium is used only for the explicit interactive sign-in flow.
+
+## Build
+
+Requirements: `uv`, Python 3.11 or newer, Go 1.27.5, and a cgo C compiler.
+
+```sh
+uv sync
+go build -o bin/m-tui-protocol ./native
+uv run m-tui --demo
+```
+
+The demo is offline and uses seeded conversations. Live use requires the native binary built above.
+
+## Messenger setup
+
+### Personal Facebook login (one time)
+
+Install Chromium and perform the one-time visible login:
+
+```sh
+uv run playwright install --no-shell chromium
+uv run m-tui login
+```
+
+The login command opens a **visible** Chromium window so you can sign in to your own personal Facebook account and complete any verification. Chromium is used only for this explicit sign-in step, not for normal startup, message retrieval, or DOM scraping. m-tui does not read or enter your password. A regional sign-in may redirect to `https://web.facebook.com/`; leave that logged-in home page open for detection. After detection, Chromium closes and the terminal asks for explicit confirmation before saving the fresh session or replacing existing credentials. Declining makes no changes.
+
+After login succeeds, start the client directly each time:
+
+```sh
+uv run m-tui
+```
+
+The session cookies are saved locally as `${XDG_CONFIG_HOME:-~/.config}/m-tui/cookies.json` (directory `0700`, file `0600`) and reused on later runs. Quitting `m-tui` does not log out or remove the session. Meta can revoke or expire it; if that happens, repeat the login command. Keep this file private and never commit it.
+
+Public Page OAuth does not provide access to a personal Messenger inbox; a Page token is not a substitute for personal Facebook login.
+
+### Optional manual credentials
+
+Instead of browser login, you can manually provide your **own** `facebook.com` cookies:
+
+```sh
+uv run python -m m_tui.setup
+```
+
+The setup command uses a hidden terminal prompt for a cookie header or JSON object and accepts no credential arguments. It requires a digit-only `c_user` identifying a positive signed 64-bit user ID, plus non-blank `xs` and `datr` values. All cookie names and values must be non-empty strings. Matching the native Go validator, names reject `=`, `;`, `,`, spaces, tabs, and CR/LF; values reject `;`, CR/LF, and NUL. The default hidden prompt requires an interactive TTY and refuses non-TTY input instead of using getpass's echoing fallback. The command asks before replacing existing credentials.
+
+Cookies are private credentials. They are saved atomically as `${XDG_CONFIG_HOME:-~/.config}/m-tui/cookies.json`, with the `m-tui` directory set to `0700` and the file to `0600`. Never commit or share this file.
+
+## Controls
+
+Available keys:
+
+| Key | Action |
+| --- | --- |
+| `/` | Search |
+| Enter | Open a search result or send the composed message |
+| Esc | Go back |
+| Ctrl+r | Refresh |
+| Ctrl+q | Quit |
+| F2 | Open the emoji picker and insert an emoji at the cursor |
+| F3 | Choose a JPEG or PNG image to send |
+| F4 | Choose a document or other file to send |
+| F5 | Save an attachment to a new local path |
+
+Text messages support Unicode, including emoji. Image attachments must be JPEG or PNG; file attachments can be documents. Attachments are limited to 16 MiB per file.
+
+## Protocol, storage, and limitations
+
+The native helper uses `go.mau.fi/mautrix-meta` `v0.2612.0`: `messagix` `LoadMessagesPage` bootstraps the session, then LightSpeed sockets and whatsmeow handle encrypted chats.
+
+Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`; its directory is set to `0700` and the database to `0600`. Treat session, cookie, and encrypted device files as private credentials, and never commit or share them.
+
+History is limited to what sync returns, followed by live events; it is not a complete message archive. Encrypted history may be incomplete when older messages are not returned by sync or the encrypted transport is unavailable. This is unofficial software and may break or carry account and terms-of-service risk. Live behavior is unverified.
+
+## Testing
+
+Run the offline checks from the project root:
+
+```sh
+uv run python -m pytest
+go test ./...
+uv run m-tui --demo
+```
+
+For an opt-in check against one exact encrypted test conversation, replace the generic placeholders below with its numeric thread ID and exact NFC-normalized title:
+
+```sh
+uv run python tools/live_check.py --thread '<digits>' --expect-title '<exact-title>'
+uv run python tools/live_check.py --thread '<digits>' --expect-title '<exact-title>' --send
+```
+
+The default is a dry-run: it performs only the conversation lookup and sends nothing. `--send` explicitly sends two short text messages (a greeting and an emoji), a generated PNG, and a generated text document after the exact encrypted-thread match; temporary fixtures are removed afterward. The tool prints no conversation data and does not retry failed sends automatically. Use only a test conversation: `--send` delivers real content.

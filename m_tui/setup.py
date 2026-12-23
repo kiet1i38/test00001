@@ -29,22 +29,45 @@ def _validate_cookies(cookies: Mapping[str, str]) -> dict[str, str]:
 
     validated: dict[str, str] = {}
     for name, value in cookies.items():
-        if not isinstance(name, str) or not name or not isinstance(value, str):
-            raise ValueError("cookies must be an object of string names and values")
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(value, str)
+            or not value
+        ):
+            raise ValueError(
+                "cookies must be an object of non-empty string names and values"
+            )
+        if any(character in name for character in "=;,\r\n\t "):
+            raise ValueError("cookies contain an invalid cookie name")
+        if any(character in value for character in ";\r\n\x00"):
+            raise ValueError("cookies contain an invalid cookie value")
         validated[name] = value
 
-    c_user = validated.get("c_user")
-    if c_user is None or re.fullmatch(r"[0-9]+", c_user) is None:
-        raise ValueError("c_user is required and must contain only digits")
+    for name in ("c_user", "xs", "datr"):
+        value = validated.get(name)
+        if value is None or not value.strip():
+            raise ValueError(f"{name} is required and must not be empty")
 
-    xs = validated.get("xs")
-    if xs is None or not xs.strip():
-        raise ValueError("xs is required and must not be empty")
+    c_user = validated["c_user"]
+    if re.fullmatch(r"[0-9]+", c_user) is None:
+        raise ValueError("c_user must contain only digits and identify a positive user ID")
+    try:
+        user_id = int(c_user, 10)
+    except ValueError:
+        raise ValueError(
+            "c_user must contain only digits and identify a positive user ID"
+        ) from None
+    if not 0 < user_id <= (1 << 63) - 1:
+        raise ValueError("c_user must contain only digits and identify a positive user ID")
 
     return validated
 
 
 def _parse_header(text: str) -> dict[str, str]:
+    if any(character in text for character in "\r\n\x00"):
+        raise ValueError("invalid cookie header")
+    text = text.strip()
     if text.lower().startswith("cookie:"):
         text = text.split(":", 1)[1].strip()
 
@@ -81,7 +104,7 @@ def parse_cookies(raw: str) -> dict[str, str]:
             raise ValueError("cookies must be a JSON object of string names and values")
         return _validate_cookies(decoded)
 
-    return _validate_cookies(_parse_header(text))
+    return _validate_cookies(_parse_header(raw))
 
 
 def save_cookies(
@@ -127,6 +150,14 @@ def save_cookies(
         raise
 
 
+def _has_real_tty() -> bool:
+    """Return whether default hidden input has a terminal to control."""
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def main(
     *,
     prompt: Prompt | None = None,
@@ -148,6 +179,13 @@ def main(
                 print("No changes made.")
                 return 0
 
+        if prompt is None and not _has_real_tty():
+            print(
+                "Setup error: hidden cookie entry requires an interactive TTY; "
+                "no changes were made.",
+                file=sys.stderr,
+            )
+            return 1
         raw = hidden_prompt(
             "Paste your own facebook.com cookie header or JSON object (hidden): "
         )
