@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+
+import pytest
+from rich.text import Text
+from textual.widgets import Input, Label, ListView, Static
+
+from m_tui.app import ConversationItem, ConversationLog, MessengerApp
+from m_tui.models import Conversation, Message
+
+
+class FakeBackend:
+    def __init__(self) -> None:
+        self.conversation_data = [
+            Conversation("alpha", "Alpha", "First conversation"),
+            Conversation(
+                "beta",
+                "[red]Beta[/red]",
+                "literal [blue]preview[/blue]",
+            ),
+        ]
+        self.message_data = {
+            "alpha": [Message("Alice", "alpha message")],
+            "beta": [Message("Bob", "hello [bold]world[/bold]")],
+        }
+        self.calls: list[str] = []
+        self.message_calls: list[str] = []
+        self.conversation_calls = 0
+        self.start_calls = 0
+        self.close_calls = 0
+        self.sent: list[tuple[str, str]] = []
+        self.active = 0
+        self.max_active = 0
+        self.fail_send = False
+        self.block_next_messages = False
+        self.message_started = asyncio.Event()
+        self.message_release = asyncio.Event()
+        self.send_started = asyncio.Event()
+        self.send_release = asyncio.Event()
+        self.send_release.set()
+
+    @asynccontextmanager
+    async def _tracked(self, name: str) -> AsyncIterator[None]:
+        self.calls.append(name)
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            yield
+        finally:
+            self.active -= 1
+
+    async def start(self) -> None:
+        async with self._tracked("start"):
+            self.start_calls += 1
+            await asyncio.sleep(0)
+
+    async def conversations(self) -> list[Conversation]:
+        async with self._tracked("conversations"):
+            self.conversation_calls += 1
+            await asyncio.sleep(0)
+            return [
+                Conversation(item.id, item.title, item.preview)
+                for item in self.conversation_data
+            ]
+
+    async def messages(self, thread_id: str) -> list[Message]:
+        async with self._tracked("messages"):
+            self.message_calls.append(thread_id)
+            await asyncio.sleep(0)
+            if self.block_next_messages:
+                self.block_next_messages = False
+                self.message_started.set()
+                await self.message_release.wait()
+            return list(self.message_data.get(thread_id, []))
+
+    async def send(self, thread_id: str, text: str) -> None:
+        async with self._tracked("send"):
+            self.send_started.set()
+            await self.send_release.wait()
+            if self.fail_send:
+                raise RuntimeError("offline [red]not markup[/red]")
+            self.sent.append((thread_id, text))
+            self.message_data.setdefault(thread_id, []).append(Message("You", text))
+            for conversation in self.conversation_data:
+                if conversation.id == thread_id:
+                    conversation.preview = text
+
+    async def close(self) -> None:
+        async with self._tracked("close"):
+            self.close_calls += 1
+            await asyncio.sleep(0)
+
+
+def make_app(backend: FakeBackend, *, refresh: float = 60.0) -> MessengerApp:
+    app = MessengerApp(backend)
+    app.AUTO_REFRESH_SECONDS = refresh
+    return app
+
+
+async def settle(pilot, count: int = 3) -> None:
+    for _ in range(count):
+        await pilot.pause()
+
+
+async def wait_until(pilot, predicate, timeout: float = 2.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await pilot.pause()
+            await asyncio.sleep(0.005)
+
+
+def static_text(widget: Static | Label) -> str:
+    content = widget.content
+    return content.plain if isinstance(content, Text) else str(content)
+
+
+def log_text(app: MessengerApp) -> str:
+    log = app.query_one("#conversation", ConversationLog)
+    return "\n".join(line.text for line in log.lines)
+
+
+@pytest.mark.asyncio
+async def test_explicit_open_search_and_literal_rendering() -> None:
+    backend = FakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        assert backend.start_calls == 1
+        assert backend.message_calls == []
+        assert len(app.query(ConversationItem)) == 2
+        assert app.query_one("#composer", Input).disabled
+
+        await pilot.press("/")
+        await settle(pilot)
+        assert app.focused is app.query_one("#search", Input)
+        await pilot.press("r", "e", "d")
+        await settle(pilot)
+        assert len(app.query(ConversationItem)) == 1
+        assert backend.message_calls == []
+
+        item = app.query(ConversationItem).first()
+        assert static_text(item.query(Label).first()) == "[red]Beta[/red]"
+        await pilot.press("enter")
+        await settle(pilot)
+        assert backend.message_calls == ["beta"]
+        assert app._selected_id == "beta"
+        assert not app.query_one("#composer", Input).disabled
+        assert "hello [bold]world[/bold]" in log_text(app)
+
+    assert backend.close_calls == 1
+    assert app.close_error is None
+
+
+@pytest.mark.asyncio
+async def test_failed_send_keeps_draft_and_retry_sends_literally() -> None:
+    backend = FakeBackend()
+    backend.fail_send = True
+    app = make_app(backend)
+    draft = "hello [red]literal[/red]"
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        composer = app.query_one("#composer", Input)
+        composer.value = draft
+        await settle(pilot)
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: "Draft kept" in static_text(app.query_one("#status", Static)))
+
+        assert backend.sent == []
+        assert composer.value == draft
+        assert not composer.disabled
+        status = static_text(app.query_one("#status", Static))
+        assert "offline [red]not markup[/red]" in status
+        assert "retry" in status
+
+        backend.fail_send = False
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: bool(backend.sent) and not composer.disabled)
+        await settle(pilot)
+        assert backend.sent == [("alpha", draft)]
+        assert composer.value == ""
+        assert backend.message_data["alpha"][-1] == Message("You", draft)
+        assert draft in log_text(app)
+        assert backend.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_and_escape_preserve_per_conversation_drafts() -> None:
+    backend = FakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+r")
+        await settle(pilot)
+        assert backend.conversation_calls >= 2
+        assert backend.message_calls == []
+
+        await pilot.press("enter")
+        await settle(pilot)
+        composer = app.query_one("#composer", Input)
+        composer.value = "unsent alpha draft"
+        await settle(pilot)
+        await pilot.press("ctrl+r")
+        await settle(pilot)
+        assert composer.value == "unsent alpha draft"
+        assert backend.message_calls.count("alpha") >= 2
+
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app._selected_id is None
+        assert composer.disabled
+        assert app.focused is app.query_one("#inbox", ListView)
+
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app._selected_id == "alpha"
+        assert composer.value == "unsent alpha draft"
+
+
+@pytest.mark.asyncio
+async def test_automatic_refresh_does_not_open_a_chat() -> None:
+    backend = FakeBackend()
+    app = make_app(backend, refresh=0.03)
+
+    async with app.run_test(size=(90, 26)) as pilot:
+        await settle(pilot)
+        await wait_until(pilot, lambda: backend.conversation_calls >= 2)
+        assert backend.message_calls == []
+        assert app._selected_id is None
+
+
+@pytest.mark.asyncio
+async def test_narrow_layout_switches_between_inbox_and_chat() -> None:
+    backend = FakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(48, 24)) as pilot:
+        await settle(pilot)
+        inbox_pane = app.query_one("#inbox-pane")
+        chat_pane = app.query_one("#chat-pane")
+        assert app.screen.has_class("narrow")
+        assert not app.screen.has_class("chat-open")
+        assert chat_pane.styles.display == "none"
+
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.screen.has_class("chat-open")
+        assert inbox_pane.styles.display == "none"
+        assert chat_pane.styles.display == "block"
+
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not app.screen.has_class("chat-open")
+        assert inbox_pane.styles.display != "none"
+        assert chat_pane.styles.display == "none"
+
+
+@pytest.mark.asyncio
+async def test_stale_message_response_cannot_replace_new_chat() -> None:
+    backend = FakeBackend()
+    backend.block_next_messages = True
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        alpha_task = asyncio.create_task(app._open_conversation("alpha"))
+        await asyncio.wait_for(backend.message_started.wait(), timeout=1)
+        beta_task = asyncio.create_task(app._open_conversation("beta"))
+        await settle(pilot)
+        backend.message_release.set()
+        await asyncio.wait_for(asyncio.gather(alpha_task, beta_task), timeout=2)
+        await settle(pilot)
+
+        assert backend.message_calls == ["alpha", "beta"]
+        assert app._selected_id == "beta"
+        assert app._rendered_thread_id == "beta"
+        assert "hello [bold]world[/bold]" in log_text(app)
+        assert "alpha message" not in log_text(app)
+        assert backend.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_send_finishing_after_navigation_does_not_clobber_new_draft() -> None:
+    backend = FakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await app._open_conversation("beta")
+        composer = app.query_one("#composer", Input)
+        composer.value = "beta draft"
+        await settle(pilot)
+        app.action_back()
+        await app._open_conversation("alpha")
+        composer.value = "alpha outgoing"
+        await settle(pilot)
+
+        backend.send_release.clear()
+        send_task = asyncio.create_task(app._send_current())
+        await asyncio.wait_for(backend.send_started.wait(), timeout=1)
+        beta_task = asyncio.create_task(app._open_conversation("beta"))
+        await settle(pilot)
+        assert app._selected_id == "beta"
+        assert composer.value == "beta draft"
+        assert composer.disabled
+
+        backend.send_release.set()
+        await asyncio.wait_for(asyncio.gather(send_task, beta_task), timeout=2)
+        await settle(pilot)
+
+        assert backend.sent == [("alpha", "alpha outgoing")]
+        assert app._selected_id == "beta"
+        assert app._rendered_thread_id == "beta"
+        assert composer.value == "beta draft"
+        assert not composer.disabled
+        assert backend.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_ctrl_q_quits_and_closes_backend() -> None:
+    backend = FakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+q")
+
+    assert backend.close_calls == 1
+    assert app.close_error is None
