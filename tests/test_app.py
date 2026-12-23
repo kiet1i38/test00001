@@ -8,7 +8,7 @@ import pytest
 from rich.text import Text
 from textual.widgets import Input, Label, ListView, Static
 
-from m_tui.app import ConversationItem, ConversationLog, MessengerApp
+from m_tui.app import ConversationItem, ConversationView, MessageWidget, MessengerApp
 from m_tui.models import Conversation, Message
 
 
@@ -23,8 +23,8 @@ class FakeBackend:
             ),
         ]
         self.message_data = {
-            "alpha": [Message("Alice", "alpha message")],
-            "beta": [Message("Bob", "hello [bold]world[/bold]")],
+            "alpha": [Message("Alice", "alpha message", id="a1")],
+            "beta": [Message("Bob", "hello [bold]world[/bold]", id="b1")],
         }
         self.calls: list[str] = []
         self.message_calls: list[str] = []
@@ -83,7 +83,9 @@ class FakeBackend:
             if self.fail_send:
                 raise RuntimeError("offline [red]not markup[/red]")
             self.sent.append((thread_id, text))
-            self.message_data.setdefault(thread_id, []).append(Message("You", text))
+            self.message_data.setdefault(thread_id, []).append(
+                Message("You", text, id=f"new-{len(self.sent)}")
+            )
             for conversation in self.conversation_data:
                 if conversation.id == thread_id:
                     conversation.preview = text
@@ -118,8 +120,25 @@ def static_text(widget: Static | Label) -> str:
 
 
 def log_text(app: MessengerApp) -> str:
-    log = app.query_one("#conversation", ConversationLog)
-    return "\n".join(line.text for line in log.lines)
+    """Extract all text from the message widgets in the conversation view."""
+    view = app.query_one("#conversation", ConversationView)
+    lines: list[str] = []
+    for child in view.children:
+        if isinstance(child, MessageWidget):
+            for sub in child.children:
+                if isinstance(sub, Static):
+                    content = sub.content
+                    if isinstance(content, Text):
+                        lines.append(content.plain)
+                    else:
+                        lines.append(str(content))
+        elif isinstance(child, Static):
+            content = child.content
+            if isinstance(content, Text):
+                lines.append(content.plain)
+            else:
+                lines.append(str(content))
+    return "\n".join(lines)
 
 
 @pytest.mark.asyncio
@@ -185,7 +204,7 @@ async def test_failed_send_keeps_draft_and_retry_sends_literally() -> None:
         await settle(pilot)
         assert backend.sent == [("alpha", draft)]
         assert composer.value == ""
-        assert backend.message_data["alpha"][-1] == Message("You", draft)
+        assert backend.message_data["alpha"][-1] == Message("You", draft, id="new-1")
         assert draft in log_text(app)
         assert backend.max_active == 1
 
@@ -234,32 +253,6 @@ async def test_automatic_refresh_does_not_open_a_chat() -> None:
         await wait_until(pilot, lambda: backend.conversation_calls >= 2)
         assert backend.message_calls == []
         assert app._selected_id is None
-
-
-@pytest.mark.asyncio
-async def test_narrow_layout_switches_between_inbox_and_chat() -> None:
-    backend = FakeBackend()
-    app = make_app(backend)
-
-    async with app.run_test(size=(48, 24)) as pilot:
-        await settle(pilot)
-        inbox_pane = app.query_one("#inbox-pane")
-        chat_pane = app.query_one("#chat-pane")
-        assert app.screen.has_class("narrow")
-        assert not app.screen.has_class("chat-open")
-        assert chat_pane.styles.display == "none"
-
-        await pilot.press("enter")
-        await settle(pilot)
-        assert app.screen.has_class("chat-open")
-        assert inbox_pane.styles.display == "none"
-        assert chat_pane.styles.display == "block"
-
-        await pilot.press("escape")
-        await settle(pilot)
-        assert not app.screen.has_class("chat-open")
-        assert inbox_pane.styles.display != "none"
-        assert chat_pane.styles.display == "none"
 
 
 @pytest.mark.asyncio
@@ -334,3 +327,36 @@ async def test_ctrl_q_quits_and_closes_backend() -> None:
 
     assert backend.close_calls == 1
     assert app.close_error is None
+
+
+@pytest.mark.asyncio
+async def test_no_header_and_no_encrypted_labels() -> None:
+    """A: header bar and ENCRYPTED labels are removed."""
+    backend = FakeBackend()
+    backend.conversation_data = [
+        Conversation("alpha", "Alpha", "First", encrypted=True),
+    ]
+    app = make_app(backend, refresh=60.0)
+    app.demo = True
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        # No #header element exists.
+        assert not app.query("#header")
+        assert not app.query("#brand")
+        assert not app.query("#header-context")
+        # Demo inbox label.
+        heading = app.query_one("#inbox-heading", Static)
+        assert "INBOX (DEMO)" in static_text(heading)
+        # Open the encrypted conversation.
+        await pilot.press("enter")
+        await settle(pilot)
+        # Chat title has no ENCRYPTED.
+        chat_title = static_text(app.query_one("#chat-title", Static))
+        assert "ENCRYPTED" not in chat_title
+        # Inbox rows have no ENCRYPTED.
+        for item in app.query(ConversationItem):
+            for label in item.query(Label):
+                assert "ENCRYPTED" not in static_text(label)
+        # Message log has no ENCRYPTED.
+        assert "ENCRYPTED" not in log_text(app)

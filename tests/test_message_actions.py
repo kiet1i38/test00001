@@ -6,7 +6,7 @@ from rich.text import Text
 from textual.widgets import Button, Input, Static
 
 from m_tui.actions import ConfirmUnsendDialog, EmojiPicker
-from m_tui.app import ConversationLog, MessengerApp
+from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.demo import DemoBackend
 
 
@@ -51,8 +51,18 @@ def static_text(app: MessengerApp, selector: str) -> str:
 
 
 def log_text(app: MessengerApp) -> str:
-    log = app.query_one("#conversation", ConversationLog)
-    return "\n".join(line.text for line in log.lines)
+    view = app.query_one("#conversation", ConversationView)
+    lines: list[str] = []
+    for child in view.children:
+        if isinstance(child, MessageWidget):
+            for sub in child.children:
+                if isinstance(sub, Static):
+                    content = sub.content
+                    lines.append(content.plain if isinstance(content, Text) else str(content))
+        elif isinstance(child, Static):
+            content = child.content
+            lines.append(content.plain if isinstance(content, Text) else str(content))
+    return "\n".join(lines)
 
 
 async def test_selection_navigation_exit_and_composer_letters() -> None:
@@ -68,8 +78,8 @@ async def test_selection_navigation_exit_and_composer_letters() -> None:
 
         await pilot.press("up")
         await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
-        log = app.query_one("#conversation", ConversationLog)
-        assert app.focused is log
+        view = app.query_one("#conversation", ConversationView)
+        assert app.focused is view
         assert composer.value == "draft "
 
         await pilot.press("up")
@@ -91,6 +101,26 @@ async def test_selection_navigation_exit_and_composer_letters() -> None:
         assert app._reply_target is None
         assert app._message_cursor_id is None
         assert not isinstance(app.screen, EmojiPicker | ConfirmUnsendDialog)
+
+
+async def test_down_on_newest_returns_to_composer() -> None:
+    """F: Down on the newest message exits selection back to the composer."""
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await open_alice(app, pilot)
+        messages = await backend.messages("alice")
+        composer = app.query_one("#composer", Input)
+        composer.value = "keep me"
+        await settle(pilot)
+
+        await pilot.press("up")
+        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        # Down on the newest message returns to the composer.
+        await pilot.press("down")
+        await wait_until(pilot, lambda: app._message_cursor_id is None)
+        assert app.focused is composer
+        assert composer.value == "keep me"
 
 
 async def test_reply_cancel_preserves_draft_and_send_keeps_captured_target() -> None:
@@ -123,9 +153,7 @@ async def test_reply_cancel_preserves_draft_and_send_keeps_captured_target() -> 
 
         await pilot.press("enter")
         messages = await wait_for_messages(
-            app,
-            pilot,
-            backend,
+            app, pilot, backend,
             lambda items: items[-1].text == "reply text" and app._reply_target is None,
         )
         assert messages[-1].text == "reply text"
@@ -145,17 +173,12 @@ async def test_reaction_add_change_remove_and_rendering() -> None:
         assert not app.screen.allow_remove
         await pilot.press("enter")
         messages = await wait_for_messages(
-            app,
-            pilot,
-            backend,
-            lambda items: items[-1].reactions
-            and items[-1].reactions[0].emoji == "😀",
+            app, pilot, backend,
+            lambda items: items[-1].reactions and items[-1].reactions[0].emoji == "😀",
         )
         message = messages[-1]
         assert message.id == target_id
-        assert [(reaction.emoji, reaction.count, reaction.mine) for reaction in message.reactions] == [
-            ("😀", 1, True)
-        ]
+        assert [(r.emoji, r.count, r.mine) for r in message.reactions] == [("😀", 1, True)]
         await settle(pilot)
         assert "Reactions:" in log_text(app)
         assert "😀 1 (you)" in log_text(app)
@@ -165,14 +188,11 @@ async def test_reaction_add_change_remove_and_rendering() -> None:
         assert app.screen.allow_remove
         await pilot.press("right", "enter")
         messages = await wait_for_messages(
-            app,
-            pilot,
-            backend,
-            lambda items: items[-1].reactions
-            and items[-1].reactions[0].emoji == "😃",
+            app, pilot, backend,
+            lambda items: items[-1].reactions and items[-1].reactions[0].emoji == "😃",
         )
         message = messages[-1]
-        assert [reaction.emoji for reaction in message.reactions] == ["😃"]
+        assert [r.emoji for r in message.reactions] == ["😃"]
 
         await pilot.press("e")
         await wait_until(pilot, lambda: isinstance(app.screen, EmojiPicker))
@@ -204,7 +224,7 @@ async def test_unsend_refuses_others_and_confirm_defaults_to_cancel() -> None:
         assert app.focused is dialog.query_one("#cancel", Button)
         await pilot.press("enter")
         await wait_until(pilot, lambda: not isinstance(app.screen, ConfirmUnsendDialog))
-        own = next(message for message in await backend.messages("alice") if message.id == own_id)
+        own = next(m for m in await backend.messages("alice") if m.id == own_id)
         assert not own.unsent
 
         await pilot.press("u")
@@ -212,15 +232,11 @@ async def test_unsend_refuses_others_and_confirm_defaults_to_cancel() -> None:
         app.screen.query_one("#confirm", Button).focus()
         await pilot.press("enter")
         messages = await wait_for_messages(
-            app,
-            pilot,
-            backend,
-            lambda items: next(
-                message for message in items if message.id == own_id
-            ).unsent,
+            app, pilot, backend,
+            lambda items: next(m for m in items if m.id == own_id).unsent,
         )
-        own = next(message for message in messages if message.id == own_id)
-        other = next(message for message in messages if message.id == other_id)
+        own = next(m for m in messages if m.id == own_id)
+        other = next(m for m in messages if m.id == other_id)
         assert own.unsent and own.text == ""
         assert not other.unsent
         assert "Message unsent" in log_text(app)
@@ -246,9 +262,7 @@ async def test_selection_is_stable_on_refresh_and_never_drifts() -> None:
         assert composer.value == "safe draft"
 
         backend._threads["alice"].messages[:] = [
-            message
-            for message in backend._threads["alice"].messages
-            if message.id != selected_id
+            m for m in backend._threads["alice"].messages if m.id != selected_id
         ]
         await app._refresh_all(manual=True)
         await settle(pilot)

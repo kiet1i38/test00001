@@ -1,0 +1,372 @@
+"""Media cache, safe image loading, and poster extraction for m-tui.
+
+All media is treated as untrusted: types are detected from content (magic
+bytes), Pillow pixel counts are capped, DecompressionBomb warnings are
+errors, and ffmpeg/ffprobe run with a timeout, ``-nostdin`` and a strict
+protocol whitelist.  Everything here runs off the UI thread.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+import warnings
+from pathlib import Path
+
+from PIL import Image as PILImage
+
+MEDIA_DIR_NAME = "m-tui/media"
+MEDIA_CACHE_CAP_BYTES = 200 * 1024 * 1024  # 200 MiB
+MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decode cap
+MAX_AUTO_DOWNLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB
+FFMPEG_TIMEOUT_SECONDS = 30.0
+
+_JPEG_MAGIC = b"\xFF\xD8\xFF"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_GIF_MAGIC = b"GIF8"
+_WEBP_MAGIC = b"RIFF"
+_MP4_MAGIC = b"\x00\x00\x00"
+
+
+class MediaError(Exception):
+    """A media operation failed with a message safe to show the user."""
+
+
+def media_cache_dir(environ: dict[str, str] | None = None) -> Path:
+    """Return the media cache directory, creating it with 0700 perms."""
+    env = environ if environ is not None else dict(os.environ)
+    xdg = env.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    path = base / MEDIA_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def media_cache_key(thread_id: str, attachment_id: str) -> str:
+    """SHA-256 of thread id + attachment id; never raw ids or sender names."""
+    digest = hashlib.sha256()
+    digest.update(thread_id.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(attachment_id.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def media_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, str] | None = None) -> Path:
+    return media_cache_dir(environ) / media_cache_key(thread_id, attachment_id)
+
+
+def poster_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, str] | None = None) -> Path:
+    return media_cache_dir(environ) / (media_cache_key(thread_id, attachment_id) + ".poster.jpg")
+
+
+def detect_media_kind(data: bytes) -> str:
+    """Detect media kind from content magic bytes, not from the file name."""
+    if data.startswith(_JPEG_MAGIC) or data.startswith(_PNG_MAGIC):
+        return "image"
+    if data.startswith(_GIF_MAGIC):
+        return "gif"
+    if data.startswith(_WEBP_MAGIC) and data[8:12] == b"WEBP":
+        return "image"
+    # MP4/MOV: bytes 4-8 are 'ftyp'
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video"
+    # WebM/MKV
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video"
+    return "file"
+
+
+def _enforce_cache_cap(cache_dir: Path, cap_bytes: int | None = None) -> None:
+    """Remove oldest files first until the cache is under the cap."""
+    if cap_bytes is None:
+        cap_bytes = MEDIA_CACHE_CAP_BYTES
+    entries: list[tuple[float, Path]] = []
+    total = 0
+    for entry in cache_dir.iterdir():
+        if not entry.is_file():
+            continue
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
+        entries.append((stat.st_mtime, entry))
+        total += stat.st_size
+    if total <= cap_bytes:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, path in entries:
+        if total <= cap_bytes:
+            break
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            total -= size
+        except OSError:
+            continue
+
+
+def store_in_cache(thread_id: str, attachment_id: str, data: bytes, *, environ: dict[str, str] | None = None) -> Path:
+    """Atomically write bytes into the media cache with 0600 perms."""
+    cache_dir = media_cache_dir(environ)
+    target = cache_dir / media_cache_key(thread_id, attachment_id)
+    fd, tmp_name = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(tmp_name, target)
+        os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _enforce_cache_cap(cache_dir)
+    return target
+
+
+def delete_cached_media(thread_id: str, attachment_id: str, *, environ: dict[str, str] | None = None) -> None:
+    """Remove cached media and derived poster for an attachment."""
+    cache_dir = media_cache_dir(environ)
+    for path in (
+        cache_dir / media_cache_key(thread_id, attachment_id),
+        cache_dir / (media_cache_key(thread_id, attachment_id) + ".poster.jpg"),
+    ):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def load_image_safely(path: Path) -> PILImage.Image:
+    """Open an image with Pillow, enforcing pixel caps and EXIF orientation.
+
+    Raises MediaError on any failure (corrupt, truncated, decompression bomb,
+    unsupported format).  The returned image is fully loaded and transposed
+    according to its EXIF orientation tag.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PILImage.DecompressionBombWarning)
+        try:
+            with PILImage.open(path) as img:
+                # Check dimensions BEFORE load() to reject huge images early.
+                width, height = img.size
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise MediaError(
+                        f"image is too large to decode: {width}x{height} pixels "
+                        f"exceeds the {MAX_IMAGE_PIXELS} pixel limit"
+                    )
+                img.load()
+                try:
+                    exif = img.getexif()
+                    orientation = exif.get(0x0112, 1) if exif else 1
+                except Exception:
+                    orientation = 1
+                result = img.copy()
+        except PILImage.DecompressionBombWarning as exc:
+            raise MediaError(f"image exceeds safe decode limits: {exc}") from exc
+        except MediaError:
+            raise
+        except Exception as exc:
+            raise MediaError(f"cannot decode image: {exc}") from exc
+    # Apply EXIF orientation (1=normal .. 8=rotate 270 + flip)
+    transpose_map = {
+        2: PILImage.Transpose.FLIP_LEFT_RIGHT,
+        3: PILImage.Transpose.ROTATE_180,
+        4: PILImage.Transpose.FLIP_TOP_BOTTOM,
+        5: PILImage.Transpose.TRANSPOSE,
+        6: PILImage.Transpose.ROTATE_270,
+        7: PILImage.Transpose.TRANSVERSE,
+        8: PILImage.Transpose.ROTATE_90,
+    }
+    method = transpose_map.get(orientation)
+    if method is not None:
+        result = result.transpose(method)
+    return result
+
+
+def _run_fftool(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    """Run ffmpeg/ffprobe with safety flags; never through a shell."""
+    tool = args[0]
+    full_args = [tool]
+    # -nostdin is only valid for ffmpeg, not ffprobe.
+    if tool == "ffmpeg":
+        full_args.append("-nostdin")
+    full_args.extend(["-protocol_whitelist", "file,pipe"])
+    full_args.extend(args[1:])
+    try:
+        return subprocess.run(
+            full_args,
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise MediaError(f"{tool} is not installed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError(f"{tool} timed out after {FFMPEG_TIMEOUT_SECONDS:g}s") from exc
+
+
+def probe_video_duration(path: Path) -> float:
+    """Return the duration of a video/GIF in seconds via ffprobe."""
+    result = _run_fftool([
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        "-i", str(path),
+    ])
+    if result.returncode != 0:
+        raise MediaError("ffprobe could not read the media file")
+    try:
+        return float(result.stdout.decode("utf-8", "replace").strip())
+    except ValueError as exc:
+        raise MediaError("ffprobe returned an unparseable duration") from exc
+
+
+def extract_poster_frame(source: Path, dest: Path) -> Path:
+    """Extract the first frame of a video/GIF as a JPEG poster via ffmpeg."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".poster-", suffix=".jpg")
+    os.close(fd)
+    try:
+        result = _run_fftool([
+            "ffmpeg",
+            "-y",
+            "-v", "error",
+            "-i", str(source),
+            "-frames:v", "1",
+            "-q:v", "3",
+            tmp_name,
+        ])
+        if result.returncode != 0 or not Path(tmp_name).exists() or Path(tmp_name).stat().st_size == 0:
+            raise MediaError("ffmpeg could not extract a poster frame")
+        os.replace(tmp_name, dest)
+        os.chmod(dest, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def get_display_pixel_size(
+    max_cells_wide: int = 80,
+    max_cells_tall: int = 16,
+    *,
+    floor_width: int = 1280,
+    floor_height: int = 960,
+) -> tuple[int, int]:
+    """Derive pixel dimensions from the terminal cell size and a cell box.
+
+    Returns (max_width_px, max_height_px) for downscaling images. The result
+    is the greater of the cell-derived size and the floor, so images are
+    never downscaled below a reasonable minimum resolution.
+    """
+    from textual_image._terminal import get_cell_size
+
+    cell = get_cell_size()
+    cell_w = max(1, cell.width)
+    cell_h = max(1, cell.height)
+    derived_w = max_cells_wide * cell_w
+    derived_h = max_cells_tall * cell_h
+    return max(derived_w, floor_width), max(derived_h, floor_height)
+
+
+# Pixel limits for inline images and the photo viewer.
+INLINE_IMAGE_MAX_PX = get_display_pixel_size(80, 16, floor_width=1280, floor_height=960)
+VIEWER_IMAGE_MAX_PX = get_display_pixel_size(200, 50, floor_width=2560, floor_height=1600)
+
+# Maximum number of decoded inline images kept in memory (LRU eviction).
+MAX_DECODED_IMAGES = 40
+
+
+def load_display_image(
+    path: Path,
+    max_width: int | None = None,
+    max_height: int | None = None,
+) -> PILImage.Image:
+    """Load an image safely and downscale to a sensible display size.
+
+    Pixel limits are derived from the terminal cell size (not hardcoded
+    pixels). Defaults to the inline image box. Raises MediaError on failure.
+    """
+    if max_width is None or max_height is None:
+        max_width, max_height = INLINE_IMAGE_MAX_PX
+    img = load_image_safely(path)
+    img.thumbnail((max_width, max_height), PILImage.Resampling.LANCZOS)
+    return img
+
+
+def format_duration(seconds: float) -> str:
+    """Format seconds as m:ss for the video hint line."""
+    total = max(0, int(round(seconds)))
+    minutes, secs = divmod(total, 60)
+    return f"{minutes}:{secs:02d}"
+
+
+def mpv_available() -> bool:
+    return shutil.which("mpv") is not None
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def build_mpv_args(
+    path: Path,
+    *,
+    loop: bool,
+    kitty_graphics: bool,
+    input_conf_path: Path | None = None,
+) -> list[str]:
+    """Build the mpv argument list; always a list, never a shell string.
+
+    Includes a private --input-conf binding ESC and q to quit,
+    --load-scripts=no and --autoload-files=no, and -- before the
+    path so filenames starting with - are not parsed as options.
+    """
+    args = [
+        "mpv",
+        "--no-config",
+        "--ytdl=no",
+        "--load-scripts=no",
+        "--autoload-files=no",
+        f"--vo={'kitty' if kitty_graphics else 'tct'}",
+    ]
+    if input_conf_path is not None:
+        args.append(f"--input-conf={input_conf_path}")
+    if loop:
+        args.append("--loop-file=inf")
+    args.append("--")
+    args.append(str(path))
+    return args
+
+
+def write_mpv_input_conf(directory: Path) -> Path:
+    """Write a private mpv input.conf binding ESC and q to quit."""
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    conf = directory / "mpv-input.conf"
+    conf.write_text("ESC quit\nq quit\n", encoding="utf-8")
+    try:
+        os.chmod(conf, 0o600)
+    except OSError:
+        pass
+    return conf
+
+
+async def run_off_ui(func, *args, **kwargs):
+    """Run a blocking callable in a thread so the UI never stalls."""
+    return await asyncio.to_thread(func, *args, **kwargs)

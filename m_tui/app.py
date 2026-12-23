@@ -3,49 +3,347 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.timer import Timer
-from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static
+from textual.widgets import Input, Label, ListItem, ListView, Static
+
+from textual_image.widget import Image as ImageWidget
+from PIL import Image as PILImage
 
 from .actions import ConfirmUnsendDialog, EmojiPicker, TransferDialog
+from .media import (
+    MAX_AUTO_DOWNLOAD_BYTES,
+    MediaError,
+    build_mpv_args,
+    delete_cached_media,
+    detect_media_kind,
+    extract_poster_frame,
+    ffmpeg_available,
+    format_duration,
+    load_display_image,
+    media_cache_key,
+    media_cache_path,
+    mpv_available,
+    poster_cache_path,
+    probe_video_duration,
+    run_off_ui,
+    store_in_cache,
+    write_mpv_input_conf,
+)
 from .models import Backend, Conversation, Message, ReplyTo
+
+
+def _kitty_graphics_supported() -> bool:
+    """True when textual-image detected the kitty graphics protocol."""
+    from textual_image.renderable import Image as _AutoRenderable
+    from textual_image.renderable.tgp import Image as _TGPRenderable
+    return _AutoRenderable is _TGPRenderable
+
+
+# Single base characters that have an emoji variation sequence (U+FE0F) but
+# default to text presentation. Messenger sometimes sends these without the
+# variation selector, causing terminals to render them as monochrome text
+# with mismatched measured/drawn widths. For DISPLAY ONLY, we append U+FE0F.
+_TEXT_PRESENTATION_DEFAULTS = frozenset(
+    "❤☺☹✌☝✏☠♥✔☀⚡✈☎⏰⌚⌛⎈➰➿⬛⬜"
+)
+
+
+def _display_emoji(emoji: str) -> str:
+    """Normalize an emoji for display by appending U+FE0F where needed.
+
+    Only affects single base characters that default to text presentation.
+    Sequences already containing FE0F, ZWJ, skin tones, flags, or keycaps
+    are left unchanged. The model value is never modified.
+    """
+    if len(emoji) != 1:
+        return emoji
+    if emoji in _TEXT_PRESENTATION_DEFAULTS:
+        return emoji + "\ufe0f"
+    return emoji
+
+
+# Generated attachment caption prefixes sent by the backend when there is no
+# real caption. These are hidden for image/video messages.
+_GENERATED_CAPTION_PREFIXES = (
+    "Shared a file:",
+    "Shared an image:",
+    "Shared an attachment",
+    "Shared a video:",
+    "Shared a photo:",
+)
+
+
+def _is_generated_caption(text: str, kind: str) -> bool:
+    """True when the text is a backend-generated caption for image/video."""
+    if kind not in {"image", "video"}:
+        return False
+    return any(text.startswith(p) for p in _GENERATED_CAPTION_PREFIXES)
+
+
+def _kind_label(kind: str, detected: str = "") -> str:
+    """Human-readable label for an attachment kind."""
+    if detected == "gif" or kind == "gif":
+        return "GIF"
+    if kind == "video" or detected == "video":
+        return "Video"
+    if kind == "image" or detected == "image":
+        return "Photo"
+    return "Attachment"
 
 
 class ConversationItem(ListItem):
     """An inbox row that keeps its thread id out of the DOM id."""
 
     def __init__(self, conversation: Conversation) -> None:
-        title_text = str(conversation.title)
-        if conversation.encrypted:
-            title_text += " [ENCRYPTED]"
-        title = Text(title_text, style="bold")
+        title = Text(str(conversation.title), style="bold")
         preview = Text(str(conversation.preview), style="#86aeb2")
-        super().__init__(
-            Vertical(
-                Label(title),
-                Label(preview),
-            )
-        )
+        super().__init__(Vertical(Label(title), Label(preview)))
         self.conversation_id = str(conversation.id)
 
 
-class ConversationLog(RichLog):
-    """A focusable, scrollable message log with ID-based selection."""
+class MessageWidget(Vertical):
+    """A single message row: reply quote, sender+text, media, reactions.
+
+    Widgets are keyed by (message_id, attachment_id, occurrence) so albums
+    (multiple attachments sharing one message id) each get their own widget.
+    """
+
+    def __init__(
+        self,
+        message: Message,
+        *,
+        widget_key: tuple[str, str, int],
+        selected: bool,
+        album_index: int = 0,
+        album_size: int = 1,
+        media_text: str | None = None,
+        media_image: object | None = None,
+        media_kind: str = "",
+    ) -> None:
+        super().__init__(classes="message-widget")
+        self.message = message
+        self.widget_key = widget_key
+        self.message_id = widget_key[0]
+        self.attachment_id = widget_key[1]
+        self._selected = selected
+        self._album_index = album_index
+        self._album_size = album_size
+        self._media_text = media_text
+        self._media_image = media_image
+        self._media_kind = media_kind
+        self._image_widget: ImageWidget | None = None
+        self.set_class(selected, "-selected")
+        if album_size > 1:
+            self.set_class(True, "-album")
+
+    def compose(self) -> ComposeResult:
+        message = self.message
+        if message.reply_to is not None:
+            yield Static(
+                Text(f"Reply to {message.reply_to.sender}: {message.reply_to.text}", style="#86aeb2"),
+                classes="reply-quote", markup=False,
+            )
+        line = Text()
+        sender = str(message.sender)
+        line.append(sender, style="bold #5eead4" if sender == "You" else "bold #f0abfc")
+        if message.unsent:
+            line.append("  ")
+            line.append("Message unsent", style="dim #86aeb2")
+        else:
+            text = str(message.text)
+            kind = message.attachment_kind or "file"
+            # Hide generated captions for image/video; the media speaks for itself.
+            if message.attachment_id and _is_generated_caption(text, kind):
+                text = ""
+            if text:
+                line.append("  ")
+                line.append(text)
+        yield Static(line, classes="message-line", markup=False)
+        if self._media_image is not None and self._media_kind in {"image", "gif", "video"}:
+            self._image_widget = ImageWidget(self._media_image, classes="message-media")
+            yield self._image_widget
+            if self._media_kind in {"gif", "video"} and self._media_text:
+                yield Static(Text(self._media_text, style="#86aeb2"), classes="media-hint", markup=False)
+        elif self._media_text:
+            yield Static(Text(self._media_text, style="#86aeb2"), classes="media-hint", markup=False)
+        if self._album_size > 1:
+            indicator = f"[{self._album_index + 1}/{self._album_size}]"
+            yield Static(Text(indicator, style="#527a80"), classes="album-indicator", markup=False)
+        if message.reactions and not message.unsent:
+            reaction_line = Text("Reactions: ", style="#86aeb2")
+            for position, reaction in enumerate(message.reactions):
+                if position:
+                    reaction_line.append("  ")
+                label = f"{_display_emoji(reaction.emoji)} {reaction.count}"
+                if reaction.mine:
+                    label += " (you)"
+                reaction_line.append(label, style="#5eead4" if reaction.mine else "#d7e6e8")
+            yield Static(reaction_line, classes="reactions", markup=False)
+
+    def update(
+        self,
+        message: Message,
+        *,
+        selected: bool,
+        album_index: int = 0,
+        album_size: int = 1,
+        media_text: str | None = None,
+        media_image: object | None = None,
+        media_kind: str = "",
+    ) -> bool:
+        """Update in place. Returns True if a recompose is needed.
+
+        Selection-only changes toggle the class without recomposing.
+        Text/reaction changes update Static widgets in place without
+        remounting the image widget.
+        """
+        # Selection-only change: just toggle the class, no recompose.
+        if (
+            message == self.message
+            and media_text == self._media_text
+            and media_image is self._media_image
+            and media_kind == self._media_kind
+            and album_index == self._album_index
+            and album_size == self._album_size
+        ):
+            if selected != self._selected:
+                self._selected = selected
+                self.set_class(selected, "-selected")
+            return False
+
+        old_message = self.message
+        old_media_image = self._media_image
+        old_media_kind = self._media_kind
+        old_album_size = self._album_size
+
+        self.message = message
+        self._selected = selected
+        self._album_index = album_index
+        self._album_size = album_size
+        self._media_text = media_text
+        self._media_image = media_image
+        self._media_kind = media_kind
+        self.set_class(selected, "-selected")
+        self.set_class(album_size > 1, "-album")
+
+        # If only text/reactions changed (same media), try in-place update.
+        # But if the structure changed (reactions appearing/disappearing,
+        # reply_to appearing/disappearing), we need a recompose.
+        if media_image is old_media_image and media_kind == old_media_kind:
+            structure_changed = (
+                (bool(old_message.reactions) != bool(message.reactions))
+                or ((old_message.reply_to is None) != (message.reply_to is None))
+                or (old_album_size != album_size)
+                or ((old_message.unsent) != (message.unsent))
+            )
+            if not structure_changed:
+                self._update_text_in_place(old_message, message)
+                return False
+
+        # Media or structure changed: full recompose.
+        self.refresh(recompose=True)
+        return True
+
+    def _update_text_in_place(self, old: Message, new: Message) -> None:
+        """Update Static children without remounting the image widget."""
+        for child in self.children:
+            if not isinstance(child, Static):
+                continue
+            if child.has_class("message-line"):
+                line = Text()
+                sender = str(new.sender)
+                line.append(sender, style="bold #5eead4" if sender == "You" else "bold #f0abfc")
+                if new.unsent:
+                    line.append("  ")
+                    line.append("Message unsent", style="dim #86aeb2")
+                else:
+                    text = str(new.text)
+                    kind = new.attachment_kind or "file"
+                    if new.attachment_id and _is_generated_caption(text, kind):
+                        text = ""
+                    if text:
+                        line.append("  ")
+                        line.append(text)
+                child.update(line)
+            elif child.has_class("reactions"):
+                if new.reactions and not new.unsent:
+                    reaction_line = Text("Reactions: ", style="#86aeb2")
+                    for position, reaction in enumerate(new.reactions):
+                        if position:
+                            reaction_line.append("  ")
+                        label = f"{_display_emoji(reaction.emoji)} {reaction.count}"
+                        if reaction.mine:
+                            label += " (you)"
+                        reaction_line.append(label, style="#5eead4" if reaction.mine else "#d7e6e8")
+                    child.update(reaction_line)
+                    child.display = True
+                else:
+                    child.display = False
+            elif child.has_class("reply-quote"):
+                if new.reply_to is not None:
+                    child.update(Text(
+                        f"Reply to {new.reply_to.sender}: {new.reply_to.text}",
+                        style="#86aeb2",
+                    ))
+                    child.display = True
+                else:
+                    child.display = False
+            elif child.has_class("media-hint"):
+                if self._media_text:
+                    child.update(Text(self._media_text, style="#86aeb2"))
+                    child.display = True
+                else:
+                    child.display = False
+            elif child.has_class("album-indicator"):
+                if self._album_size > 1:
+                    child.update(Text(
+                        f"[{self._album_index + 1}/{self._album_size}]",
+                        style="#527a80",
+                    ))
+                    child.display = True
+                else:
+                    child.display = False
+
+    def set_album_active(self, active: bool) -> None:
+        """Mark this widget as the active part of a selected album."""
+        self.set_class(active, "-album-active")
+
+    async def _on_click(self, event: events.Click) -> None:
+        event.stop()
+        handler = getattr(self.app, "_handle_message_click", None)
+        if handler is not None:
+            handler(self.widget_key)
+
+
+class ConversationView(VerticalScroll):
+    """A focusable, scrollable message list with ID-based selection."""
 
     can_focus = True
+
+    @property
+    def is_pinned(self) -> bool:
+        """True while the view follows the newest message."""
+        return self.is_anchored and not self._anchor_released
 
     async def _on_key(self, event: events.Key) -> None:
         handler = getattr(self.app, "_handle_message_log_key", None)
         if handler is not None:
             await handler(event)
+
+    async def _on_click(self, event: events.Click) -> None:
+        if event.widget is self:
+            self.focus()
 
 
 class ComposerInput(Input):
@@ -63,8 +361,11 @@ class AttachmentItem(ListItem):
     """One attachment in the keyboard-accessible save picker."""
 
     def __init__(self, message: Message, position: int) -> None:
-        label = Text(f"{position}. {message.sender}: {message.text}")
-        label.append(f" [{message.attachment_id}]", style="#86aeb2")
+        kind = message.attachment_kind or "file"
+        text = str(message.text)
+        if _is_generated_caption(text, kind):
+            text = _kind_label(kind)
+        label = Text(f"{position}. {message.sender}: {text}")
         super().__init__(Label(label))
         self.attachment_id = str(message.attachment_id)
 
@@ -73,92 +374,51 @@ class AttachmentPicker(ModalScreen[str | None]):
     """Choose one of the current thread's attachments with the keyboard."""
 
     CSS = """
-    AttachmentPicker {
-        align: center middle;
-        background: #071418 80%;
-    }
-
+    AttachmentPicker { align: center middle; background: #071418 80%; }
     AttachmentPicker #attachment-dialog {
-        width: 72;
-        max-width: 100%;
-        height: auto;
-        max-height: 100%;
-        padding: 1 1 0 1;
-        background: #0b2227;
-        border: round #28545a;
+        width: 72; max-width: 100%; height: auto; max-height: 100%;
+        padding: 1 1 0 1; background: #0b2227; border: round #28545a;
     }
-
     AttachmentPicker #attachment-title {
-        height: 1;
-        color: #5eead4;
-        text-style: bold;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        height: 1; color: #5eead4; text-style: bold;
+        overflow: hidden; text-overflow: ellipsis;
     }
-
     AttachmentPicker #attachment-list {
-        height: auto;
-        max-height: 16;
-        margin-top: 1;
-        background: #071418;
-        border: round #28545a;
+        height: auto; max-height: 16; margin-top: 1;
+        background: #071418; border: round #28545a;
     }
-
-    AttachmentPicker #attachment-list:focus {
-        border: round #5eead4;
-    }
-
+    AttachmentPicker #attachment-list:focus { border: round #5eead4; }
     AttachmentPicker AttachmentItem {
-        height: auto;
-        min-height: 1;
-        padding: 0 1;
-        background: #0d2026;
-        color: #d7e6e8;
+        height: auto; min-height: 1; padding: 0 1;
+        background: #0d2026; color: #d7e6e8;
     }
-
-    AttachmentPicker AttachmentItem.-highlight {
-        background: #17494d;
-        color: #ffffff;
-    }
-
+    AttachmentPicker AttachmentItem.-highlight { background: #17494d; color: #ffffff; }
     AttachmentPicker #attachment-help {
-        height: 1;
-        margin-top: 1;
-        color: #86aeb2;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        height: 1; margin-top: 1; color: #86aeb2;
+        overflow: hidden; text-overflow: ellipsis;
     }
     """
 
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel", show=False),
-    ]
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
 
     def __init__(self, messages: list[Message], title: str) -> None:
         super().__init__()
-        self._attachments = [
-            message for message in messages if message.attachment_id
-        ]
+        self._attachments = [m for m in messages if m.attachment_id]
         self._title = str(title)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="attachment-dialog"):
             yield Static(
                 Text(f"Save attachment | {self._title}", style="bold #5eead4"),
-                id="attachment-title",
-                markup=False,
+                id="attachment-title", markup=False,
             )
             yield ListView(
-                *(
-                    AttachmentItem(message, position)
-                    for position, message in enumerate(self._attachments, start=1)
-                ),
+                *(AttachmentItem(m, p) for p, m in enumerate(self._attachments, start=1)),
                 id="attachment-list",
             )
             yield Static(
                 Text("Up/Down choose | Enter select | Esc cancel"),
-                id="attachment-help",
-                markup=False,
+                id="attachment-help", markup=False,
             )
 
     def on_mount(self) -> None:
@@ -177,6 +437,38 @@ class AttachmentPicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class PhotoViewer(ModalScreen[None]):
+    """A larger view of a single photo; Esc closes."""
+
+    CSS = """
+    PhotoViewer { align: center middle; background: #071418 90%; }
+    PhotoViewer #photo-container {
+        width: auto; height: auto; max-width: 100%; max-height: 100%;
+        background: #0b2227; border: round #5eead4; padding: 1;
+    }
+    PhotoViewer #photo-hint {
+        height: 1; color: #86aeb2; text-align: center; margin-top: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(self, image: PILImage.Image) -> None:
+        super().__init__()
+        self._image = image
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="photo-container"):
+            yield ImageWidget(self._image, id="photo-full")
+            yield Static(Text("Esc closes", style="#86aeb2"), id="photo-hint", markup=False)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class MessengerApp(App[None]):
     """A two-pane messenger that explicitly opens chats before reading them."""
 
@@ -186,250 +478,108 @@ class MessengerApp(App[None]):
     NARROW_WIDTH = 76
 
     CSS = """
-    Screen {
-        background: #071418;
-        color: #d7e6e8;
-    }
-
-    #header {
-        height: 3;
-        padding: 0 1;
-        background: #0b2227;
-        border-bottom: tall #1d4a4f;
-    }
-
-    #brand {
-        width: auto;
-        height: 3;
-        padding: 1 2 0 0;
-        color: #5eead4;
-        text-style: bold;
-        background: #0b2227;
-    }
-
-    #header-context {
-        width: 1fr;
-        height: 3;
-        padding: 1 0 0 1;
-        color: #86aeb2;
-        background: #0b2227;
-    }
-
-    #panes {
-        height: 1fr;
-        min-height: 0;
-    }
-
+    Screen { background: #071418; color: #d7e6e8; }
+    #panes { height: 1fr; min-height: 0; }
     #inbox-pane {
-        width: 36;
-        min-width: 25;
-        max-width: 46;
-        height: 1fr;
-        border-right: tall #1d4a4f;
-        background: #09191e;
+        width: 36; min-width: 25; max-width: 46; height: 1fr;
+        border-right: tall #1d4a4f; background: #09191e;
     }
-
-    #inbox-meta {
-        height: 2;
-        padding: 1 1 0 1;
-    }
-
-    #inbox-heading {
-        width: 1fr;
-        color: #5eead4;
-        text-style: bold;
-    }
-
-    #inbox-count {
-        width: auto;
-        color: #86aeb2;
-    }
-
+    #inbox-meta { height: 2; padding: 1 1 0 1; }
+    #inbox-heading { width: 1fr; color: #5eead4; text-style: bold; }
+    #inbox-count { width: auto; color: #86aeb2; }
     #search {
-        margin: 0 1 1 1;
-        background: #0e242a;
-        color: #e6f4f3;
+        margin: 0 1 1 1; background: #0e242a; color: #e6f4f3;
         border: round #28545a;
     }
-
-    #search:focus {
-        border: round #5eead4;
-        background: #103037;
-    }
-
+    #search:focus { border: round #5eead4; background: #103037; }
     #inbox {
-        height: 1fr;
-        margin: 0 1 1 1;
-        background: transparent;
+        height: 1fr; margin: 0 1 1 1; background: transparent;
         overflow-y: auto;
     }
-
-    #inbox:focus {
-        border: round #2f6f73;
-    }
-
+    #inbox:focus { border: round #2f6f73; }
     ConversationItem {
-        height: auto;
-        min-height: 3;
-        margin: 0 0 1 0;
-        padding: 0 1;
-        background: #0d2026;
-        color: #d7e6e8;
-        border-left: tall #28545a;
+        height: auto; min-height: 3; margin: 0 0 1 0; padding: 0 1;
+        background: #0d2026; color: #d7e6e8; border-left: tall #28545a;
     }
-
-    ConversationItem Vertical {
-        height: auto;
-    }
-
+    ConversationItem Vertical { height: auto; }
     ConversationItem Label {
-        height: 1;
-        width: 1fr;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        height: 1; width: 1fr; overflow: hidden; text-overflow: ellipsis;
     }
-
-    ConversationItem.-highlight {
-        background: #123a3e;
-        border-left: tall #5eead4;
-    }
-
-    #inbox:focus ConversationItem.-highlight {
-        background: #17494d;
-        color: #ffffff;
-    }
-
+    ConversationItem.-highlight { background: #123a3e; border-left: tall #5eead4; }
+    #inbox:focus ConversationItem.-highlight { background: #17494d; color: #ffffff; }
     #chat-pane {
-        width: 1fr;
-        height: 1fr;
-        min-width: 0;
-        background: #071418;
+        width: 1fr; height: 1fr; min-width: 0; background: #071418;
     }
-
     #chat-title {
-        height: 2;
-        padding: 1 2 0 2;
-        color: #e6f4f3;
-        text-style: bold;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        height: 2; padding: 1 2 0 2; color: #e6f4f3; text-style: bold;
+        overflow: hidden; text-overflow: ellipsis;
     }
-
     #conversation {
-        height: 1fr;
-        min-height: 0;
-        margin: 0 1;
-        padding: 1 1;
-        background: #0a1b20;
-        color: #d7e6e8;
-        border: round #28545a;
-        scrollbar-color: #2f6f73 #0a1b20;
-        scrollbar-size-vertical: 1;
+        height: 1fr; min-height: 0; margin: 0 1; padding: 1 1;
+        background: #0a1b20; color: #d7e6e8; border: round #28545a;
+        scrollbar-color: #2f6f73 #0a1b20; scrollbar-size-vertical: 1;
     }
-
-    #conversation:focus {
-        border: round #5eead4;
+    #conversation:focus { border: round #5eead4; }
+    MessageWidget {
+        height: auto; width: 1fr; padding: 0 1; margin-bottom: 1;
     }
-
+    MessageWidget.-selected { background: #123a3e; }
+    #conversation:focus MessageWidget.-selected { background: #17494d; }
+    MessageWidget .reply-quote { height: auto; color: #86aeb2; }
+    MessageWidget .message-line { height: auto; width: 1fr; }
+    MessageWidget .message-media {
+        height: auto; max-height: 16; width: auto; max-width: 100%;
+        margin-top: 1;
+    }
+    MessageWidget .media-hint { height: 1; color: #86aeb2; }
+    MessageWidget .reactions { height: 1; color: #86aeb2; }
+    MessageWidget .album-indicator { height: 1; color: #527a80; }
+    MessageWidget.-album-active { border-left: tall #5eead4; }
     #reply-bar {
-        display: none;
-        height: auto;
-        max-height: 2;
-        margin: 1 1 0 1;
-        padding: 0 1;
-        background: #0b2227;
-        color: #86aeb2;
-        overflow-y: auto;
+        display: none; height: auto; max-height: 2; margin: 1 1 0 1;
+        padding: 0 1; background: #0b2227; color: #86aeb2; overflow-y: auto;
     }
-
-    #reply-bar.visible {
-        display: block;
-    }
-
+    #reply-bar.visible { display: block; }
     #composer {
-        margin: 1;
-        background: #0e242a;
-        color: #e6f4f3;
+        margin: 1; background: #0e242a; color: #e6f4f3;
         border: round #28545a;
     }
-
-    #composer:focus {
-        border: round #5eead4;
-        background: #103037;
-    }
-
+    #composer:focus { border: round #5eead4; background: #103037; }
     #composer:disabled {
-        color: #86aeb2;
-        border: round #1d4a4f;
-        background: #0a1b20;
+        color: #86aeb2; border: round #1d4a4f; background: #0a1b20;
     }
-
     #status {
-        height: auto;
-        min-height: 1;
-        max-height: 3;
-        padding: 0 1;
-        background: #0b2227;
-        color: #a9c7ca;
-        overflow-y: auto;
+        height: auto; min-height: 1; max-height: 3; padding: 0 1;
+        background: #0b2227; color: #a9c7ca; overflow-y: auto;
     }
-
-    #status.busy {
-        color: #5eead4;
-    }
-
-    #status.ok {
-        color: #99f6e4;
-    }
-
+    #status.busy { color: #5eead4; }
+    #status.ok { color: #99f6e4; }
     #status.error {
-        color: #fecdd3;
-        background: #3b1720;
-        text-style: bold;
+        color: #fecdd3; background: #3b1720; text-style: bold;
     }
-
     #shortcuts {
-        height: auto;
-        min-height: 1;
-        max-height: 3;
-        padding: 0 1;
-        background: #071418;
-        color: #6f969b;
-        overflow-y: auto;
+        height: auto; min-height: 1; max-height: 3; padding: 0 1;
+        background: #071418; color: #6f969b; overflow-y: auto;
     }
-
-    Screen.narrow #header-context {
-        display: none;
-    }
-
     Screen.narrow #inbox-pane {
-        width: 100%;
-        min-width: 0;
-        max-width: 100%;
+        width: 100%; min-width: 0; max-width: 100%;
         border-right: none;
     }
-
     Screen.narrow #chat-pane {
-        display: none;
-        width: 100%;
+        display: none; width: 100%;
     }
-
     Screen.narrow.chat-open #inbox-pane {
         display: none;
     }
-
     Screen.narrow.chat-open #chat-pane {
         display: block;
     }
-
     Screen.narrow #chat-title {
         padding: 1 1 0 1;
     }
-
     Screen.narrow #conversation {
         margin: 0;
     }
-
     Screen.narrow #composer {
         margin: 1 0;
     }
@@ -488,17 +638,30 @@ class MessengerApp(App[None]):
         self._status_priority = 0
         self._refresh_timer: Timer | None = None
 
+        self._message_widgets: dict[tuple[str, str, int], MessageWidget] = {}
+
+        self._media_ready: dict[str, Path] = {}
+        self._media_images: dict[str, PILImage.Image] = {}
+        self._media_poster: dict[str, Path] = {}
+        self._media_poster_images: dict[str, PILImage.Image] = {}
+        self._media_duration: dict[str, float] = {}
+        self._media_detected: dict[str, str] = {}
+        self._media_loading: set[str] = set()
+        self._media_image_loading: set[str] = set()
+        self._media_failed: set[str] = set()
+        self._media_queue: list[tuple[str, str, str]] = []
+        self._media_queue_thread: str | None = None
+        self._media_worker_running = False
+        self._media_worker_paused = False
+        self._album_cursor: dict[str, int] = {}
+        self._kitty_graphics = _kitty_graphics_supported()
+
     def compose(self) -> ComposeResult:
-        context = "DEMO | loading conversations" if self.demo else "LIVE | loading conversations"
-        yield Horizontal(
-            Static(Text("M/TUI", style="bold"), id="brand"),
-            Static(Text(context), id="header-context"),
-            id="header",
-        )
+        inbox_heading = "INBOX (DEMO)" if self.demo else "INBOX"
         yield Horizontal(
             Vertical(
                 Horizontal(
-                    Static(Text("INBOX", style="bold"), id="inbox-heading"),
+                    Static(Text(inbox_heading, style="bold"), id="inbox-heading"),
                     Static(Text("0"), id="inbox-count"),
                     id="inbox-meta",
                 ),
@@ -508,14 +671,7 @@ class MessengerApp(App[None]):
             ),
             Vertical(
                 Static(Text("No conversation open"), id="chat-title"),
-                ConversationLog(
-                    id="conversation",
-                    markup=False,
-                    highlight=False,
-                    wrap=True,
-                    min_width=0,
-                    max_lines=2000,
-                ),
+                ConversationView(id="conversation"),
                 Static(Text(""), id="reply-bar", markup=False),
                 ComposerInput(
                     placeholder="Select a conversation to reply",
@@ -539,8 +695,7 @@ class MessengerApp(App[None]):
         await self._refresh_conversations(manual=True)
         if not self._shutting_down:
             self._refresh_timer = self.set_interval(
-                self.AUTO_REFRESH_SECONDS,
-                self._refresh_tick,
+                self.AUTO_REFRESH_SECONDS, self._refresh_tick,
             )
 
     async def on_unmount(self) -> None:
@@ -575,15 +730,59 @@ class MessengerApp(App[None]):
         self.screen.set_class(self._selected_id is not None, "chat-open")
         self._update_shortcuts()
 
+    async def on_key(self, event: events.Key) -> None:
+        """App-level keys for when the message area or nothing has focus (F)."""
+        if self._shutting_down or self._modal_depth:
+            return
+        focused = self.focused
+        if self._selected_id is None:
+            return
+        on_message_area = isinstance(focused, ConversationView)
+        on_nothing = focused is None
+        if not (on_message_area or on_nothing):
+            return
+        if self._message_cursor_id is not None:
+            return
+        if event.key == "up":
+            event.stop()
+            event.prevent_default()
+            self._select_latest_message()
+        elif event.key == "down":
+            # Down with nothing selected returns to the composer (draft kept).
+            event.stop()
+            event.prevent_default()
+            self._save_draft()
+            composer = self.query_one("#composer", Input)
+            if not composer.disabled:
+                composer.focus()
+        elif (
+            event.character is not None
+            and event.character.isprintable()
+            and event.character != "/"
+        ):
+            event.stop()
+            event.prevent_default()
+            composer = self.query_one("#composer", Input)
+            if not composer.disabled:
+                composer.focus()
+                composer.insert_text_at_cursor(event.character)
+
     def _update_shortcuts(self) -> None:
         if not self._ui_ready:
             return
         narrow = self._width < self.NARROW_WIDTH
         actions = "F2 emoji | F3 image | F4 file | F5 save"
-        if self._message_cursor_id is not None:
+        message = self._message_for_cursor()
+        if self._message_cursor_id is not None and message is not None:
+            media_hint = ""
+            if message.attachment_id and not message.unsent:
+                kind = message.attachment_kind or "file"
+                if kind in {"image", "video"}:
+                    media_hint = " | o open/play"
             value = (
-                "Up/Down select | r reply | e react | u unsend (own only) | "
-                "Enter/Esc composer\nCtrl+r refresh | Ctrl+q quit"
+                "Up/Down select | c copy | r reply | e react | u unsend (own only)"
+                f"{media_hint} | Enter/Esc composer\n"
+                "Ctrl+r refresh | Ctrl+q quit"
             )
         elif self._reply_target is not None:
             value = (
@@ -645,16 +844,8 @@ class MessengerApp(App[None]):
         if not query:
             return list(self._conversations)
         return [
-            conversation
-            for conversation in self._conversations
-            if query
-            in " ".join(
-                (
-                    str(conversation.id),
-                    str(conversation.title),
-                    str(conversation.preview),
-                )
-            ).casefold()
+            c for c in self._conversations
+            if query in " ".join((str(c.id), str(c.title), str(c.preview))).casefold()
         ]
 
     async def _rebuild_inbox(self) -> None:
@@ -670,32 +861,21 @@ class MessengerApp(App[None]):
             scroll_offset = inbox.scroll_offset
             await inbox.clear()
             self._visible_conversations = filtered
-            items = [ConversationItem(conversation) for conversation in filtered]
+            items = [ConversationItem(c) for c in filtered]
             if items:
                 await inbox.extend(items)
             index = next(
-                (
-                    position
-                    for position, conversation in enumerate(filtered)
-                    if conversation.id == previous_id
-                ),
-                None,
+                (p for p, c in enumerate(filtered) if c.id == previous_id), None,
             )
             if index is None and filtered:
                 index = 0
             inbox.index = index
-            self._highlighted_id = (
-                str(filtered[index].id) if index is not None else None
-            )
+            self._highlighted_id = str(filtered[index].id) if index is not None else None
             count = self.query_one("#inbox-count", Static)
             count.update(Text(f"{len(filtered)}/{len(self._conversations)}"))
             if had_focus:
                 inbox.focus()
-            self.call_after_refresh(
-                self._restore_inbox_scroll,
-                inbox,
-                scroll_offset,
-            )
+            self.call_after_refresh(self._restore_inbox_scroll, inbox, scroll_offset)
 
     def _restore_inbox_scroll(self, inbox: ListView, offset: Offset) -> None:
         if self._shutting_down or not self._ui_ready:
@@ -741,11 +921,7 @@ class MessengerApp(App[None]):
         self._message_cursor_thread_id = None
 
     def _selectable_message_ids(self) -> list[str]:
-        return list(
-            dict.fromkeys(
-                message.id for message in self._current_messages if message.id
-            )
-        )
+        return list(dict.fromkeys(m.id for m in self._current_messages if m.id))
 
     def _message_for_cursor(self) -> Message | None:
         if (
@@ -759,16 +935,397 @@ class MessengerApp(App[None]):
                 return message
         return None
 
-    def _refresh_message_render(self) -> None:
+    # -- media helpers -----------------------------------------------------
+
+    def _cache_key_for(self, message: Message) -> str:
+        return media_cache_key(str(self._selected_id or ""), str(message.attachment_id))
+
+    def _media_display_for(self, message: Message) -> tuple[str | None, object | None, str]:
+        """Return (hint_text, PIL_image_or_None, kind) for a message.
+
+        Checks the disk cache first: if a cache file exists, it is
+        used without any RPC. Image decode happens off-thread.
+        """
+        if not message.attachment_id or message.unsent:
+            return None, None, ""
+        kind = message.attachment_kind or "file"
+        cache_key = self._cache_key_for(message)
+
+        if kind in {"audio", "file", ""}:
+            name = message.text or "attachment"
+            return f"File: {name}, press F5 to save", None, "file"
+
+        if kind not in {"image", "video"}:
+            return f"File: {message.text or 'attachment'}, press F5 to save", None, "file"
+
+        if cache_key in self._media_failed:
+            label = "Photo" if kind == "image" else "Video"
+            return f"{label} failed to load. Press o to retry.", None, kind
+
+        # check disk cache before anything else.
+        if cache_key not in self._media_ready:
+            self._try_load_from_disk_cache(message, cache_key, kind)
+
+        if cache_key in self._media_ready:
+            detected = self._media_detected.get(cache_key, kind)
+            is_video = detected in {"gif", "video"} or kind == "video"
+            if is_video:
+                duration = self._media_duration.get(cache_key)
+                label = "GIF" if detected == "gif" else "video"
+                if duration is not None and duration > 0:
+                    hint = f"\u25b6 {label} {format_duration(duration)}, press o to play"
+                else:
+                    # Duration unknown — omit it instead of showing 0:00.
+                    hint = f"\u25b6 {label}, press o to play"
+                poster_img = self._media_poster_images.get(cache_key)
+                if poster_img is not None:
+                    return hint, poster_img, "video"
+                if cache_key not in self._media_image_loading:
+                    self._load_poster_image_off_thread(cache_key)
+                return hint, None, "video"
+            # Image: return the loaded PIL image.
+            img = self._media_images.get(cache_key)
+            if img is not None:
+                return None, img, "image"
+            if cache_key not in self._media_image_loading:
+                self._load_media_image_off_thread(cache_key)
+            return "Loading photo...", None, "image"
+
+        if cache_key in self._media_loading:
+            label = "photo" if kind == "image" else "video"
+            return f"Loading {label}...", None, kind
+
+        if self._eligible_for_auto_download(message):
+            self._enqueue_media_download(message)
+            label = "photo" if kind == "image" else "video"
+            return f"Loading {label}...", None, kind
+
+        label = "Photo" if kind == "image" else "Video"
+        return f"{label} not downloaded. Press o to fetch.", None, kind
+
+    def _try_load_from_disk_cache(self, message: Message, cache_key: str, kind: str) -> None:
+        """reuse an existing cache file without any RPC."""
         thread_id = self._selected_id
+        if thread_id is None:
+            return
+        path = media_cache_path(thread_id, str(message.attachment_id))
+        if not path.exists():
+            return
+        # Touch mtime so the cap behaves as LRU.
+        try:
+            path.touch()
+        except OSError:
+            pass
+        self._media_ready[cache_key] = path
+        # Detect type off-thread and load the display image.
+        self.run_worker(
+            self._revalidate_cached_media(thread_id, str(message.attachment_id), cache_key, path),
+            name="m-tui-media-revalidate",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    async def _revalidate_cached_media(self, thread_id: str, attachment_id: str, cache_key: str, path: Path) -> None:
+        """Revalidate a disk-cached file off-thread."""
+        try:
+            data = await run_off_ui(lambda: path.read_bytes())
+            detected = await run_off_ui(detect_media_kind, data)
+            self._media_detected[cache_key] = detected
+            if detected in {"gif", "video"}:
+                if ffmpeg_available():
+                    try:
+                        duration = await run_off_ui(probe_video_duration, path)
+                        self._media_duration[cache_key] = duration
+                        poster = poster_cache_path(thread_id, attachment_id)
+                        if not poster.exists():
+                            await run_off_ui(extract_poster_frame, path, poster)
+                        self._media_poster[cache_key] = poster
+                        poster.touch()
+                    except MediaError:
+                        pass
+            self._load_media_image_off_thread(cache_key)
+            if thread_id == self._selected_id:
+                self._refresh_message_render(force=True)
+        except Exception:
+            self._media_failed.add(cache_key)
+            self._media_ready.pop(cache_key, None)
+            if thread_id == self._selected_id:
+                self._refresh_message_render(force=True)
+
+    def _load_media_image_off_thread(self, cache_key: str) -> None:
+        """decode the display image off the UI thread."""
+        path = self._media_ready.get(cache_key)
+        if path is None or cache_key in self._media_image_loading:
+            return
+        self._media_image_loading.add(cache_key)
+        self.run_worker(
+            self._do_load_media_image(cache_key, path),
+            name="m-tui-media-image",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    async def _do_load_media_image(self, cache_key: str, path: Path) -> None:
+        """Decode the display image off-thread.
+
+        For videos/GIFs, only the poster frame is decoded — never the video
+        file itself (Pillow cannot decode MP4). A missing or failed poster
+        is NOT a failure: the play hint still shows and 'o' still works.
+        """
+        detected = self._media_detected.get(cache_key, "image")
+        try:
+            if detected in {"gif", "video"}:
+                # Video/GIF: load only the poster frame, never the video file.
+                poster_path = self._media_poster.get(cache_key)
+                if poster_path is not None and poster_path.exists():
+                    try:
+                        poster_img = await run_off_ui(load_display_image, poster_path)
+                        self._media_poster_images[cache_key] = poster_img
+                    except MediaError:
+                        # Poster failed — still playable via 'o', just no picture.
+                        pass
+                # Do NOT mark as failed — the video is still playable.
+            else:
+                # Image: decode the image file directly.
+                img = await run_off_ui(load_display_image, path)
+                self._media_images[cache_key] = img
+                self._evict_decoded_images_lru(cache_key)
+        except MediaError:
+            # Only images can fail here; videos/GIFs never reach this branch.
+            if detected not in {"gif", "video"}:
+                self._media_failed.add(cache_key)
+        finally:
+            self._media_image_loading.discard(cache_key)
+            if self._selected_id is not None:
+                self._refresh_message_render(force=True)
+
+    def _evict_decoded_images_lru(self, keep_key: str) -> None:
+        """Bound memory: keep at most MAX_DECODED_IMAGES decoded images.
+
+        Evicts the ones farthest from the current view (by message order).
+        """
+        from .media import MAX_DECODED_IMAGES
+
+        if len(self._media_images) <= MAX_DECODED_IMAGES:
+            return
+        # Build ordered list of cache keys by message position.
+        ordered_keys: list[str] = []
+        for msg in self._current_messages:
+            if msg.attachment_id:
+                ck = self._cache_key_for(msg)
+                if ck in self._media_images and ck not in ordered_keys:
+                    ordered_keys.append(ck)
+        # Add any remaining keys not in current messages.
+        for ck in self._media_images:
+            if ck not in ordered_keys:
+                ordered_keys.append(ck)
+        # Evict from the start (farthest from view = oldest messages).
+        while len(self._media_images) > MAX_DECODED_IMAGES and ordered_keys:
+            victim = ordered_keys.pop(0)
+            if victim != keep_key:
+                self._media_images.pop(victim, None)
+
+    def _load_poster_image_off_thread(self, cache_key: str) -> None:
+        """Load the poster image off-thread for videos."""
+        poster_path = self._media_poster.get(cache_key)
+        if poster_path is None or cache_key in self._media_image_loading:
+            return
+        self._media_image_loading.add(cache_key)
+        self.run_worker(
+            self._do_load_poster_image(cache_key, poster_path),
+            name="m-tui-poster-image",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    async def _do_load_poster_image(self, cache_key: str, poster_path: Path) -> None:
+        try:
+            img = await run_off_ui(load_display_image, poster_path)
+            self._media_poster_images[cache_key] = img
+        except MediaError:
+            pass
+        finally:
+            self._media_image_loading.discard(cache_key)
+            if self._selected_id is not None:
+                self._refresh_message_render(force=True)
+
+    def _eligible_for_auto_download(self, message: Message) -> bool:
+        if not message.attachment_id or message.unsent:
+            return False
+        kind = message.attachment_kind or "file"
+        if kind not in {"image", "video"}:
+            return False
+        size = message.attachment_size
+        if size and size > MAX_AUTO_DOWNLOAD_BYTES:
+            return False
+        return True
+
+    def _enqueue_media_download(self, message: Message) -> None:
+        thread_id = self._selected_id
+        if thread_id is None or not message.attachment_id:
+            return
+        cache_key = self._cache_key_for(message)
         if (
-            thread_id is not None
-            and self._rendered_thread_id == thread_id
+            cache_key in self._media_ready
+            or cache_key in self._media_loading
+            or cache_key in self._media_failed
         ):
+            return
+        if self._media_queue_thread != thread_id:
+            self._media_queue.clear()
+            self._media_queue_thread = thread_id
+        entry = (thread_id, str(message.attachment_id), cache_key)
+        if entry not in self._media_queue:
+            # Newest first: insert at the front.
+            self._media_queue.insert(0, entry)
+        if not self._media_worker_running:
+            self._media_worker_running = True
+            self.run_worker(
+                self._run_media_queue(),
+                name="m-tui-media-queue",
+                exclusive=False,
+                exit_on_error=False,
+            )
+
+    async def _run_media_queue(self) -> None:
+        """Process the media download queue one item at a time.
+
+        keeps entries when a modal is open and resumes after;
+        (6c) cleans up stale .downloading files; (6d) keeps bytes in cache
+        but does not touch another chat's UI; (6e) no file reads on the UI
+        thread.
+        """
+        try:
+            while self._media_queue and not self._shutting_down:
+                # If a modal is open, pause and keep entries.
+                if self._modal_depth:
+                    self._media_worker_paused = True
+                    return
+                self._media_worker_paused = False
+                thread_id, attachment_id, cache_key = self._media_queue.pop(0)
+                if self._shutting_down:
+                    break
+                if thread_id != self._selected_id:
+                    continue
+                if cache_key in self._media_ready:
+                    continue
+                self._media_loading.add(cache_key)
+                self._refresh_message_render(force=True)
+                error: Exception | None = None
+                try:
+                    async with self._backend_lock:
+                        if self._shutting_down or thread_id != self._selected_id:
+                            continue
+                        await self._ensure_started_locked()
+                        target = media_cache_path(thread_id, attachment_id)
+                        tmp = target.with_suffix(".downloading")
+                        # Remove stale .downloading from a crash.
+                        tmp.unlink(missing_ok=True)
+                        await self.backend.download(thread_id, attachment_id, str(tmp))
+                    # Read bytes off the UI thread.
+                    data = await run_off_ui(lambda: tmp.read_bytes())
+                    await run_off_ui(lambda: tmp.unlink(missing_ok=True))
+                    # Check the message wasn't unsent during the download.
+                    # If it was, discard the result entirely.
+                    msg_still_valid = any(
+                        m.attachment_id == attachment_id and not m.unsent
+                        for m in self._current_messages
+                    )
+                    if not msg_still_valid and thread_id == self._selected_id:
+                        # Message was unsent or removed during download.
+                        continue
+                    detected = await run_off_ui(detect_media_kind, data)
+                    stored = await run_off_ui(store_in_cache, thread_id, attachment_id, data)
+                    # Keep bytes in cache even if chat changed.
+                    self._media_detected[cache_key] = detected
+                    self._media_ready[cache_key] = stored
+                    if detected in {"gif", "video"}:
+                        if ffmpeg_available():
+                            try:
+                                duration = await run_off_ui(probe_video_duration, stored)
+                                self._media_duration[cache_key] = duration
+                                poster = poster_cache_path(thread_id, attachment_id)
+                                await run_off_ui(extract_poster_frame, stored, poster)
+                                self._media_poster[cache_key] = poster
+                            except Exception:
+                                # Poster/duration are nice-to-have; a failure
+                                # here must never mark the download as failed.
+                                pass
+                    # Load the display image off-thread.
+                    self._load_media_image_off_thread(cache_key)
+                except Exception as exc:
+                    error = exc
+                finally:
+                    self._media_loading.discard(cache_key)
+                if self._shutting_down:
+                    break
+                # Only touch UI if still on the same chat.
+                if thread_id != self._selected_id:
+                    continue
+                if error is not None and cache_key not in self._media_ready:
+                    self._media_failed.add(cache_key)
+                self._refresh_message_render(force=True)
+        finally:
+            self._media_worker_running = False
+            # Resume if entries remain and no modal is open.
+            if self._media_queue and not self._shutting_down and not self._modal_depth:
+                self._media_worker_running = True
+                self.run_worker(
+                    self._run_media_queue(),
+                    name="m-tui-media-queue",
+                    exclusive=False,
+                    exit_on_error=False,
+                )
+
+    def _resume_media_queue(self) -> None:
+        """Fix 6a: called when a modal closes to resume a paused queue."""
+        if (
+            self._media_queue
+            and not self._media_worker_running
+            and not self._shutting_down
+            and not self._modal_depth
+        ):
+            self._media_worker_running = True
+            self.run_worker(
+                self._run_media_queue(),
+                name="m-tui-media-queue",
+                exclusive=False,
+                exit_on_error=False,
+            )
+
+    def _retry_media_download(self, message: Message) -> None:
+        thread_id = self._selected_id
+        if thread_id is None or not message.attachment_id:
+            return
+        cache_key = self._cache_key_for(message)
+        self._media_failed.discard(cache_key)
+        self._enqueue_media_download(message)
+        self._refresh_message_render(force=True)
+
+    def _invalidate_media_for_unsent(self, thread_id: str, message: Message) -> None:
+        """delete cached media using the PREVIOUS attachment ids."""
+        if not message.attachment_id:
+            return
+        cache_key = media_cache_key(thread_id, str(message.attachment_id))
+        delete_cached_media(thread_id, str(message.attachment_id))
+        self._media_ready.pop(cache_key, None)
+        self._media_images.pop(cache_key, None)
+        self._media_poster.pop(cache_key, None)
+        self._media_poster_images.pop(cache_key, None)
+        self._media_duration.pop(cache_key, None)
+        self._media_detected.pop(cache_key, None)
+        self._media_failed.discard(cache_key)
+        self._media_loading.discard(cache_key)
+        self._media_image_loading.discard(cache_key)
+
+    # -- message rendering -------------------------------------------------
+
+    def _refresh_message_render(self, *, force: bool = False) -> None:
+        thread_id = self._selected_id
+        if thread_id is not None and self._rendered_thread_id == thread_id:
             self._render_messages(
-                thread_id,
-                self._current_messages,
-                preserve_scroll=True,
+                thread_id, self._current_messages,
+                preserve_scroll=True, force=force,
             )
         self._update_shortcuts()
 
@@ -790,25 +1347,65 @@ class MessengerApp(App[None]):
         return True
 
     def _select_latest_message(self) -> None:
+        """when scrolled up, select the lowest visible message;
+        otherwise select the newest."""
         message_ids = self._selectable_message_ids()
         if self._selected_id is None or not message_ids:
             self._set_status(
                 "No messages with stable IDs are available to select.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return
         self._save_draft()
+        view = self.query_one("#conversation", ConversationView)
+        # Use content_region height; scrollable_content_region can be 0 in
+        # headless/test environments before layout settles.
+        view_height = view.content_region.height or view.size.height or 24
+        scroll_y = view.scroll_offset.y
+        # Check if the user has scrolled up from the bottom.
+        at_bottom = (
+            scroll_y + view_height >= view.virtual_size.height - 2
+        )
+        if at_bottom:
+            target_id = message_ids[-1]
+        else:
+            # Find the lowest visible message widget.
+            target_id = message_ids[-1]  # fallback
+            best_y = -1
+            for mid in message_ids:
+                for (key_id, _aid, _occ), widget in self._message_widgets.items():
+                    if key_id != mid:
+                        continue
+                    widget_y = widget.virtual_region.y
+                    if scroll_y <= widget_y < scroll_y + view_height:
+                        if widget_y > best_y:
+                            best_y = widget_y
+                            target_id = mid
+                    break
         self._message_cursor_thread_id = self._selected_id
-        self._message_cursor_id = message_ids[-1]
-        self.query_one("#conversation", ConversationLog).focus()
-        self._refresh_message_render()
+        self._message_cursor_id = target_id
+        self._album_cursor[target_id] = 0
+        view.focus()
+        self._refresh_message_render(force=True)
+        self._scroll_to_message(target_id)
         self._set_status(
             "Message selected. Up/Down move; r replies; e reacts; u unsends own; Esc keeps the draft.",
-            priority=1,
-            force=True,
+            priority=1, force=True,
         )
+
+    def _scroll_to_message(self, message_id: str) -> None:
+        """Scroll the active album part (or first part) into view."""
+        self.query_one("#conversation", ConversationView).release_anchor()
+        active_idx = self._album_cursor.get(message_id, 0)
+        for (key_id, _aid, occ), widget in self._message_widgets.items():
+            if key_id == message_id and occ == active_idx:
+                self.call_after_refresh(widget.scroll_visible, animate=False)
+                return
+        # Fallback: first widget with this message id.
+        for (key_id, _aid, _occ), widget in self._message_widgets.items():
+            if key_id == message_id:
+                self.call_after_refresh(widget.scroll_visible, animate=False)
+                return
 
     def _move_message_selection(self, delta: int) -> None:
         message_ids = self._selectable_message_ids()
@@ -816,9 +1413,36 @@ class MessengerApp(App[None]):
         if current_id not in message_ids:
             return
         current_index = message_ids.index(current_id)
-        new_index = max(0, min(len(message_ids) - 1, current_index + delta))
+        new_index = current_index + delta
+        if new_index >= len(message_ids):
+            self._exit_message_selection()
+            return
+        new_index = max(0, new_index)
         self._message_cursor_id = message_ids[new_index]
-        self._refresh_message_render()
+        # reset album cursor when moving to a different message.
+        self._album_cursor[self._message_cursor_id] = 0
+        self._refresh_message_render(force=True)
+        self._scroll_to_message(self._message_cursor_id)
+
+    def _move_album_selection(self, delta: int) -> None:
+        """move between parts of the selected message's album."""
+        if self._message_cursor_id is None:
+            return
+        mid = self._message_cursor_id
+        # Count parts of this message (album size).
+        parts = [m for m in self._current_messages if str(m.id) == mid]
+        if len(parts) <= 1:
+            return
+        current = self._album_cursor.get(mid, 0)
+        new_idx = max(0, min(len(parts) - 1, current + delta))
+        if new_idx != current:
+            self._album_cursor[mid] = new_idx
+            self._refresh_message_render(force=True)
+            # Scroll the active part into view.
+            for (key_id, _aid, occ), widget in self._message_widgets.items():
+                if key_id == mid and occ == new_idx:
+                    self.call_after_refresh(widget.scroll_visible, animate=False)
+                    break
 
     def _exit_message_selection(self) -> None:
         thread_id = self._selected_id
@@ -826,28 +1450,63 @@ class MessengerApp(App[None]):
         self._refresh_message_render()
         if thread_id is not None and not self._sending and not self._transferring:
             self.query_one("#composer", Input).focus()
-        self._set_status(
-            "Composer focused; draft preserved.",
-            priority=1,
-            force=True,
-        )
+        self._set_status("Composer focused; draft preserved.", priority=1, force=True)
+
+    def _handle_message_click(self, widget_key: tuple[str, str, int]) -> None:
+        """clicking a message selects it; clicking an album part
+        also sets the active album index."""
+        if self._shutting_down or self._modal_depth:
+            return
+        if self._selected_id is None:
+            return
+        message_id, _attachment_id, occurrence = widget_key
+        if message_id not in self._selectable_message_ids():
+            return
+        self._save_draft()
+        self._message_cursor_thread_id = self._selected_id
+        self._message_cursor_id = message_id
+        # Set the active album part to the clicked one.
+        self._album_cursor[message_id] = occurrence
+        self.query_one("#conversation", ConversationView).focus()
+        self._refresh_message_render(force=True)
 
     async def _handle_message_log_key(self, event: events.Key) -> None:
         if (
             self._shutting_down
             or self._modal_depth
-            or self._message_cursor_id is None
-            or not self.query_one("#conversation", ConversationLog).has_focus
+            or not self.query_one("#conversation", ConversationView).has_focus
         ):
+            return
+        if self._message_cursor_id is None:
+            if event.key == "up":
+                event.stop()
+                event.prevent_default()
+                self._select_latest_message()
+            elif event.key == "down":
+                # Down with nothing selected returns to the composer.
+                event.stop()
+                event.prevent_default()
+                self._save_draft()
+                composer = self.query_one("#composer", Input)
+                if not composer.disabled:
+                    composer.focus()
             return
         if event.key in {"up", "down"}:
             event.stop()
             event.prevent_default()
             self._move_message_selection(-1 if event.key == "up" else 1)
+        elif event.key in {"left", "right"}:
+            # Left/Right moves between parts of a selected album.
+            event.stop()
+            event.prevent_default()
+            self._move_album_selection(-1 if event.key == "left" else 1)
         elif event.key in {"escape", "enter"}:
             event.stop()
             event.prevent_default()
             self._exit_message_selection()
+        elif event.key == "c" and (message := self._message_for_cursor()) is not None and not message.unsent:
+            self.copy_to_clipboard(self.screen.get_selected_text() or message.text)
+            self._set_status("Copied.", tone="ok", priority=2, force=True)
         elif event.key == "r":
             event.stop()
             event.prevent_default()
@@ -860,6 +1519,167 @@ class MessengerApp(App[None]):
             event.stop()
             event.prevent_default()
             await self._begin_unsend()
+        elif event.key == "o":
+            event.stop()
+            event.prevent_default()
+            await self._open_selected_media()
+
+    async def _open_selected_media(self) -> None:
+        """'o' opens the active album part (or first); uses the
+        safely decoded PIL image for photos."""
+        captured = self._action_message("open")
+        if captured is None:
+            return
+        thread_id, message_id, message = captured
+        if not message.attachment_id:
+            self._set_status(
+                "The selected message has no attachment.",
+                tone="busy", priority=1, force=True,
+            )
+            return
+        kind = message.attachment_kind or "file"
+
+        if kind in {"audio", "file", ""}:
+            self._set_status("Press F5 to save this file.", priority=1, force=True)
+            return
+
+        # find the active album part's message.
+        active_idx = self._album_cursor.get(message_id, 0)
+        album_parts = [m for m in self._current_messages if str(m.id) == message_id]
+        if album_parts and active_idx < len(album_parts):
+            message = album_parts[active_idx]
+
+        cache_key = self._cache_key_for(message)
+
+        if cache_key in self._media_failed:
+            self._retry_media_download(message)
+            self._set_status("Retrying download...", tone="busy", priority=1, force=True)
+            return
+
+        if cache_key not in self._media_ready:
+            self._retry_media_download(message)
+            self._set_status("Downloading...", tone="busy", priority=1, force=True)
+            return
+
+        path = self._media_ready[cache_key]
+        detected = self._media_detected.get(cache_key, kind)
+
+        if detected == "image" and kind == "image":
+            # Load a larger, viewer-sized decode off-thread from the cache
+            # file — do NOT reuse the inline thumbnail.
+            self._set_status("Loading full-size photo...", tone="busy", priority=1, force=True)
+            try:
+                from .media import VIEWER_IMAGE_MAX_PX
+                viewer_img = await run_off_ui(
+                    load_display_image,
+                    path,
+                    VIEWER_IMAGE_MAX_PX[0],
+                    VIEWER_IMAGE_MAX_PX[1],
+                )
+            except MediaError:
+                self._set_status(
+                    "Photo failed to load. Press o to retry.",
+                    tone="error", priority=2, force=True,
+                )
+                return
+            await self._push_modal(
+                PhotoViewer(viewer_img),
+                thread_id,
+                lambda _r: self._photo_viewer_closed(thread_id, message_id),
+            )
+        elif detected in {"gif", "video"} or kind == "video":
+            await self._play_video(thread_id, message_id, path, detected == "gif")
+        else:
+            self._set_status("Press F5 to save this attachment.", priority=1, force=True)
+
+    async def _photo_viewer_closed(self, thread_id: str, message_id: str) -> None:
+        self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
+
+    async def _play_video(self, thread_id: str, message_id: str, path: Path, loop: bool) -> None:
+        """play video/GIF in mpv with all safety and UX fixes."""
+        if not mpv_available():
+            self._set_status(
+                "mpv is not installed; cannot play video. Press F5 to save it instead.",
+                tone="error", priority=2, force=True,
+            )
+            return
+        # Private input.conf binding ESC and q to quit.
+        import tempfile
+        conf_dir = Path(tempfile.mkdtemp(prefix="m-tui-mpv-"))
+        input_conf = write_mpv_input_conf(conf_dir)
+        # GIFs loop; videos don't.
+        args = build_mpv_args(
+            path, loop=loop, kitty_graphics=self._kitty_graphics,
+            input_conf_path=input_conf,
+        )
+        # Capture scroll position and focus before suspending.
+        view = self.query_one("#conversation", ConversationView)
+        saved_scroll = view.scroll_offset
+        saved_focus = self.focused
+        self._set_status("Playing in mpv; press q or Esc to return.", priority=1, force=True)
+        exit_code = 0
+        try:
+            with self.suspend():
+                # No timeout: long videos must not be killed.
+                result = subprocess.run(args, check=False)
+                exit_code = result.returncode
+        except OSError as exc:
+            self._set_status(f"Could not launch mpv: {exc}", tone="error", priority=2, force=True)
+        finally:
+            # Cleanup the private input.conf.
+            try:
+                input_conf.unlink(missing_ok=True)
+                conf_dir.rmdir()
+            except OSError:
+                pass
+        # Nonzero exit shows a clear message.
+        if exit_code != 0:
+            self._set_status(
+                f"mpv exited with code {exit_code}; returned to the chat.",
+                tone="error", priority=2, force=True,
+            )
+        # Repaint without recomposing the app: refresh layout and re-send
+        # only the image widgets so kitty re-transmits them.
+        self.refresh(layout=True)
+        self.call_after_refresh(self._restore_after_suspend, thread_id, message_id, saved_scroll, saved_focus)
+
+    def _restore_after_suspend(self, thread_id: str, message_id: str, saved_scroll: Offset, saved_focus: object) -> None:
+        """Restore scroll, focus, and re-send image widgets after mpv exits.
+
+        Does NOT recompose the app — only refreshes layout and replaces
+        image widgets so their terminal images are re-transmitted.
+        """
+        if self._shutting_down or self._selected_id != thread_id:
+            return
+        view = self.query_one("#conversation", ConversationView)
+        view.scroll_to(x=saved_scroll.x, y=saved_scroll.y, animate=False)
+        # Re-send image widgets: replace each ImageWidget with a fresh one
+        # so the terminal re-receives the image data.
+        self._resend_image_widgets()
+        if (
+            self._message_cursor_thread_id == thread_id
+            and self._message_cursor_id == message_id
+            and self._message_for_cursor() is not None
+        ):
+            view.focus()
+        else:
+            self.query_one("#composer", Input).focus()
+
+    def _resend_image_widgets(self) -> None:
+        """Replace each image widget with a fresh instance so kitty
+        re-transmits the image data after the terminal was cleared by mpv."""
+        for widget in self._message_widgets.values():
+            old_image = widget._image_widget
+            if old_image is not None and widget._media_image is not None:
+                # Create a fresh ImageWidget with the same PIL image.
+                # Use remove+mount since Widget.replace may not exist.
+                new_image = ImageWidget(widget._media_image, classes="message-media")
+                try:
+                    old_image.remove()
+                    widget.mount(new_image, before=0)
+                    widget._image_widget = new_image
+                except Exception:
+                    pass
 
     def _action_message(self, action: str) -> tuple[str, str, Message] | None:
         thread_id = self._selected_id
@@ -867,25 +1687,19 @@ class MessengerApp(App[None]):
         if thread_id is None or self._message_cursor_id is None or message is None:
             self._set_status(
                 f"Select a message before using {action}.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return None
         if self._sending or self._transferring:
             self._set_status(
                 "Another action is already in progress; your draft is safe.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return None
         if message.unsent:
             self._set_status(
                 "Unsent messages are not actionable.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return None
         return thread_id, str(message.id), message
@@ -904,7 +1718,7 @@ class MessengerApp(App[None]):
             and self._message_cursor_id == message_id
             and self._message_for_cursor() is not None
         ):
-            self.query_one("#conversation", ConversationLog).focus()
+            self.query_one("#conversation", ConversationView).focus()
         else:
             self.query_one("#composer", Input).focus()
 
@@ -920,69 +1734,42 @@ class MessengerApp(App[None]):
         conversation = self._conversation_for(thread_id)
         return str(conversation.title) if conversation is not None else thread_id
 
-    def _update_header(self) -> None:
-        if not self._ui_ready:
-            return
-        mode = "DEMO" if self.demo else "LIVE"
-        count = len(self._conversations)
-        thread_id = self._selected_id
-        conversation = self._conversation_for(thread_id)
-        if thread_id is None:
-            context = f"{mode} | {count} chats | no chat open"
-        else:
-            title = self._title_for(thread_id)
-            encrypted = " | ENCRYPTED" if conversation and conversation.encrypted else ""
-            context = f"{mode} | {count} chats | {title}{encrypted}"
-            if self._rendered_thread_id == thread_id:
-                context += f" | {len(self._current_messages)} messages"
-        self.query_one("#header-context", Static).update(Text(context))
-
     def _set_chat_chrome(self) -> None:
         if not self._ui_ready:
             return
         thread_id = self._selected_id
-        title = (
-            self._title_for(thread_id)
-            if thread_id is not None
-            else "No conversation open"
-        )
-        conversation = self._conversation_for(thread_id)
-        if conversation is not None and conversation.encrypted:
-            title += " [ENCRYPTED]"
+        title = self._title_for(thread_id) if thread_id is not None else "No conversation open"
         self.query_one("#chat-title", Static).update(Text(title, style="bold"))
         composer = self.query_one("#composer", Input)
         composer.placeholder = (
-            f"Message {title}"
-            if thread_id is not None
-            else "Select a conversation to reply"
+            f"Message {title}" if thread_id is not None else "Select a conversation to reply"
         )
-        composer.disabled = (
-            self._sending or self._transferring or thread_id is None
-        )
+        composer.disabled = self._sending or self._transferring or thread_id is None
         self.screen.set_class(thread_id is not None, "chat-open")
         self._update_shortcuts()
-        self._update_header()
+
+    def _clear_conversation_view(self) -> ConversationView:
+        view = self.query_one("#conversation", ConversationView)
+        self._message_widgets.clear()
+        view.remove_children()
+        return view
 
     def _render_welcome(self) -> None:
-        log = self.query_one("#conversation", ConversationLog)
-        log.clear()
-        log.write(Text("Select a conversation and press Enter to read it.", style="#86aeb2"))
-        log.write(Text("Nothing is opened automatically.", style="#527a80"))
+        view = self._clear_conversation_view()
+        view.mount(Static(Text("Select a conversation and press Enter to read it.", style="#86aeb2")))
+        view.mount(Static(Text("Nothing is opened automatically.", style="#527a80")))
         self._rendered_thread_id = None
         self._current_messages = []
         self._clear_message_selection()
         self._rendered_cursor_id = None
-        self._update_header()
 
     def _render_loading(self) -> None:
-        log = self.query_one("#conversation", ConversationLog)
-        log.clear()
-        log.write(Text("Loading messages...", style="#5eead4"))
+        view = self._clear_conversation_view()
+        view.mount(Static(Text("Loading messages...", style="#5eead4")))
         self._rendered_thread_id = None
         self._current_messages = []
         self._clear_message_selection()
         self._rendered_cursor_id = None
-        self._update_header()
 
     def _render_messages(
         self,
@@ -990,6 +1777,7 @@ class MessengerApp(App[None]):
         messages: list[Message],
         *,
         preserve_scroll: bool = False,
+        force: bool = False,
     ) -> None:
         selection_lost = False
         cursor_id = (
@@ -1000,83 +1788,139 @@ class MessengerApp(App[None]):
         if self._message_cursor_thread_id is not None and cursor_id is None:
             self._clear_message_selection()
             selection_lost = True
-        elif cursor_id is not None and not any(
-            message.id == cursor_id for message in messages
-        ):
+        elif cursor_id is not None and not any(m.id == cursor_id for m in messages):
             self._clear_message_selection()
             cursor_id = None
             selection_lost = True
         same_thread = self._rendered_thread_id == thread_id
         if (
-            same_thread
+            not force
+            and same_thread
             and messages == self._current_messages
             and cursor_id == self._rendered_cursor_id
         ):
             return
-        log = self.query_one("#conversation", ConversationLog)
-        scroll_offset = log.scroll_offset if preserve_scroll and same_thread else None
-        log.clear()
-        if not messages:
-            log.write(Text("No messages yet. Say hello.", style="#86aeb2"))
-        for message in messages:
-            selected = bool(message.id) and message.id == cursor_id
-            sender = str(message.sender)
-            if message.reply_to is not None:
-                quoted = Text(
-                    f"Reply to {message.reply_to.sender}: {message.reply_to.text}",
-                    style="#86aeb2",
-                )
-                if selected:
-                    quoted.stylize("reverse")
-                log.write(quoted)
-            line = Text()
-            line.append(
-                sender,
-                style="bold #5eead4" if sender == "You" else "bold #f0abfc",
+        view = self.query_one("#conversation", ConversationView)
+        scroll_offset = view.scroll_offset if preserve_scroll and same_thread else None
+        # detect if user is at the bottom before re-render.
+        was_at_bottom = False
+        if same_thread and preserve_scroll:
+            view_height = view.content_region.height or view.size.height or 24
+            was_at_bottom = view.is_pinned or (
+                view.scroll_offset.y + view_height
+                >= view.virtual_size.height - 2
             )
-            line.append("  ")
-            if message.unsent:
-                line.append("Message unsent", style="dim #86aeb2")
-            else:
-                line.append(str(message.text))
-            if message.attachment_id and not message.unsent:
-                line.append(
-                    f" [attachment: {message.attachment_id}]",
-                    style="#86aeb2",
-                )
-            if selected:
-                line.stylize("reverse")
-            log.write(line)
-            if message.reactions and not message.unsent:
-                reaction_line = Text("Reactions: ", style="#86aeb2")
-                for position, reaction in enumerate(message.reactions):
-                    if position:
-                        reaction_line.append("  ")
-                    label = f"{reaction.emoji} {reaction.count}"
-                    if reaction.mine:
-                        label += " (you)"
-                    reaction_line.append(
-                        label,
-                        style="#5eead4" if reaction.mine else "#d7e6e8",
+
+        entries = self._compute_widget_keys(messages)
+        desired_keys = [key for _, key, _, _ in entries]
+
+        if not same_thread:
+            self._message_widgets.clear()
+            view.remove_children()
+            if not messages:
+                view.mount(Static(Text("No messages yet. Say hello.", style="#86aeb2")))
+            for msg, key, album_idx, album_size in entries:
+                widget = self._build_message_widget(msg, cursor_id, key, album_idx, album_size)
+                self._message_widgets[key] = widget
+                view.mount(widget)
+        else:
+            desired_set = set(desired_keys)
+            current_set = set(self._message_widgets.keys())
+
+            for key in current_set - desired_set:
+                widget = self._message_widgets.pop(key)
+                widget.remove()
+
+            previous_widget: MessageWidget | None = None
+            for msg, key, album_idx, album_size in entries:
+                media_text, media_image, media_kind = self._media_display_for(msg)
+                selected = bool(msg.id) and str(msg.id) == cursor_id
+                active_idx = self._album_cursor.get(str(msg.id), 0)
+                is_active = selected and album_idx == active_idx
+                existing = self._message_widgets.get(key)
+                if existing is not None:
+                    existing.update(
+                        msg, selected=selected,
+                        album_index=album_idx, album_size=album_size,
+                        media_text=media_text, media_image=media_image,
+                        media_kind=media_kind,
                     )
-                if selected:
-                    reaction_line.stylize("reverse")
-                log.write(reaction_line)
+                    existing.set_album_active(is_active)
+                    previous_widget = existing
+                else:
+                    widget = self._build_message_widget(msg, cursor_id, key, album_idx, album_size)
+                    widget.set_album_active(is_active)
+                    self._message_widgets[key] = widget
+                    if previous_widget is not None:
+                        view.mount(widget, after=previous_widget)
+                    else:
+                        view.mount(widget, before=0)
+                    previous_widget = widget
+
         self._current_messages = list(messages)
         self._rendered_thread_id = thread_id
         self._rendered_cursor_id = cursor_id
-        self._update_header()
         self._update_shortcuts()
-        if selection_lost and log.has_focus:
-            self.call_after_refresh(self._restore_composer_focus, thread_id)
+        if selection_lost:
+            if view.has_focus or (self._selected_id is not None and self.focused is None):
+                self.call_after_refresh(self._restore_composer_focus, thread_id)
         if scroll_offset is None:
             self.call_after_refresh(self._scroll_to_end, thread_id)
+        elif was_at_bottom:
+            # stay at bottom as pictures load and grow.
+            self.call_after_refresh(self._scroll_to_end, thread_id)
         else:
-            self.call_after_refresh(
-                self._restore_message_scroll,
-                thread_id,
-                scroll_offset,
-            )
+            self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
+
+    def _build_message_widget(
+        self,
+        message: Message,
+        cursor_id: str | None,
+        widget_key: tuple[str, str, int],
+        album_index: int = 0,
+        album_size: int = 1,
+    ) -> MessageWidget:
+        media_text, media_image, media_kind = self._media_display_for(message)
+        active_album_idx = self._album_cursor.get(str(message.id), 0)
+        return MessageWidget(
+            message,
+            widget_key=widget_key,
+            selected=bool(message.id) and str(message.id) == cursor_id,
+            album_index=album_index,
+            album_size=album_size,
+            media_text=media_text,
+            media_image=media_image,
+            media_kind=media_kind,
+        )
+
+    def _compute_widget_keys(
+        self, messages: list[Message]
+    ) -> list[tuple[Message, tuple[str, str, int], int, int]]:
+        """compute (message, widget_key, album_index, album_size) for each.
+
+        Messages sharing the same id form an album; each attachment gets its
+        own widget keyed by (id, attachment_id, occurrence).
+        """
+        result: list[tuple[Message, tuple[str, str, int], int, int]] = []
+        # Group by message id to compute album sizes.
+        id_counts: dict[str, int] = {}
+        for m in messages:
+            mid = str(m.id)
+            id_counts[mid] = id_counts.get(mid, 0) + 1
+        id_seen: dict[str, int] = {}
+        att_seen: dict[tuple[str, str], int] = {}
+        for m in messages:
+            mid = str(m.id)
+            aid = str(m.attachment_id)
+            idx = id_seen.get(mid, 0)
+            id_seen[mid] = idx + 1
+            occ_key = (mid, aid)
+            occ = att_seen.get(occ_key, 0)
+            att_seen[occ_key] = occ + 1
+            album_size = id_counts[mid]
+            widget_key = (mid, aid, occ)
+            result.append((m, widget_key, idx, album_size))
+        return result
 
     def _scroll_to_end(self, thread_id: str) -> None:
         if (
@@ -1085,7 +1929,8 @@ class MessengerApp(App[None]):
             or self._rendered_thread_id != thread_id
         ):
             return
-        self.query_one("#conversation", ConversationLog).scroll_end(animate=False)
+        # Anchoring keeps the newest message in view while pictures load and grow.
+        self.query_one("#conversation", ConversationView).anchor()
 
     def _restore_message_scroll(self, thread_id: str, offset: Offset) -> None:
         if (
@@ -1094,20 +1939,17 @@ class MessengerApp(App[None]):
             or self._rendered_thread_id != thread_id
         ):
             return
-        self.query_one("#conversation", ConversationLog).scroll_to(
-            x=offset.x,
-            y=offset.y,
-            animate=False,
+        self.query_one("#conversation", ConversationView).scroll_to(
+            x=offset.x, y=offset.y, animate=False,
         )
 
     def _render_load_error(self, thread_id: str, exc: Exception) -> None:
         if self._rendered_thread_id == thread_id:
             return
-        log = self.query_one("#conversation", ConversationLog)
-        log.clear()
-        log.write(Text("Could not load messages.", style="bold #fda4af"))
-        log.write(Text(self._exception_text(exc)))
-        log.write(Text("Press Ctrl+r to retry or Esc to go back.", style="#86aeb2"))
+        view = self._clear_conversation_view()
+        view.mount(Static(Text("Could not load messages.", style="bold #fda4af")))
+        view.mount(Static(Text(self._exception_text(exc))))
+        view.mount(Static(Text("Press Ctrl+r to retry or Esc to go back.", style="#86aeb2")))
 
     async def _refresh_conversations(self, *, manual: bool = False) -> bool:
         if self._shutting_down or self._modal_depth:
@@ -1115,12 +1957,7 @@ class MessengerApp(App[None]):
         self._conversation_generation += 1
         generation = self._conversation_generation
         self._refreshing = True
-        self._set_status(
-            "Refreshing conversations...",
-            tone="busy",
-            priority=0,
-            force=manual,
-        )
+        self._set_status("Refreshing conversations...", tone="busy", priority=0, force=manual)
         conversations: list[Conversation] | None = None
         error: Exception | None = None
         try:
@@ -1148,9 +1985,7 @@ class MessengerApp(App[None]):
         if error is not None:
             self._set_status(
                 f"Refresh failed: {self._exception_text(error)}. Press Ctrl+r to retry.",
-                tone="error",
-                priority=2,
-                force=manual,
+                tone="error", priority=2, force=manual,
             )
             return False
 
@@ -1161,12 +1996,9 @@ class MessengerApp(App[None]):
         if changed:
             await self._rebuild_inbox()
             self._set_chat_chrome()
-        else:
-            self._update_header()
         self._set_status(
             f"{len(self._conversations)} conversations. Enter opens a chat; / searches.",
-            tone="ok",
-            priority=1 if manual else 0,
+            tone="ok", priority=1 if manual else 0,
         )
         return True
 
@@ -1214,19 +2046,35 @@ class MessengerApp(App[None]):
             self._render_load_error(thread_id, error)
             self._set_status(
                 f"Could not load messages: {self._exception_text(error)}. Press Ctrl+r to retry.",
-                tone="error",
-                priority=2,
+                tone="error", priority=2,
             )
             return
-        self._render_messages(
-            thread_id,
-            list(messages or []),
-            preserve_scroll=preserve_scroll,
-        )
+        new_messages = list(messages or [])
+        for old in self._current_messages:
+            if not old.attachment_id or not old.id:
+                continue
+            # Find the same message in the new list (by id + attachment_id
+            # for album parts, or just by id for non-album messages).
+            match = next(
+                (
+                    m for m in new_messages
+                    if m.id == old.id
+                    and (m.attachment_id == old.attachment_id or not m.attachment_id)
+                ),
+                None,
+            )
+            if match is None:
+                # Message dropped out of the loaded window entirely — do NOT
+                # delete the cache; it may still exist on the backend.
+                continue
+            # Message is still present. Delete cache only if it was unsent
+            # or its attachment was removed.
+            if match.unsent or (old.attachment_id and not match.attachment_id):
+                self._invalidate_media_for_unsent(thread_id, old)
+        self._render_messages(thread_id, new_messages, preserve_scroll=preserve_scroll)
         self._set_status(
-            f"{len(messages or [])} messages. Enter sends; Esc goes back.",
-            tone="ok",
-            priority=0 if preserve_scroll else 1,
+            f"{len(new_messages)} messages. Enter sends; Esc goes back.",
+            tone="ok", priority=0 if preserve_scroll else 1,
         )
 
     async def _open_conversation(self, thread_id: str) -> None:
@@ -1248,14 +2096,14 @@ class MessengerApp(App[None]):
         self._highlighted_id = str(thread_id)
         self._message_generation += 1
         generation = self._message_generation
+        self._media_queue.clear()
+        self._media_queue_thread = None
         self._set_chat_chrome()
         self._set_composer_value(self._drafts.get(self._selected_id, ""))
         self._render_loading()
         self._set_status(
             f"Opening {self._title_for(self._selected_id)}...",
-            tone="busy",
-            priority=1,
-            force=True,
+            tone="busy", priority=1, force=True,
         )
         if self._sending or self._transferring:
             self._focus_composer_when_idle = True
@@ -1269,17 +2117,13 @@ class MessengerApp(App[None]):
         if self._transferring:
             self._set_status(
                 "A transfer is already in progress; your draft is safe.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return
         if self._sending:
             self._set_status(
                 "A send is already in progress; your draft is safe.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return
         thread_id = self._selected_id
@@ -1287,18 +2131,14 @@ class MessengerApp(App[None]):
         if thread_id is None:
             self._set_status(
                 "Open a conversation before sending.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return
         text = composer.value
         if not text.strip():
             self._set_status(
                 "Type a message before pressing Enter.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return
 
@@ -1315,9 +2155,7 @@ class MessengerApp(App[None]):
             "Sending reply... composer locked to prevent duplicate sends."
             if reply_target is not None
             else "Sending... composer locked to prevent duplicate sends.",
-            tone="busy",
-            priority=1,
-            force=True,
+            tone="busy", priority=1, force=True,
         )
         error: Exception | None = None
         try:
@@ -1343,9 +2181,7 @@ class MessengerApp(App[None]):
                 action = "Reply" if reply_target is not None else "Send"
                 self._set_status(
                     f"{action} failed: {self._exception_text(error)}. Draft kept; press Enter to retry.",
-                    tone="error",
-                    priority=2,
-                    force=True,
+                    tone="error", priority=2, force=True,
                 )
                 return
 
@@ -1361,20 +2197,15 @@ class MessengerApp(App[None]):
                 await self._load_messages(thread_id)
             self._set_status(
                 "Reply sent." if reply_target is not None else "Message sent.",
-                tone="ok",
-                priority=2,
-                force=True,
+                tone="ok", priority=2, force=True,
             )
         finally:
             if send_generation == self._send_generation:
                 self._sending = False
                 if self._ui_ready and not self._shutting_down:
-                    composer.disabled = (
-                        self._transferring or self._selected_id is None
-                    )
+                    composer.disabled = self._transferring or self._selected_id is None
                     if not self._modal_depth and (
-                        self._focus_composer_when_idle
-                        and self._selected_id is not None
+                        self._focus_composer_when_idle and self._selected_id is not None
                         or self._selected_id == thread_id
                     ):
                         composer.focus()
@@ -1386,10 +2217,7 @@ class MessengerApp(App[None]):
             return
         thread_id = self._selected_id
         if thread_id is not None:
-            await self._load_messages(
-                thread_id,
-                preserve_scroll=not manual,
-            )
+            await self._load_messages(thread_id, preserve_scroll=not manual)
 
     def _refresh_tick(self) -> None:
         if (
@@ -1403,9 +2231,7 @@ class MessengerApp(App[None]):
         self._auto_refresh_running = True
         self.run_worker(
             self._run_auto_refresh(),
-            name="m-tui-auto-refresh",
-            exclusive=False,
-            exit_on_error=False,
+            name="m-tui-auto-refresh", exclusive=False, exit_on_error=False,
         )
 
     async def _run_auto_refresh(self) -> None:
@@ -1421,17 +2247,13 @@ class MessengerApp(App[None]):
         if thread_id is None:
             self._set_status(
                 f"Open a conversation before using {action}.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return None
         if self._sending or self._transferring:
             self._set_status(
                 "A send or transfer is already in progress; your draft is safe.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return None
         return thread_id
@@ -1468,10 +2290,7 @@ class MessengerApp(App[None]):
             self._modal_depth = max(0, self._modal_depth - 1)
             if self._shutting_down:
                 return
-            if (
-                generation == self._modal_generation
-                and self._selected_id == thread_id
-            ):
+            if generation == self._modal_generation and self._selected_id == thread_id:
                 await callback(result)
             if (
                 not self._shutting_down
@@ -1480,10 +2299,19 @@ class MessengerApp(App[None]):
                 and self._selected_id is not None
                 and self._rendered_thread_id != self._selected_id
             ):
-                await self._load_messages(
-                    self._selected_id,
-                    preserve_scroll=True,
-                )
+                await self._load_messages(self._selected_id, preserve_scroll=True)
+            if (
+                not self._shutting_down
+                and not self._modal_depth
+                and self._selected_id is not None
+                and self.focused is None
+            ):
+                if self._message_cursor_id is not None:
+                    self.query_one("#conversation", ConversationView).focus()
+                else:
+                    self.query_one("#composer", Input).focus()
+            # Resume a paused media queue when the modal closes.
+            self._resume_media_queue()
 
         await self.push_screen(screen, closed)
 
@@ -1494,38 +2322,23 @@ class MessengerApp(App[None]):
         composer = self.query_one("#composer", Input)
         cursor_position = composer.cursor_position
         await self._push_modal(
-            EmojiPicker(),
-            thread_id,
-            lambda result: self._emoji_closed(
-                thread_id,
-                cursor_position,
-                result,
-            ),
+            EmojiPicker(), thread_id,
+            lambda result: self._emoji_closed(thread_id, cursor_position, result),
         )
 
     async def _emoji_closed(
-        self,
-        thread_id: str,
-        cursor_position: int,
-        result: str | None,
+        self, thread_id: str, cursor_position: int, result: str | None,
     ) -> None:
         composer = self.query_one("#composer", Input)
         if result is None:
-            self._set_status(
-                "Emoji cancelled; draft kept.",
-                tone="info",
-                priority=2,
-                force=True,
-            )
+            self._set_status("Emoji cancelled; draft kept.", tone="info", priority=2, force=True)
         else:
             composer.cursor_position = min(cursor_position, len(composer.value))
             composer.insert_text_at_cursor(result)
             self._save_draft()
             self._set_status(
                 "Emoji inserted at the cursor; draft preserved.",
-                tone="ok",
-                priority=2,
-                force=True,
+                tone="ok", priority=2, force=True,
             )
         self.call_after_refresh(self._restore_composer_focus, thread_id)
 
@@ -1535,16 +2348,14 @@ class MessengerApp(App[None]):
             return
         thread_id, message_id, message = captured
         preview = message.text
-        if not preview:
-            preview = (
-                "Shared an attachment"
-                if message.attachment_id
-                else "Unavailable message"
-            )
+        if not preview or _is_generated_caption(preview, message.attachment_kind or "file"):
+            if message.attachment_id:
+                preview = _kind_label(message.attachment_kind or "file")
+            else:
+                preview = "Unavailable message"
         self._save_draft()
         self._reply_target = (
-            thread_id,
-            message_id,
+            thread_id, message_id,
             ReplyTo(sender=str(message.sender), text=preview[:120]),
         )
         self._clear_message_selection()
@@ -1553,8 +2364,7 @@ class MessengerApp(App[None]):
         self.query_one("#composer", Input).focus()
         self._set_status(
             "Reply target captured. Enter sends the reply; Esc cancels it and keeps the draft.",
-            priority=1,
-            force=True,
+            priority=1, force=True,
         )
 
     async def _begin_reaction(self) -> None:
@@ -1564,23 +2374,15 @@ class MessengerApp(App[None]):
         thread_id, message_id, message = captured
         can_remove = any(reaction.mine for reaction in message.reactions)
         await self._push_modal(
-            EmojiPicker(allow_remove=can_remove),
-            thread_id,
+            EmojiPicker(allow_remove=can_remove), thread_id,
             lambda result: self._reaction_closed(thread_id, message_id, result),
         )
 
     async def _reaction_closed(
-        self,
-        thread_id: str,
-        message_id: str,
-        result: str | None,
+        self, thread_id: str, message_id: str, result: str | None,
     ) -> None:
         if result is None:
-            self._set_status(
-                "Reaction cancelled; draft preserved.",
-                priority=2,
-                force=True,
-            )
+            self._set_status("Reaction cancelled; draft preserved.", priority=2, force=True)
             self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
             return
         await self._perform_message_action(thread_id, message_id, "react", result)
@@ -1593,39 +2395,28 @@ class MessengerApp(App[None]):
         if not message.from_me and message.sender != "You":
             self._set_status(
                 "Only your own messages can be unsent.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return
         await self._push_modal(
-            ConfirmUnsendDialog(message),
-            thread_id,
+            ConfirmUnsendDialog(message), thread_id,
             lambda result: self._unsend_closed(thread_id, message_id, result),
         )
 
     async def _unsend_closed(
-        self,
-        thread_id: str,
-        message_id: str,
-        result: str | None,
+        self, thread_id: str, message_id: str, result: str | None,
     ) -> None:
         if result != "unsend":
             self._set_status(
                 "Unsend cancelled; message and draft preserved.",
-                priority=2,
-                force=True,
+                priority=2, force=True,
             )
             self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
             return
         await self._perform_message_action(thread_id, message_id, "unsend")
 
     async def _perform_message_action(
-        self,
-        thread_id: str,
-        message_id: str,
-        operation: str,
-        emoji: str = "",
+        self, thread_id: str, message_id: str, operation: str, emoji: str = "",
     ) -> None:
         if operation not in {"react", "unsend"}:
             raise ValueError(f"unknown message action: {operation}")
@@ -1644,9 +2435,7 @@ class MessengerApp(App[None]):
         self._set_chat_chrome()
         self._set_status(
             f"{label} in progress... composer locked to prevent duplicate actions.",
-            tone="busy",
-            priority=1,
-            force=True,
+            tone="busy", priority=1, force=True,
         )
         error: Exception | None = None
         try:
@@ -1668,9 +2457,7 @@ class MessengerApp(App[None]):
                 self._set_status(
                     f"{label} failed: {self._exception_text(error)}. "
                     "Draft kept; no automatic retry was attempted.",
-                    tone="error",
-                    priority=2,
-                    force=True,
+                    tone="error", priority=2, force=True,
                 )
                 return
 
@@ -1679,20 +2466,14 @@ class MessengerApp(App[None]):
                 await self._load_messages(thread_id, preserve_scroll=True)
             self._set_status(
                 "Reaction updated." if operation == "react" else "Message unsent.",
-                tone="ok",
-                priority=2,
-                force=True,
+                tone="ok", priority=2, force=True,
             )
         finally:
             if generation == self._send_generation:
                 self._sending = False
                 if self._ui_ready and not self._shutting_down:
                     self._set_chat_chrome()
-                    self.call_after_refresh(
-                        self._restore_action_focus,
-                        thread_id,
-                        message_id,
-                    )
+                    self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
 
     async def action_send_image(self) -> None:
         await self._open_upload("image")
@@ -1712,39 +2493,19 @@ class MessengerApp(App[None]):
         if thread_id is None:
             return
         await self._push_modal(
-            TransferDialog(kind, self._title_for(thread_id)),
-            thread_id,
+            TransferDialog(kind, self._title_for(thread_id)), thread_id,
             lambda path: self._upload_closed(thread_id, kind, path),
         )
 
-    async def _upload_closed(
-        self,
-        thread_id: str,
-        kind: str,
-        path: str | None,
-    ) -> None:
+    async def _upload_closed(self, thread_id: str, kind: str, path: str | None) -> None:
         label = "Image" if kind == "image" else "File"
         if path is None:
-            self._set_status(
-                f"{label} send cancelled; draft kept.",
-                priority=2,
-                force=True,
-            )
+            self._set_status(f"{label} send cancelled; draft kept.", priority=2, force=True)
             self.call_after_refresh(self._restore_composer_focus, thread_id)
             return
-        await self._send_attachment(
-            thread_id,
-            path,
-            image=kind == "image",
-        )
+        await self._send_attachment(thread_id, path, image=kind == "image")
 
-    async def _send_attachment(
-        self,
-        thread_id: str,
-        path: str,
-        *,
-        image: bool,
-    ) -> None:
+    async def _send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
         if (
             self._shutting_down
             or self._modal_depth
@@ -1760,9 +2521,7 @@ class MessengerApp(App[None]):
         self._set_chat_chrome()
         self._set_status(
             f"Sending {label.lower()}... composer locked to prevent duplicate sends.",
-            tone="busy",
-            priority=1,
-            force=True,
+            tone="busy", priority=1, force=True,
         )
         error: Exception | None = None
         try:
@@ -1775,11 +2534,7 @@ class MessengerApp(App[None]):
                     ):
                         return
                     await self._ensure_started_locked()
-                    await self.backend.send_attachment(
-                        thread_id,
-                        path,
-                        image=image,
-                    )
+                    await self.backend.send_attachment(thread_id, path, image=image)
             except Exception as exc:
                 error = exc
 
@@ -1792,30 +2547,20 @@ class MessengerApp(App[None]):
             if error is not None:
                 self._set_status(
                     f"{label} send failed: {self._exception_text(error)}. Draft kept.",
-                    tone="error",
-                    priority=2,
-                    force=True,
+                    tone="error", priority=2, force=True,
                 )
                 return
 
             await self._refresh_conversations()
             if self._selected_id == thread_id and not self._shutting_down:
                 await self._load_messages(thread_id)
-            self._set_status(
-                f"{label} sent; draft preserved.",
-                tone="ok",
-                priority=2,
-                force=True,
-            )
+            self._set_status(f"{label} sent; draft preserved.", tone="ok", priority=2, force=True)
         finally:
             if generation == self._transfer_generation:
                 self._transferring = False
                 if self._ui_ready and not self._shutting_down:
                     self._set_chat_chrome()
-                    self.call_after_refresh(
-                        self._restore_composer_focus,
-                        thread_id,
-                    )
+                    self.call_after_refresh(self._restore_composer_focus, thread_id)
 
     async def action_save_attachment(self) -> None:
         thread_id = self._action_thread("F5 save")
@@ -1824,112 +2569,57 @@ class MessengerApp(App[None]):
         if self._rendered_thread_id != thread_id or self._loading_messages:
             self._set_status(
                 "Messages are still loading; try F5 again shortly.",
-                tone="busy",
-                priority=1,
-                force=True,
+                tone="busy", priority=1, force=True,
             )
             return
-        attachments = [
-            message
-            for message in self._current_messages
-            if message.attachment_id
-        ]
+        attachments = [m for m in self._current_messages if m.attachment_id]
         if not attachments:
-            self._set_status(
-                "No attachments in the current messages.",
-                priority=1,
-                force=True,
-            )
+            self._set_status("No attachments in the current messages.", priority=1, force=True)
             return
         if len(attachments) == 1:
-            await self._open_save_destination(
-                thread_id,
-                str(attachments[0].attachment_id),
-            )
+            await self._open_save_destination(thread_id, str(attachments[0].attachment_id))
             return
         await self._push_modal(
-            AttachmentPicker(attachments, self._title_for(thread_id)),
-            thread_id,
+            AttachmentPicker(attachments, self._title_for(thread_id)), thread_id,
             lambda result: self._attachment_chosen(thread_id, result),
         )
 
     async def action_save(self) -> None:
         await self.action_save_attachment()
 
-    async def _attachment_chosen(
-        self,
-        thread_id: str,
-        result: str | None,
-    ) -> None:
+    async def _attachment_chosen(self, thread_id: str, result: str | None) -> None:
         if result is None:
-            self._set_status(
-                "Save cancelled; draft kept.",
-                priority=2,
-                force=True,
-            )
+            self._set_status("Save cancelled; draft kept.", priority=2, force=True)
             self.call_after_refresh(self._restore_composer_focus, thread_id)
             return
-        if not any(
-            message.attachment_id == result
-            for message in self._current_messages
-        ):
+        if not any(m.attachment_id == result for m in self._current_messages):
             self._set_status(
                 "That attachment is no longer current; refresh and try again.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return
         await self._open_save_destination(thread_id, result)
 
-    async def _open_save_destination(
-        self,
-        thread_id: str,
-        attachment_id: str,
-    ) -> None:
+    async def _open_save_destination(self, thread_id: str, attachment_id: str) -> None:
         await self._push_modal(
-            TransferDialog("save", self._title_for(thread_id)),
-            thread_id,
-            lambda path: self._download_closed(
-                thread_id,
-                attachment_id,
-                path,
-            ),
+            TransferDialog("save", self._title_for(thread_id)), thread_id,
+            lambda path: self._download_closed(thread_id, attachment_id, path),
         )
 
-    async def _download_closed(
-        self,
-        thread_id: str,
-        attachment_id: str,
-        path: str | None,
-    ) -> None:
+    async def _download_closed(self, thread_id: str, attachment_id: str, path: str | None) -> None:
         if path is None:
-            self._set_status(
-                "Save cancelled; draft kept.",
-                priority=2,
-                force=True,
-            )
+            self._set_status("Save cancelled; draft kept.", priority=2, force=True)
             self.call_after_refresh(self._restore_composer_focus, thread_id)
             return
-        if not any(
-            message.attachment_id == attachment_id
-            for message in self._current_messages
-        ):
+        if not any(m.attachment_id == attachment_id for m in self._current_messages):
             self._set_status(
                 "That attachment is no longer current; refresh and try again.",
-                tone="error",
-                priority=2,
-                force=True,
+                tone="error", priority=2, force=True,
             )
             return
         await self._download_attachment(thread_id, attachment_id, path)
 
-    async def _download_attachment(
-        self,
-        thread_id: str,
-        attachment_id: str,
-        path: str,
-    ) -> None:
+    async def _download_attachment(self, thread_id: str, attachment_id: str, path: str) -> None:
         if (
             self._shutting_down
             or self._modal_depth
@@ -1942,12 +2632,7 @@ class MessengerApp(App[None]):
         generation = self._transfer_generation
         self._transferring = True
         self._set_chat_chrome()
-        self._set_status(
-            "Saving attachment...",
-            tone="busy",
-            priority=1,
-            force=True,
-        )
+        self._set_status("Saving attachment...", tone="busy", priority=1, force=True)
         error: Exception | None = None
         try:
             try:
@@ -1972,26 +2657,16 @@ class MessengerApp(App[None]):
             if error is not None:
                 self._set_status(
                     f"Save failed: {self._exception_text(error)}",
-                    tone="error",
-                    priority=2,
-                    force=True,
+                    tone="error", priority=2, force=True,
                 )
                 return
-            self._set_status(
-                f"Attachment saved to {path}",
-                tone="ok",
-                priority=2,
-                force=True,
-            )
+            self._set_status(f"Attachment saved to {path}", tone="ok", priority=2, force=True)
         finally:
             if generation == self._transfer_generation:
                 self._transferring = False
                 if self._ui_ready and not self._shutting_down:
                     self._set_chat_chrome()
-                    self.call_after_refresh(
-                        self._restore_composer_focus,
-                        thread_id,
-                    )
+                    self.call_after_refresh(self._restore_composer_focus, thread_id)
 
     def action_search(self) -> None:
         if self._shutting_down or self._modal_depth:
@@ -2002,8 +2677,7 @@ class MessengerApp(App[None]):
             self.action_back()
         self._set_status(
             "Search conversations; Enter opens the first match.",
-            priority=1,
-            force=True,
+            priority=1, force=True,
         )
         self.query_one("#search", Input).focus()
 
@@ -2018,11 +2692,7 @@ class MessengerApp(App[None]):
             self._clear_reply_target()
             if self._selected_id is not None:
                 self.query_one("#composer", Input).focus()
-            self._set_status(
-                "Reply cancelled; draft preserved.",
-                priority=2,
-                force=True,
-            )
+            self._set_status("Reply cancelled; draft preserved.", priority=2, force=True)
             return
         if self._selected_id is not None:
             self._save_draft()
@@ -2031,14 +2701,12 @@ class MessengerApp(App[None]):
             self._modal_generation += 1
             self._selected_id = None
             self._message_generation += 1
+            self._media_queue.clear()
+            self._media_queue_thread = None
             self._set_composer_value("")
             self._render_welcome()
             self._set_chat_chrome()
-            self._set_status(
-                "Inbox. Enter opens a chat; / searches.",
-                priority=1,
-                force=True,
-            )
+            self._set_status("Inbox. Enter opens a chat; / searches.", priority=1, force=True)
             self.query_one("#inbox", ListView).focus()
             return
         search = self.query_one("#search", Input)
@@ -2056,7 +2724,7 @@ class MessengerApp(App[None]):
         if not isinstance(item, ConversationItem):
             return
         if item.conversation_id not in {
-            str(conversation.id) for conversation in self._visible_conversations
+            str(c.id) for c in self._visible_conversations
         }:
             return
         await self._open_conversation(item.conversation_id)
@@ -2093,9 +2761,7 @@ class MessengerApp(App[None]):
             if not filtered:
                 self._set_status(
                     "No conversation matches. Edit the search or press Ctrl+r.",
-                    tone="error",
-                    priority=2,
-                    force=True,
+                    tone="error", priority=2, force=True,
                 )
                 return
             await self._open_conversation(str(filtered[0].id))
@@ -2104,4 +2770,4 @@ class MessengerApp(App[None]):
             await self._send_current()
 
 
-__all__ = ["MessengerApp"]
+__all__ = ["MessengerApp", "ConversationView", "MessageWidget"]

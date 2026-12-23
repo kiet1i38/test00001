@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import os
 import unicodedata
 from dataclasses import dataclass, field
@@ -18,6 +19,111 @@ MAX_TOTAL_ATTACHMENT_BYTES = 64 * 1024 * 1024  # 64 MiB across all threads
 
 _JPEG_MAGIC = b"\xFF\xD8\xFF"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _generate_sample_png() -> bytes:
+    """Generate a realistic-sized PNG (1200x800) for the demo photo."""
+    from PIL import Image as PILImage
+
+    img = PILImage.new("RGB", (1200, 800))
+    pixels = img.load()
+    for y in range(800):
+        for x in range(1200):
+            pixels[x, y] = (
+                (x * 255) // 1200,
+                (y * 255) // 800,
+                ((x + y) * 255) // 2000,
+            )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _generate_sample_gif() -> bytes:
+    """Generate a small animated GIF for the demo."""
+    from PIL import Image as PILImage
+
+    frames = []
+    for i in range(4):
+        img = PILImage.new("RGB", (64, 48))
+        pixels = img.load()
+        for y in range(48):
+            for x in range(64):
+                pixels[x, y] = (
+                    ((x + i * 16) * 4) % 256,
+                    ((y + i * 8) * 5) % 256,
+                    ((x + y + i * 32) * 3) % 256,
+                )
+        frames.append(img)
+    buf = io.BytesIO()
+    frames[0].save(
+        buf, format="GIF", save_all=True, append_images=frames[1:], duration=200, loop=0
+    )
+    return buf.getvalue()
+
+
+def _generate_sample_mp4() -> bytes | None:
+    """Generate a short H.264 MP4 with audio via ffmpeg, lazily.
+
+    Returns None when ffmpeg is unavailable.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            tmp_path = f.name
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+                tmp_path,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        with open(tmp_path, "rb") as f:
+            data = f.read()
+        os.unlink(tmp_path)
+        return data
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+_sample_png_cache: bytes | None = None
+_sample_gif_cache: bytes | None = None
+_sample_mp4_cache: bytes | None = None
+_sample_mp4_tried = False
+
+
+def _get_sample_png() -> bytes:
+    global _sample_png_cache
+    if _sample_png_cache is None:
+        _sample_png_cache = _generate_sample_png()
+    return _sample_png_cache
+
+
+def _get_sample_gif() -> bytes:
+    global _sample_gif_cache
+    if _sample_gif_cache is None:
+        _sample_gif_cache = _generate_sample_gif()
+    return _sample_gif_cache
+
+
+def _get_sample_mp4() -> bytes | None:
+    global _sample_mp4_cache, _sample_mp4_tried
+    if not _sample_mp4_tried:
+        _sample_mp4_tried = True
+        _sample_mp4_cache = _generate_sample_mp4()
+    return _sample_mp4_cache
 
 
 class AttachmentError(BackendError):
@@ -116,6 +222,58 @@ def _seed_threads() -> dict[str, _Thread]:
                 for position, (sender, text) in enumerate(messages, start=1)
             ],
         )
+
+    # Add demo media to the design thread: a realistic photo, a short MP4
+    # (when ffmpeg is available), and an animated GIF. Generated lazily so
+    # startup stays fast.
+    design = threads["design"]
+
+    png_data = _get_sample_png()
+    photo_id = design.next_attachment_id()
+    design.attachments[photo_id] = png_data
+    design.messages.append(
+        Message(
+            sender="Marta",
+            text="Shared a photo: mockup.png",
+            attachment_id=photo_id,
+            id=design.next_message_id(),
+            from_me=False,
+            attachment_kind="image",
+            attachment_size=len(png_data),
+        )
+    )
+
+    mp4_data = _get_sample_mp4()
+    if mp4_data is not None:
+        mp4_id = design.next_attachment_id()
+        design.attachments[mp4_id] = mp4_data
+        design.messages.append(
+            Message(
+                sender="Jonas",
+                text="Shared a video: demo.mp4",
+                attachment_id=mp4_id,
+                id=design.next_message_id(),
+                from_me=False,
+                attachment_kind="video",
+                attachment_size=len(mp4_data),
+            )
+        )
+
+    gif_data = _get_sample_gif()
+    gif_id = design.next_attachment_id()
+    design.attachments[gif_id] = gif_data
+    design.messages.append(
+        Message(
+            sender="Jonas",
+            text="Shared an animation: flow.gif",
+            attachment_id=gif_id,
+            id=design.next_message_id(),
+            from_me=False,
+            attachment_kind="video",
+            attachment_size=len(gif_data),
+        )
+    )
+    design.conversation.preview = "Shared an animation: flow.gif"
     return threads
 
 
@@ -241,6 +399,8 @@ class DemoBackend:
                     0, self._total_attachment_bytes - len(data)
                 )
         target.attachment_id = ""
+        target.attachment_kind = ""
+        target.attachment_size = 0
         target.text = ""
         target.reply_to = None
         target.reactions = []
@@ -282,8 +442,10 @@ class DemoBackend:
                     "(only JPEG and PNG images are supported)"
                 )
             description = f"Shared an image: {file_path.name}"
+            attachment_kind = "image"
         else:
             description = f"Shared a file: {file_path.name}"
+            attachment_kind = "file"
 
         attachment_id = thread.next_attachment_id()
         thread.attachments[attachment_id] = data
@@ -295,6 +457,8 @@ class DemoBackend:
                 attachment_id=attachment_id,
                 id=thread.next_message_id(),
                 from_me=True,
+                attachment_kind=attachment_kind,
+                attachment_size=size,
             )
         )
         thread.conversation.preview = description

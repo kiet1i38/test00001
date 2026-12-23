@@ -22,7 +22,8 @@ Responses::
     {"error": "optional message"}                      (any op)
     {"conversations": [{"id", "title", "preview", "encrypted"?}, ...]}
     {"messages": [{"sender", "text", "attachment_id"?, "id"?, "from_me"?,
-                   "reply_to"?, "reactions"?, "unsent"?}, ...]}
+                   "reply_to"?, "reactions"?, "unsent"?,
+                   "attachment_kind"?, "attachment_size"?}, ...]}
 
 Safety rules implemented here:
 
@@ -364,6 +365,19 @@ class ProtocolBackend:
         unsent = item.get("unsent", False)
         if not isinstance(from_me, bool) or not isinstance(unsent, bool):
             return self._desync("message 'from_me' and 'unsent' fields must be bools")
+        attachment_kind = item.get("attachment_kind", "")
+        if not isinstance(attachment_kind, str):
+            return self._desync("message 'attachment_kind' field must be a string")
+        if attachment_kind and attachment_kind not in {"image", "video", "audio", "file"}:
+            return self._desync(
+                "message 'attachment_kind' field must be one of "
+                "'image', 'video', 'audio', 'file' or empty"
+            )
+        attachment_size = item.get("attachment_size", 0)
+        if type(attachment_size) is not int or attachment_size < 0:
+            return self._desync(
+                "message 'attachment_size' field must be a non-negative int"
+            )
 
         reply_to: ReplyTo | None = None
         if "reply_to" in item:
@@ -409,4 +423,6 @@ class ProtocolBackend:
             reply_to=reply_to,
             reactions=reactions,
             unsent=unsent,
+            attachment_kind=attachment_kind,
+            attachment_size=attachment_size,
         )

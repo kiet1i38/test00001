@@ -133,3 +133,57 @@ async def test_unsend_is_own_only_and_makes_target_non_actionable(backend):
         await backend.react("alice", own.id, "👍")
     with pytest.raises(BackendError, match="unknown"):
         await backend.reply("alice", "missing-message", "hello")
+
+
+# -- demo media (D) ----------------------------------------------------------
+
+
+async def test_demo_seed_includes_photo_and_video(backend):
+    """Demo backend seeds a photo and a video in the design thread."""
+    msgs = await backend.messages("design")
+    kinds = {m.attachment_kind for m in msgs if m.attachment_id}
+    assert "image" in kinds
+    assert "video" in kinds
+    for m in msgs:
+        if m.attachment_id:
+            assert m.attachment_size > 0
+
+
+async def test_demo_send_attachment_sets_kind_and_size(backend, tmp_path):
+    from tests.test_attachments import JPEG_BYTES
+
+    src = tmp_path / "photo.jpg"
+    src.write_bytes(JPEG_BYTES)
+    await backend.send_attachment("alice", str(src), image=True)
+    msgs = await backend.messages("alice")
+    last = msgs[-1]
+    assert last.attachment_kind == "image"
+    assert last.attachment_size == len(JPEG_BYTES)
+
+
+async def test_demo_send_file_sets_file_kind(backend, tmp_path):
+    src = tmp_path / "doc.txt"
+    src.write_bytes(b"hello")
+    await backend.send_attachment("alice", str(src), image=False)
+    msgs = await backend.messages("alice")
+    last = msgs[-1]
+    assert last.attachment_kind == "file"
+    assert last.attachment_size == 5
+
+
+async def test_demo_unsend_clears_attachment_fields(backend, tmp_path):
+    from tests.test_attachments import JPEG_BYTES
+
+    src = tmp_path / "photo.jpg"
+    src.write_bytes(JPEG_BYTES)
+    await backend.send_attachment("alice", str(src), image=True)
+    msgs = await backend.messages("alice")
+    target = msgs[-1]
+    assert target.attachment_kind == "image"
+    await backend.unsend("alice", target.id)
+    msgs = await backend.messages("alice")
+    unsent = next(m for m in msgs if m.id == target.id)
+    assert unsent.unsent
+    assert unsent.attachment_kind == ""
+    assert unsent.attachment_size == 0
+    assert unsent.attachment_id == ""

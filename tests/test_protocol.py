@@ -511,3 +511,68 @@ async def test_message_action_timeout_is_unconfirmed_and_not_retried(tmp_path):
         {"op": "reply", "id": "thread-1", "message_id": "m1", "text": "hello"}
     ]
     await backend.close()
+
+
+# -- attachment_kind / attachment_size parsing (D) ---------------------------
+
+
+def test_message_parser_reads_attachment_kind_and_size() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {
+            "sender": "Alice",
+            "text": "Shared a photo",
+            "attachment_id": "att-1",
+            "attachment_kind": "image",
+            "attachment_size": 12345,
+        }
+    )
+    assert message.attachment_kind == "image"
+    assert message.attachment_size == 12345
+
+
+def test_message_parser_tolerates_absent_attachment_fields() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message({"sender": "Alice", "text": "hi"})
+    assert message.attachment_kind == ""
+    assert message.attachment_size == 0
+
+
+def test_message_parser_treats_empty_kind_as_file() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {"sender": "Alice", "text": "hi", "attachment_id": "att-1"}
+    )
+    assert message.attachment_kind == ""
+    # Empty kind is treated as "file" by the UI.
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["image", "video", "audio", "file", ""],
+)
+def test_message_parser_accepts_valid_attachment_kinds(kind: str) -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {"sender": "Alice", "text": "hi", "attachment_kind": kind}
+    )
+    assert message.attachment_kind == kind
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"attachment_kind": 123},
+        {"attachment_kind": "invalid"},
+        {"attachment_kind": "IMAGE"},
+        {"attachment_size": "large"},
+        {"attachment_size": -1},
+        {"attachment_size": 1.5},
+        {"attachment_size": True},
+    ],
+)
+def test_message_parser_rejects_malformed_attachment_fields(override) -> None:
+    backend = ProtocolBackend("unused")
+    item = {"sender": "Alice", "text": "hello", **override}
+    with pytest.raises(ProtocolError, match="desync"):
+        backend._parse_message(item)

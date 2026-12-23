@@ -9,7 +9,13 @@ from rich.text import Text
 from textual.widgets import Input, Static
 
 from m_tui.actions import EmojiPicker, TransferDialog
-from m_tui.app import AttachmentItem, AttachmentPicker, MessengerApp
+from m_tui.app import (
+    AttachmentItem,
+    AttachmentPicker,
+    ConversationView,
+    MessageWidget,
+    MessengerApp,
+)
 from m_tui.demo import DemoBackend
 from m_tui.models import Conversation
 
@@ -53,19 +59,6 @@ class FailingDemoBackend(DemoBackend):
         raise RuntimeError("attachment store offline")
 
 
-class EncryptedDemoBackend(DemoBackend):
-    async def conversations(self) -> list[Conversation]:
-        return [
-            Conversation(
-                conversation.id,
-                conversation.title,
-                conversation.preview,
-                encrypted=conversation.id == "alice",
-            )
-            for conversation in await super().conversations()
-        ]
-
-
 def make_app(
     backend: DemoBackend,
     *,
@@ -92,6 +85,21 @@ async def wait_until(pilot, predicate, timeout: float = 3.0) -> None:
 def static_text(app: MessengerApp, selector: str) -> str:
     content = app.query_one(selector, Static).content
     return content.plain if isinstance(content, Text) else str(content)
+
+
+def log_text(app: MessengerApp) -> str:
+    view = app.query_one("#conversation", ConversationView)
+    lines: list[str] = []
+    for child in view.children:
+        if isinstance(child, MessageWidget):
+            for sub in child.children:
+                if isinstance(sub, Static):
+                    content = sub.content
+                    lines.append(content.plain if isinstance(content, Text) else str(content))
+        elif isinstance(child, Static):
+            content = child.content
+            lines.append(content.plain if isinstance(content, Text) else str(content))
+    return "\n".join(lines)
 
 
 async def open_alice(app: MessengerApp, pilot) -> None:
@@ -255,11 +263,7 @@ async def test_document_roundtrip_uses_keyboard_attachment_choice(
                 lambda count=count: not app._transferring
                 and app._modal_depth == 0
                 and len(
-                    [
-                        message
-                        for message in app._current_messages
-                        if message.attachment_id
-                    ]
+                    [m for m in app._current_messages if m.attachment_id]
                 )
                 == count,
             )
@@ -295,12 +299,15 @@ async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
         await settle(pilot)
         inbox_items = list(app.query("ConversationItem"))
         rendered_messages = app._current_messages
+        widget_ids = set(app._message_widgets.keys())
 
         await wait_until(pilot, lambda: backend.conversation_calls >= 2)
         await wait_until(pilot, lambda: backend.message_calls >= 2)
         await settle(pilot)
         assert list(app.query("ConversationItem")) == inbox_items
         assert app._current_messages is rendered_messages
+        # Unchanged refresh does not remount widgets.
+        assert set(app._message_widgets.keys()) == widget_ids
         assert composer.value == "refresh draft"
         assert composer.has_focus
 
@@ -318,27 +325,6 @@ async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
             lambda: backend.conversation_calls > calls_while_open,
         )
         assert composer.value == "refresh draft"
-
-
-async def test_live_encrypted_header_and_narrow_keyboard_hints() -> None:
-    backend = EncryptedDemoBackend()
-    app = make_app(backend, demo=False)
-
-    async with app.run_test(size=(48, 24)) as pilot:
-        await settle(pilot)
-        assert app.screen.has_class("narrow")
-        assert "LIVE" in static_text(app, "#header-context")
-        assert "PRIVATE | dark ink + teal" not in static_text(
-            app, "#header-context"
-        )
-
-        await open_alice(app, pilot)
-        assert "ENCRYPTED" in static_text(app, "#chat-title")
-        assert "ENCRYPTED" in static_text(app, "#header-context")
-        assert "Alice" in static_text(app, "#header-context")
-        hints = static_text(app, "#shortcuts")
-        for hint in ("F2", "F3", "F4", "F5"):
-            assert hint in hints
 
 
 async def test_duplicate_transfer_is_rejected_while_send_is_blocked(
@@ -448,15 +434,15 @@ async def test_changed_auto_refresh_preserves_scroll_and_composer_focus() -> Non
         await backend.send("alice", f"seeded message {index}")
     app = make_app(backend, refresh=0.03)
 
-    async with app.run_test(size=(80, 14)) as pilot:
+    async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
         await open_alice(app, pilot)
         composer = app.query_one("#composer", Input)
         composer.focus()
-        log = app.query_one("#conversation")
-        log.scroll_to(y=0, animate=False)
+        view = app.query_one("#conversation", ConversationView)
+        view.scroll_to(y=0, animate=False)
         await settle(pilot)
-        assert log.scroll_y == 0
+        assert view.scroll_y == 0
         message_count = len(app._current_messages)
 
         await backend.send("alice", "new live message")
@@ -466,5 +452,57 @@ async def test_changed_auto_refresh_preserves_scroll_and_composer_focus() -> Non
         )
         await settle(pilot)
 
-        assert log.scroll_y == 0
+        assert view.scroll_y == 0
         assert composer.has_focus
+
+
+# -- Restored narrow layout tests (review fix 1) ---------------------------
+
+
+async def test_narrow_layout_switches_between_inbox_and_chat() -> None:
+    """Fix 1: narrow layout restored (without header assertions)."""
+    backend = DemoBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(48, 24)) as pilot:
+        await settle(pilot)
+        inbox_pane = app.query_one("#inbox-pane")
+        chat_pane = app.query_one("#chat-pane")
+        assert app.screen.has_class("narrow")
+        assert not app.screen.has_class("chat-open")
+        assert chat_pane.styles.display == "none"
+
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.screen.has_class("chat-open")
+        assert inbox_pane.styles.display == "none"
+        assert chat_pane.styles.display == "block"
+
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not app.screen.has_class("chat-open")
+        assert inbox_pane.styles.display != "none"
+        assert chat_pane.styles.display == "none"
+
+
+async def test_narrow_shortcuts_and_search_returns_to_inbox() -> None:
+    """Fix 1: narrow shortcuts text and action_search behavior."""
+    backend = DemoBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(48, 24)) as pilot:
+        await settle(pilot)
+        # Narrow with no chat open.
+        hints = static_text(app, "#shortcuts")
+        assert "Enter open" in hints
+
+        await open_alice(app, pilot)
+        # Narrow with chat open.
+        hints = static_text(app, "#shortcuts")
+        assert "Esc inbox" in hints
+
+        # action_search in narrow mode with chat open returns to inbox.
+        app.action_search()
+        await settle(pilot)
+        assert app._selected_id is None
+        assert app.focused is app.query_one("#search", Input)

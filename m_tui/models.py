@@ -45,6 +45,8 @@ class Message:
     reply_to: ReplyTo | None = None
     reactions: list[Reaction] = field(default_factory=list)
     unsent: bool = False
+    attachment_kind: str = ""
+    attachment_size: int = 0
 
 
 class BackendError(Exception):

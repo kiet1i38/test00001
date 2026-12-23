@@ -196,6 +196,70 @@ class ConfirmUnsendDialog(ModalScreen[str | None]):
     ConfirmUnsendDialog #unsend-buttons Button {
         min-width: 14;
         margin-left: 1;
+        background: #123a3e;
+        color: #d7e6e8;
+        border-top: tall #28545a;
+        border-bottom: tall #1d4a4f;
+        text-style: none;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons Button:hover {
+        background: #17494d;
+        text-style: none;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons Button:focus {
+        background: #5eead4;
+        color: #071418;
+        text-style: bold;
+        border-top: tall #99f6e4;
+        border-bottom: tall #2f6f73;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons Button:focus:hover {
+        background: #99f6e4;
+        text-style: bold;
+    }
+
+    ConfirmUnsendDialog #unsend-buttons Button.-active {
+        background: #2f6f73;
+        text-style: none;
+    }
+
+    ConfirmUnsendDialog #cancel {
+        background: #123a3e;
+        color: #d7e6e8;
+    }
+
+    ConfirmUnsendDialog #cancel:focus {
+        background: #5eead4;
+        color: #071418;
+        text-style: bold;
+    }
+
+    ConfirmUnsendDialog #confirm {
+        background: #3b1720;
+        color: #fecdd3;
+        border-top: tall #7f1d2d;
+        border-bottom: tall #4c1d28;
+    }
+
+    ConfirmUnsendDialog #confirm:focus {
+        background: #fecdd3;
+        color: #3b1720;
+        text-style: bold;
+        border-top: tall #fda4af;
+        border-bottom: tall #7f1d2d;
+    }
+
+    ConfirmUnsendDialog #confirm:hover {
+        background: #4c1d28;
+        text-style: none;
+    }
+
+    ConfirmUnsendDialog #confirm:focus:hover {
+        background: #fda4af;
+        text-style: bold;
     }
 
     ConfirmUnsendDialog #unsend-help {
@@ -213,7 +277,12 @@ class ConfirmUnsendDialog(ModalScreen[str | None]):
         self.message = message
 
     def compose(self) -> ComposeResult:
-        preview = self.message.text or "Shared an attachment"
+        from .app import _is_generated_caption, _kind_label
+
+        preview = self.message.text
+        kind = self.message.attachment_kind or "file"
+        if not preview or _is_generated_caption(preview, kind):
+            preview = _kind_label(kind) if self.message.attachment_id else "Unavailable message"
         with Vertical(id="unsend-dialog"):
             yield Static("Unsend for everyone?", id="unsend-title", markup=False)
             yield Static(
@@ -325,18 +394,36 @@ class TransferDialog(ModalScreen[str | None]):
         color: #d7e6e8;
         border-top: tall #28545a;
         border-bottom: tall #1d4a4f;
+        text-style: none;
+    }
+
+    TransferDialog #transfer-buttons Button:hover {
+        background: #17494d;
+        text-style: none;
     }
 
     TransferDialog #transfer-buttons Button:focus {
-        background: #17494d;
-        color: #ffffff;
-        border-top: tall #5eead4;
+        background: #5eead4;
+        color: #071418;
+        text-style: bold;
+        border-top: tall #99f6e4;
         border-bottom: tall #2f6f73;
+    }
+
+    TransferDialog #transfer-buttons Button:focus:hover {
+        background: #99f6e4;
+        text-style: bold;
     }
 
     TransferDialog #confirm {
         background: #134e4a;
         color: #99f6e4;
+    }
+
+    TransferDialog #confirm:focus {
+        background: #5eead4;
+        color: #071418;
+        text-style: bold;
     }
 
     TransferDialog #transfer-help {

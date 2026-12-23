@@ -69,11 +69,13 @@ Available keys:
 | --- | --- |
 | `/` | Search |
 | Enter | Open a search result, send the composed message or reply, or leave message selection |
-| Up | From the composer, select the latest message; move up within the message selection |
-| Down | Move down within the message selection |
+| Up | From the composer, select the latest message; move up within the message selection. When the message area or nothing has focus, selects the newest message |
+| Down | Move down within the message selection; on the newest message, returns to the composer. When nothing is selected and the message area or nothing has focus, returns to the composer (draft kept) |
+| `c` | Copy the selected message, or only the text selected with the mouse |
 | `r` | Reply to the selected message; the reply bar shows the captured target |
 | `e` | React to the selected message with the emoji picker; Backspace removes your existing reaction |
 | `u` | Unsend the selected own message after an explicit confirmation (Cancel is the default) |
+| `o` | Open a photo in a larger view, play a video/GIF in mpv, or retry a failed media download |
 | Esc | Leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
 | Ctrl+r | Refresh |
 | Ctrl+q | Quit |
@@ -82,7 +84,24 @@ Available keys:
 | F4 | Choose a document or other file to send |
 | F5 | Save an attachment to a new local path |
 
+Clicking a message selects it. Typing a printable character while the message area or nothing has focus (and no message is selected) focuses the composer and inserts that character; `/` still opens search.
+
 Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. Regular-chat unsend removes the message from the local cache.
+
+### Inline media
+
+Photos and videos appear directly in the message list. Images are rendered with the best available terminal graphics protocol (kitty/TGP on Ghostty, sixel where supported, coloured half-blocks otherwise). Videos and animated GIFs show a poster frame with a `▶ video m:ss, press o to play` hint.
+
+- `o` on a photo opens a larger modal view; Esc closes it.
+- `o` on a video/GIF plays it in mpv inside the same terminal (`--vo=kitty` when kitty graphics are available, `--vo=tct` otherwise). Press `q` or Esc in mpv to return to the exact same chat position.
+- Media is downloaded automatically for the open chat (images and videos up to 16 MiB, newest first, one at a time), including your own sent messages. Audio and file attachments are never auto-downloaded; they show a `File: name, press F5 to save` line.
+- A failed download shows a retry hint; press `o` to retry. Failures never loop automatically.
+
+Media is cached in `${XDG_CACHE_HOME:-~/.cache}/m-tui/media` (directory `0700`, files `0600`, atomic writes). File names are SHA-256 hashes of the thread and attachment IDs — never raw IDs or sender-supplied names. The cache is capped at 200 MiB with oldest files removed first. Cached media is deleted when its message is unsent.
+
+Media is treated as untrusted: types are detected from content (magic bytes), image decoding is capped at 40 MP with DecompressionBomb warnings treated as errors, and ffmpeg/ffprobe run with a timeout, `-nostdin`, and `-protocol_whitelist file,pipe`.
+
+**Optional tools:** `mpv` (for video/GIF playback) and `ffmpeg`/`ffprobe` (for poster frame extraction and duration probing) are optional. Without mpv, pressing `o` on a video shows a clear message and F5 save still works. Without ffmpeg, videos show a generic hint instead of a poster frame.
 
 Text messages support Unicode, including emoji. Image attachments must be JPEG or PNG; file attachments can be documents. Attachments are limited to 16 MiB per file.
 
