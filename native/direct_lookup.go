@@ -137,13 +137,21 @@ func cachedRequestedDirectName(cache *messageCache, id int64) string {
 	return strings.TrimSpace(cache.contacts[id])
 }
 
-func resolveRequestedDirectThreadName(ctx context.Context, client lightspeedAPI, cache *messageCache, jid int64) (string, error) {
+func requestedDirectNetworkError(err error, apps []*app) error {
+	const fallback = "encrypted direct lookup failed; check the connection and retry"
+	if len(apps) > 0 && apps[0] != nil {
+		return apps[0].newSafeNetworkError(err, fallback)
+	}
+	return errors.New(safeNetworkError(err, fallback))
+}
+
+func resolveRequestedDirectThreadName(ctx context.Context, client lightspeedAPI, cache *messageCache, jid int64, apps ...*app) (string, error) {
 	if name := cachedRequestedDirectName(cache, jid); name != "" {
 		return name, nil
 	}
 	tbl, err := queryRequestedDirectContact(ctx, client, jid)
 	if err != nil {
-		return "", errors.New(safeNetworkError(err, "encrypted direct lookup failed; check the connection and retry"))
+		return "", requestedDirectNetworkError(err, apps)
 	}
 	if name := cachedRequestedDirectName(cache, jid); name != "" {
 		return name, nil
@@ -200,7 +208,7 @@ func cacheConfirmedRequestedDirectThread(cache *messageCache, ec *encryptedClien
 	return nil
 }
 
-func lookupRequestedDirectThreadKey(ctx context.Context, client lightspeedAPI, cache *messageCache, ec *encryptedClient, threadKey int64) error {
+func lookupRequestedDirectThreadKey(ctx context.Context, client lightspeedAPI, cache *messageCache, ec *encryptedClient, threadKey int64, apps ...*app) error {
 	if cache == nil {
 		return errors.New("encrypted direct lookup requires a message cache")
 	}
@@ -216,12 +224,12 @@ func lookupRequestedDirectThreadKey(ctx context.Context, client lightspeedAPI, c
 				PreviewOnly:               0,
 			})
 			if err != nil {
-				return errors.New(safeNetworkError(err, "encrypted direct lookup failed; check the connection and retry"))
+				return requestedDirectNetworkError(err, apps)
 			}
 			cache.ingest(tbl)
 			jid, mapped, err = pollRequestedDirectAlias(ctx, cache, threadKey)
 			if err != nil {
-				return errors.New(safeNetworkError(err, "encrypted direct lookup failed; check the connection and retry"))
+				return requestedDirectNetworkError(err, apps)
 			}
 			if mapped {
 				break
@@ -237,7 +245,7 @@ func lookupRequestedDirectThreadKey(ctx context.Context, client lightspeedAPI, c
 	if err := validateRequestedDirectClient(ec, jid); err != nil {
 		return err
 	}
-	name, err := resolveRequestedDirectThreadName(ctx, client, cache, jid)
+	name, err := resolveRequestedDirectThreadName(ctx, client, cache, jid, apps...)
 	if err != nil {
 		return err
 	}
@@ -408,6 +416,7 @@ func (a *app) lookupRequestedDirect(ctx context.Context) error {
 	if a == nil {
 		return errors.New("encrypted direct lookup requires an active app")
 	}
+	apps := []*app{a}
 	a.mu.Lock()
 	started := a.started
 	transport := a.encrypted
@@ -427,11 +436,11 @@ func (a *app) lookupRequestedDirect(ctx context.Context) error {
 
 	tbl, err := queryRequestedDirectContact(ctx, lightspeed, id)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "encrypted direct lookup failed; check the connection and retry"))
+		return requestedDirectNetworkError(err, apps)
 	}
 	name, err := confirmRequestedDirect(id, tbl, cache)
 	if errors.Is(err, errRequestedDirectNoContact) {
-		return lookupRequestedDirectThreadKey(ctx, lightspeed, cache, ec, id)
+		return lookupRequestedDirectThreadKey(ctx, lightspeed, cache, ec, id, a)
 	}
 	if err != nil {
 		return err

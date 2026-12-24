@@ -21,7 +21,7 @@ Requests::
 
 Responses::
 
-    {"error": "optional message"}                      (any op)
+    {"error": "optional message", "code": "auth"?}       (any op)
     {"conversations": [{"id", "title", "preview", "encrypted"?}, ...]}
     {"messages": [{"sender", "text", "attachment_id"?, "id"?, "from_me"?,
                    "reply_to"?, "reactions"?, "unsent"?,
@@ -38,16 +38,22 @@ Safety rules implemented here:
   response poisons the connection: a late or garbled response would
   desynchronize the stream, so the backend refuses further requests instead
   of risking mixed-up replies.
-* Requests are never retried automatically — a timed-out ``send`` may
-  already have been delivered, and retrying could duplicate the message.
+* Operation requests are never retried automatically — a timed-out ``send``
+  may already have been delivered, and retrying could duplicate the message.
+* Failed starts are reaped. Auth failures wait for a cookie-file fingerprint
+  change; network/timeout failures use bounded backoff before a fresh start.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
 import json
 import os
 import shutil
+import signal
+import time
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +68,7 @@ from .models import (
     ReplyTo,
     RestoreResult,
 )
+from .setup import cookie_path
 
 BINARY_NAME = "m-tui-protocol"
 DEFAULT_TIMEOUT = 90.0
@@ -74,14 +81,36 @@ _MAX_ERROR_LEN = 200
 # the connection if a line exceeds that.
 STREAM_LIMIT = 40 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+_START_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
+_START_CLOSE_TIMEOUT = 0.5
+
+
+@dataclass(frozen=True)
+class _StartFailure:
+    message: str
+    auth: bool
+    cookie_fingerprint: tuple[int, int, int] | None = None
 
 
 class ProtocolError(BackendError):
     """The native backend misbehaved (timeout, desync, EOF, error response)."""
 
-    def __init__(self, message: str, *, unconfirmed: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        unconfirmed: bool = False,
+        code: str | None = None,
+        backend_message: str | None = None,
+        response_error: bool = False,
+        timed_out: bool = False,
+    ) -> None:
         super().__init__(message)
         self.unconfirmed = unconfirmed
+        self.code = code if isinstance(code, str) and code else None
+        self.backend_message = backend_message
+        self.response_error = response_error
+        self.timed_out = timed_out
 
 
 def _default_binary_path() -> str:
@@ -114,65 +143,282 @@ class ProtocolBackend:
         *,
         timeout: float = DEFAULT_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
+        cookie_file: str | os.PathLike[str] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._binary_path = binary_path
         self._timeout = timeout
         self._close_timeout = close_timeout
+        self._cookie_file = Path(cookie_file) if cookie_file is not None else None
+        self._clock = clock
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._broken = False
+        self._closed = False
+        self._start_in_flight = False
+        self._start_done: asyncio.Event | None = None
+        self._started_once = False
+        self._start_failure: _StartFailure | None = None
+        self._network_failure_count = 0
+        self._last_network_failure_at: float | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
     async def start(self) -> None:
-        if self._proc is not None:
-            if self._broken:
+        async with self._start_lock:
+            if self._closed:
+                raise BackendClosedError("protocol backend is closed")
+            if self._proc is not None:
+                if self._broken:
+                    raise BackendClosedError(
+                        "protocol backend is broken; create a new ProtocolBackend "
+                        "to reconnect"
+                    )
+                return
+            if self._broken and self._started_once and self._start_failure is None:
                 raise BackendClosedError(
                     "protocol backend is broken; create a new ProtocolBackend "
                     "to reconnect"
                 )
-            return
-        path = self._binary_path or _default_binary_path()
-        try:
-            self._proc = await asyncio.create_subprocess_exec(
-                path,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                limit=STREAM_LIMIT,
-            )
-        except OSError as exc:
-            self._proc = None
-            raise BackendUnavailableError(
-                f"failed to launch {BINARY_NAME!r} at {path}: "
-                f"{exc.strerror or exc}. Check that it is executable, or run "
-                "'m-tui --demo' for the offline demo."
-            ) from exc
-        try:
-            await self._request({"op": "start"})
-        except BackendError as exc:
-            await self.close()
-            raise BackendUnavailableError(
-                f"the {BINARY_NAME!r} binary at {path} did not start cleanly: "
-                f"{exc} Rebuild or reinstall it, or run 'm-tui --demo'."
-            ) from exc
+
+            failure = self._start_failure
+            if failure is not None:
+                if failure.auth:
+                    if self._cookie_fingerprint() == failure.cookie_fingerprint:
+                        raise BackendUnavailableError(failure.message)
+                    # A new login in another terminal makes one fresh attempt.
+                    self._clear_start_failure()
+                elif not self._start_retry_allowed():
+                    raise BackendUnavailableError(failure.message)
+
+            self._broken = False
+            self._start_in_flight = True
+            start_done = asyncio.Event()
+            self._start_done = start_done
+            try:
+                try:
+                    path = self._binary_path or _default_binary_path()
+                except BackendUnavailableError:
+                    self._clear_start_failure()
+                    raise
+                try:
+                    # Do not publish the process until creation finishes. close()
+                    # may run during this await and cannot reap an unknown process.
+                    proc = await asyncio.create_subprocess_exec(
+                        path,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        limit=STREAM_LIMIT,
+                        start_new_session=True,
+                    )
+                except OSError as exc:
+                    if self._closed:
+                        raise BackendClosedError("protocol backend is closed") from exc
+                    self._proc = None
+                    self._broken = False
+                    self._clear_start_failure()
+                    raise BackendUnavailableError(
+                        f"failed to launch {BINARY_NAME!r} at {path}: "
+                        f"{exc.strerror or exc}. Check that it is executable, or run "
+                        "'m-tui --demo' for the offline demo."
+                    ) from exc
+                except asyncio.CancelledError:
+                    await self._reap_failed_start()
+                    self._broken = False
+                    self._clear_start_failure()
+                    if self._closed:
+                        raise BackendClosedError("protocol backend is closed") from None
+                    raise
+
+                if self._closed:
+                    await self._reap_process(proc, self._reap_timeout())
+                    raise BackendClosedError("protocol backend is closed")
+                # There is no await between this check and publication, so close()
+                # either happened above or will see and reap the published process.
+                self._proc = proc
+
+                try:
+                    await self._request({"op": "start"})
+                except asyncio.CancelledError:
+                    await self._reap_failed_start()
+                    self._broken = False
+                    self._clear_start_failure()
+                    if self._closed:
+                        raise BackendClosedError("protocol backend is closed") from None
+                    raise
+                except BackendError as exc:
+                    await self._reap_failed_start()
+                    if self._closed:
+                        raise BackendClosedError("protocol backend is closed") from exc
+                    if self._is_auth_start_error(exc):
+                        message = self._safe_start_message(exc, path, auth=True)
+                        self._start_failure = _StartFailure(
+                            message, True, self._cookie_fingerprint()
+                        )
+                        self._network_failure_count = 0
+                        self._last_network_failure_at = None
+                        self._broken = False
+                        raise BackendUnavailableError(message) from exc
+                    if self._is_retryable_start_error(exc):
+                        message = self._safe_start_message(exc, path, auth=False)
+                        self._network_failure_count += 1
+                        self._last_network_failure_at = self._now()
+                        self._start_failure = _StartFailure(message, False)
+                        self._broken = False
+                        raise BackendUnavailableError(message) from exc
+
+                    # Missing helpers, crashes, and malformed protocol responses
+                    # retain the installation-oriented diagnostic.
+                    self._clear_start_failure()
+                    self._broken = False
+                    raise BackendUnavailableError(
+                        self._fatal_start_message(path, exc)
+                    ) from exc
+                else:
+                    if self._closed:
+                        raise BackendClosedError("protocol backend is closed")
+                    self._started_once = True
+                    self._broken = False
+                    self._clear_start_failure()
+            finally:
+                self._start_in_flight = False
+                start_done.set()
 
     async def close(self) -> None:
+        # Never take _start_lock here: quitting must interrupt a connecting start.
+        async with self._close_lock:
+            was_closed = self._closed
+            self._closed = True
+            self._broken = True
+            self._clear_start_failure()
+            start_done = (
+                self._start_done
+                if self._start_in_flight and not was_closed
+                else None
+            )
+            timeout = self._reap_timeout()
+            deadline = asyncio.get_running_loop().time() + timeout
+            proc = self._proc
+            if proc is not None:
+                await self._reap_process(proc, timeout)
+            if start_done is not None and not start_done.is_set():
+                # Let the interrupted request publish BackendClosedError to its
+                # caller, but never wait beyond the in-flight close deadline.
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(start_done.wait(), remaining)
+                    except asyncio.TimeoutError:
+                        pass
+            if self._proc is proc:
+                self._proc = None
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def _clear_start_failure(self) -> None:
+        self._start_failure = None
+        self._network_failure_count = 0
+        self._last_network_failure_at = None
+
+    def _start_retry_allowed(self) -> bool:
+        if self._last_network_failure_at is None:
+            return True
+        index = min(max(self._network_failure_count - 1, 0), len(_START_RETRY_DELAYS) - 1)
+        delay = _START_RETRY_DELAYS[index]
+        return self._now() - self._last_network_failure_at >= delay
+
+    def _cookie_fingerprint(self) -> tuple[int, int, int] | None:
+        try:
+            path = self._cookie_file or Path(cookie_path())
+            stat = path.stat()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return stat.st_mtime_ns, stat.st_ino, stat.st_size
+
+    @staticmethod
+    def _is_auth_start_error(exc: BackendError) -> bool:
+        return isinstance(exc, ProtocolError) and exc.code == "auth"
+
+    @staticmethod
+    def _is_retryable_start_error(exc: BackendError) -> bool:
+        return isinstance(exc, ProtocolError) and (exc.response_error or exc.timed_out)
+
+    @staticmethod
+    def _safe_start_message(exc: BackendError, path: str, *, auth: bool) -> str:
+        if isinstance(exc, ProtocolError) and exc.backend_message is not None:
+            message = exc.backend_message
+        else:
+            message = str(exc)
+        message = _short(message)
+        folded = message.casefold()
+        forbidden = (str(path), "did not start cleanly", "Rebuild or reinstall")
+        if any(term and term.casefold() in folded for term in forbidden):
+            if auth:
+                return "Facebook sign-in failed. Run 'm-tui login' to sign in again."
+            return "Messenger start failed; check the network and retry"
+        if message:
+            return message
+        if auth:
+            return "Facebook sign-in failed. Run 'm-tui login' to sign in again."
+        return "Messenger start failed; check the network and retry"
+
+    @staticmethod
+    def _fatal_start_message(path: str, exc: BackendError) -> str:
+        return (
+            f"the {BINARY_NAME!r} binary at {path} did not start cleanly: "
+            f"{exc} Rebuild or reinstall it, or run 'm-tui --demo'."
+        )
+
+    def _reap_timeout(self) -> float:
+        if self._start_in_flight:
+            return min(self._close_timeout, _START_CLOSE_TIMEOUT)
+        return self._close_timeout
+
+    async def _reap_failed_start(self) -> None:
         proc = self._proc
-        self._proc = None
         self._broken = True
-        if proc is None:
-            return
+        if proc is not None:
+            # Keep the process published until reaping finishes so a concurrent
+            # close() can join the same wait/kill instead of missing it.
+            await self._reap_process(proc, self._reap_timeout())
+        if self._proc is proc:
+            self._proc = None
+
+    @staticmethod
+    def _kill_process(proc: asyncio.subprocess.Process) -> None:
+        # Helpers start in a new session, so this also kills children holding
+        # stdout/stderr open after the direct child has exited.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+    async def _reap_process(
+        self, proc: asyncio.subprocess.Process, timeout: float | None = None
+    ) -> None:
+        if timeout is None:
+            timeout = self._close_timeout
         if proc.stdin is not None:
             try:
                 proc.stdin.close()  # EOF on stdin tells the binary to exit
             except (BrokenPipeError, ConnectionResetError, RuntimeError):
                 pass
         try:
-            await asyncio.wait_for(proc.wait(), self._close_timeout)
+            await asyncio.wait_for(proc.wait(), timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            self._kill_process(proc)
             await proc.wait()
+        except asyncio.CancelledError:
+            self._kill_process(proc)
+            await proc.wait()
+            raise
 
     # -- public operations -------------------------------------------------
 
@@ -348,6 +594,7 @@ class ProtocolBackend:
                     f"timed out after {timeout:g}s waiting for the "
                     f"'{payload['op']}' response",
                     unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    timed_out=True,
                 ) from exc
             except asyncio.CancelledError:
                 # The caller was cancelled mid-RPC; a response may still
@@ -391,9 +638,18 @@ class ProtocolBackend:
                 )
             error = response.get("error")
             if error:
-                # A well-formed error response keeps the stream in sync.
+                # A well-formed error response keeps the stream in sync. Keep
+                # the raw, bounded message and optional code for start()'s
+                # classification without changing other operations' text.
+                message = _short(str(error))
+                code = response.get("code")
+                if not isinstance(code, str):
+                    code = None
                 raise ProtocolError(
-                    f"backend error during '{payload['op']}': {_short(str(error))}"
+                    f"backend error during '{payload['op']}': {message}",
+                    code=code,
+                    backend_message=message,
+                    response_error=True,
                 )
             return response
 

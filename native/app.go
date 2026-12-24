@@ -5,11 +5,11 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-meta/pkg/messagix"
-	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
@@ -65,6 +65,9 @@ type app struct {
 	historyOpened map[int64]bool
 	closeOnce     sync.Once
 
+	cookieRefresh       atomic.Pointer[cookieRefresher]
+	cookieRefreshActive atomic.Bool
+
 	historyStateMu        sync.Mutex
 	historyLocks          map[int64]*sync.Mutex
 	historyPositions      map[int64]historyPosition
@@ -83,19 +86,6 @@ type app struct {
 func newApp() *app {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &app{ctx: ctx, cancel: cancel, cache: newMessageCache()}
-}
-
-func safeNetworkError(err error, fallback string) string {
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return "Messenger request timed out; check the network and retry"
-	case errors.Is(err, context.Canceled):
-		return "Messenger request was canceled"
-	case errors.Is(err, httpclient.ErrTokenInvalidated):
-		return "Messenger rejected the session cookies; run 'm-tui login' with fresh facebook.com cookies"
-	default:
-		return fallback
-	}
 }
 
 type encryptedOpenResult struct {
@@ -154,35 +144,46 @@ func (a *app) start(ctx context.Context) error {
 
 	path, err := defaultCookiePath()
 	if err != nil {
-		return err
+		return withErrorCode(err, networkErrorCodeAuth)
 	}
 	jar, err := loadCookies(path)
 	if err != nil {
-		return err
+		return withErrorCode(err, networkErrorCodeAuth)
 	}
+	// Capture the on-disk baseline before messagix can refresh the jar.
+	refresher := newCookieRefresher(path, jar, jar.GetUserID())
+	a.cookieRefresh.Store(refresher)
+	a.cookieRefreshActive.Store(false)
+	startComplete := false
+	defer func() {
+		if !startComplete {
+			a.cookieRefreshActive.Store(false)
+			a.cookieRefresh.CompareAndSwap(refresher, nil)
+		}
+	}()
 	logger := zerolog.Nop()
 	client := messagix.NewClient(jar, logger, &messagix.Config{ClientSettings: exhttp.SensibleClientSettings})
 	client.SetEventHandler(a.handleEvent(client))
 
 	currentUser, initial, err := client.LoadMessagesPage(ctx)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "Messenger bootstrap failed; check the network and cookie validity, then retry start"))
+		return a.newSafeNetworkError(err, "Messenger bootstrap failed; check the network and cookie validity, then retry start")
 	}
 	if initial == nil {
-		return errors.New("Messenger bootstrap returned no initial data; retry start with fresh cookies")
+		return withErrorCode(errors.New("Messenger bootstrap returned no initial data; retry start with fresh cookies"), networkErrorCodeAuth)
 	}
 	userID := currentUser.GetFBID()
 	if userID <= 0 {
 		userID = jar.GetUserID()
 	}
+	refresher.setAccountID(userID)
 	if userID <= 0 {
 		client.Disconnect()
-		return errors.New("Messenger bootstrap did not identify the current user; run 'm-tui login'")
+		return withErrorCode(errors.New("Messenger bootstrap did not identify the current user; run 'm-tui login'"), networkErrorCodeAuth)
 	}
 
 	a.cache.reset(userID)
 	a.cache.openStore(userID)
-	startComplete := false
 	defer func() {
 		if !startComplete {
 			a.cache.closeStore()
@@ -210,7 +211,7 @@ func (a *app) start(ctx context.Context) error {
 				result.client.Close()
 			}
 		}()
-		return errors.New(safeNetworkError(ctx.Err(), "encrypted transport initialization timed out; retry start"))
+		return a.newSafeNetworkError(ctx.Err(), "encrypted transport initialization timed out; retry start")
 	}
 	if encryptedErr != nil {
 		encrypted = nil
@@ -232,7 +233,7 @@ func (a *app) start(ctx context.Context) error {
 			encrypted.Close()
 		}
 		client.Disconnect()
-		return errors.New(safeNetworkError(err, "Messenger initialization timed out; retry start"))
+		return a.newSafeNetworkError(err, "Messenger initialization timed out; retry start")
 	}
 	if err := client.Connect(sessionCtx); err != nil {
 		sessionCancel()
@@ -240,9 +241,13 @@ func (a *app) start(ctx context.Context) error {
 			encrypted.Close()
 		}
 		client.Disconnect()
-		return errors.New(safeNetworkError(err, "could not open the Messenger Lightspeed socket; check the network and retry start"))
+		return a.newSafeNetworkError(err, "could not open the Messenger Lightspeed socket; check the network and retry start")
 	}
 
+	encryptedErrorMessage := ""
+	if encryptedErr != nil {
+		encryptedErrorMessage = a.safeNetworkError(encryptedErr, "encrypted transport is unavailable; encrypted chats cannot be used until the helper is restarted")
+	}
 	a.mu.Lock()
 	a.sessionCancel = sessionCancel
 	a.client = client
@@ -250,11 +255,8 @@ func (a *app) start(ctx context.Context) error {
 	a.encrypted = asEncryptedTransport(encrypted)
 	a.started = true
 	a.connectionErr = ""
-	a.encryptedErr = ""
+	a.encryptedErr = encryptedErrorMessage
 	a.historyOpened = make(map[int64]bool)
-	if encryptedErr != nil {
-		a.encryptedErr = safeNetworkError(encryptedErr, "encrypted transport is unavailable; encrypted chats cannot be used until the helper is restarted")
-	}
 	a.mu.Unlock()
 	if err := a.lookupRequestedGroup(ctx); err != nil {
 		a.mu.Lock()
@@ -277,6 +279,8 @@ func (a *app) start(ctx context.Context) error {
 	a.historyPositions = make(map[int64]historyPosition)
 	a.historyAttempts = make(map[int64]*regularHistoryAttempt)
 	a.historyStateMu.Unlock()
+	a.cookieRefreshActive.Store(true)
+	refresher.start(sessionCtx)
 	go a.backfill(sessionCtx, client)
 	startComplete = true
 	return nil
@@ -308,8 +312,9 @@ func (a *app) handleEvent(client lightspeedAPI) messagix.EventHandler {
 			if event == nil {
 				return
 			}
+			connectionErr := a.safeNetworkError(event.Err, "Messenger connection failed; restart the helper before sending")
 			a.mu.Lock()
-			a.connectionErr = safeNetworkError(event.Err, "Messenger connection failed; restart the helper before sending")
+			a.connectionErr = connectionErr
 			a.mu.Unlock()
 		case *messagix.TransientDisconnectEvent:
 			// The client reconnects automatically. Cached data remains readable.
@@ -406,7 +411,7 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 			}
 			if a.claimHistoryOpen(threadID) {
 				if err := a.readHistory(ctx, thread); err != nil && !a.cache.hasMessages(threadID) {
-					return nil, errors.New(safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
+					return nil, errors.New(a.safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
 				}
 			}
 		}
@@ -433,7 +438,7 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 		})
 		if err != nil {
 			if !a.cache.hasMessages(threadID) {
-				return nil, errors.New(safeNetworkError(err, "could not load Messenger history; check the connection and retry"))
+				return nil, errors.New(a.safeNetworkError(err, "could not load Messenger history; check the connection and retry"))
 			}
 			return a.cache.messages(threadID), nil
 		}
@@ -500,7 +505,7 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 			sender.SetGroup(thread.id, group)
 			messageID, err := sender.SendText(ctx, thread.id, text)
 			if err != nil {
-				return errors.New(safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
+				return errors.New(a.safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
 			}
 			if messageID == "" {
 				return errors.New("encrypted send returned no confirmed message ID; delivery is unconfirmed, so check the conversation before retrying")
@@ -513,7 +518,7 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 			return errors.New("encrypted transport does not support text sending; the message was not sent")
 		}
 		if err := legacy.Send(ctx, thread.id, text); err != nil {
-			return errors.New(safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
+			return errors.New(a.safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
 		}
 		otid := methods.GenerateEpochID()
 		a.cache.addOutgoing(thread.id, "local-"+strconv.FormatInt(otid, 10), strconv.FormatInt(otid, 10), text, a.cache.currentTimestamp(), true)
@@ -527,13 +532,13 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 		return errors.New(connectionErr)
 	}
 	if err := client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
-		return errors.New(safeNetworkError(err, "Messenger is not ready to send; delivery is unconfirmed, so check the conversation before retrying"))
+		return errors.New(a.safeNetworkError(err, "Messenger is not ready to send; delivery is unconfirmed, so check the conversation before retrying"))
 	}
 	otid := methods.GenerateEpochID()
 	task := regularSendTask(thread, text, otid)
 	tbl, err := client.ExecuteTasks(ctx, task)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "Messenger send failed and delivery is unconfirmed; check the conversation before retrying"))
+		return errors.New(a.safeNetworkError(err, "Messenger send failed and delivery is unconfirmed; check the conversation before retrying"))
 	}
 	if tbl != nil {
 		a.cache.ingest(tbl)
@@ -584,6 +589,9 @@ func confirmedMessageID(tbl *table.LSTable, otid int64) (string, error) {
 
 func (a *app) Close() {
 	a.closeOnce.Do(func() {
+		refresher := a.cookieRefresh.Load()
+		refreshActive := a.cookieRefreshActive.Swap(false)
+		a.cookieRefresh.Store(nil)
 		a.mu.Lock()
 		sessionCancel := a.sessionCancel
 		client := a.client
@@ -594,6 +602,12 @@ func (a *app) Close() {
 		a.encrypted = nil
 		a.started = false
 		a.mu.Unlock()
+		if refresher != nil {
+			refresher.stop()
+			if refreshActive {
+				_ = refresher.Flush()
+			}
+		}
 		if sessionCancel != nil {
 			sessionCancel()
 		}

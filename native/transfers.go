@@ -139,7 +139,7 @@ func (a *app) attachEncrypted(ctx context.Context, state transferAppState, path 
 	sender.SetGroup(thread.id, group)
 	messageID, err := sender.SendAttachment(ctx, thread.id, path, image)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "encrypted attachment send failed and delivery is unconfirmed; check the conversation before retrying"))
+		return errors.New(a.safeNetworkError(err, "encrypted attachment send failed and delivery is unconfirmed; check the conversation before retrying"))
 	}
 	return a.cacheOutgoingAttachment(thread.id, messageID, path, image)
 }
@@ -161,7 +161,7 @@ func (a *app) attachRegular(ctx context.Context, state transferAppState, path st
 
 	messageID, err := transferSendRegularMedia(ctx, state.client, thread.lightspeedID, path, image)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "Messenger attachment send failed and delivery is unconfirmed; check the conversation before retrying"))
+		return errors.New(a.safeNetworkError(err, "Messenger attachment send failed and delivery is unconfirmed; check the conversation before retrying"))
 	}
 	return a.cacheOutgoingAttachment(thread.id, messageID, path, image)
 }
@@ -263,7 +263,7 @@ func (a *app) download(ctx context.Context, threadID int64, attachmentID, path s
 		return err
 	}
 	if err = ctx.Err(); err != nil {
-		return errors.New(safeNetworkError(err, "attachment download was canceled; no file was saved"))
+		return errors.New(a.safeNetworkError(err, "attachment download was canceled; no file was saved"))
 	}
 	return writeNewTransferFile(path, data)
 }
@@ -295,7 +295,7 @@ func (a *app) downloadEncrypted(ctx context.Context, state transferAppState, att
 				return nil, known
 			}
 		}
-		return nil, errors.New(safeNetworkError(err, "encrypted attachment download failed; check the connection and retry"))
+		return nil, errors.New(a.safeNetworkError(err, "encrypted attachment download failed; check the connection and retry"))
 	}
 	return data, nil
 }
@@ -311,7 +311,7 @@ func (a *app) downloadRegular(ctx context.Context, state transferAppState, attac
 	}
 	data, err := transferDownloadRegularAttachment(ctx, attachment)
 	if err != nil {
-		return nil, errors.New(safeNetworkError(err, "Messenger attachment download failed; check the connection and retry"))
+		return nil, errors.New(a.safeNetworkError(err, "Messenger attachment download failed; check the connection and retry"))
 	}
 	return data, nil
 }

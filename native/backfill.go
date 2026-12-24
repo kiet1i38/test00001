@@ -31,8 +31,11 @@ func (a *app) backfill(ctx context.Context, client *messagix.Client) {
 	if client == nil {
 		return
 	}
-	if err := a.runLightSpeedBackfill(ctx, client, backfillMaxPagesPerGroup, backfillGroupTimeout); err != nil && ctx.Err() == nil {
-		client.GetLogger().Warn().Err(err).Msg("LightSpeed thread backfill finished with errors")
+	if err := a.runLightSpeedBackfill(ctx, client, backfillMaxPagesPerGroup, backfillGroupTimeout); err != nil {
+		a.noteAuthRejected(err)
+		if ctx.Err() == nil {
+			client.GetLogger().Warn().Err(err).Msg("LightSpeed thread backfill finished with errors")
+		}
 	}
 }
 

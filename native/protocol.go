@@ -35,6 +35,7 @@ type request struct {
 
 type response struct {
 	Error         string           `json:"error,omitempty"`
+	Code          string           `json:"code,omitempty"`
 	Conversations *[]conversation  `json:"conversations,omitempty"`
 	Messages      *[]message       `json:"messages,omitempty"`
 	History       *historyResponse `json:"history,omitempty"`
@@ -102,7 +103,7 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 	switch req.Op {
 	case "start":
 		if err := a.start(ctx); err != nil {
-			return response{Error: err.Error()}
+			return response{Error: err.Error(), Code: errorCode(err)}
 		}
 		return response{}
 	case "conversations":

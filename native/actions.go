@@ -299,9 +299,14 @@ func (a *app) prepareMessageAction(threadID int64, messageID string) (preparedMe
 	return prepared, nil
 }
 
-func messageActionNetworkError(action string, err error) error {
-	return fmt.Errorf("%s; delivery is unconfirmed; check the conversation before retrying",
-		safeNetworkError(err, action+" failed"))
+func messageActionNetworkError(action string, err error, apps ...*app) error {
+	var message string
+	if len(apps) > 0 && apps[0] != nil {
+		message = apps[0].safeNetworkError(err, action+" failed")
+	} else {
+		message = safeNetworkError(err, action+" failed")
+	}
+	return fmt.Errorf("%s; delivery is unconfirmed; check the conversation before retrying", message)
 }
 
 func (p preparedMessageAction) encryptedSender(action string) (encryptedMessageActionSender, bool, error) {
@@ -367,7 +372,7 @@ func (a *app) reply(ctx context.Context, threadID int64, messageID, text string)
 		}
 		confirmedID, err := sender.SendReply(ctx, threadID, text, encryptedActionTarget(prepared.target))
 		if err != nil {
-			return messageActionNetworkError("encrypted reply failed", err)
+			return messageActionNetworkError("encrypted reply failed", err, a)
 		}
 		if confirmedID == "" {
 			return errors.New("encrypted reply returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
@@ -381,7 +386,7 @@ func (a *app) reply(ctx context.Context, threadID int64, messageID, text string)
 		return err
 	}
 	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
-		return messageActionNetworkError("Messenger reply failed", err)
+		return messageActionNetworkError("Messenger reply failed", err, a)
 	}
 	otid := methods.GenerateEpochID()
 	task := regularSendTask(prepared.thread, text, otid)
@@ -393,7 +398,7 @@ func (a *app) reply(ctx context.Context, threadID int64, messageID, text string)
 	}
 	tbl, err := client.ExecuteTasks(ctx, task)
 	if err != nil {
-		return messageActionNetworkError("Messenger reply failed", err)
+		return messageActionNetworkError("Messenger reply failed", err, a)
 	}
 	a.ingestRegularActionResponse(client, tbl)
 	confirmedID, err := confirmedMessageID(tbl, otid)
@@ -434,7 +439,7 @@ func (a *app) react(ctx context.Context, threadID int64, messageID, emoji string
 		}
 		confirmedID, err := sender.SendReaction(ctx, threadID, emoji, encryptedActionTarget(prepared.target))
 		if err != nil {
-			return messageActionNetworkError("encrypted reaction failed", err)
+			return messageActionNetworkError("encrypted reaction failed", err, a)
 		}
 		if confirmedID == "" {
 			return errors.New("encrypted reaction returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
@@ -448,7 +453,7 @@ func (a *app) react(ctx context.Context, threadID int64, messageID, emoji string
 		return err
 	}
 	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
-		return messageActionNetworkError("Messenger reaction failed", err)
+		return messageActionNetworkError("Messenger reaction failed", err, a)
 	}
 	timestamp := a.cache.currentTimestamp()
 	task := &socket.SendReactionTask{
@@ -463,7 +468,7 @@ func (a *app) react(ctx context.Context, threadID int64, messageID, emoji string
 	}
 	tbl, err := client.ExecuteTasks(ctx, task)
 	if err != nil {
-		return messageActionNetworkError("Messenger reaction failed", err)
+		return messageActionNetworkError("Messenger reaction failed", err, a)
 	}
 	a.ingestRegularActionResponse(client, tbl)
 	a.cache.applyRegularReaction(threadID, prepared.target.selfID, messageID, emoji, timestamp)
@@ -485,7 +490,7 @@ func (a *app) unsend(ctx context.Context, threadID int64, messageID string) erro
 		}
 		confirmedID, err := sender.SendRevoke(ctx, threadID, encryptedActionTarget(prepared.target))
 		if err != nil {
-			return messageActionNetworkError("encrypted unsend failed", err)
+			return messageActionNetworkError("encrypted unsend failed", err, a)
 		}
 		if confirmedID == "" {
 			return errors.New("encrypted unsend returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
@@ -503,11 +508,11 @@ func (a *app) unsend(ctx context.Context, threadID int64, messageID string) erro
 		return err
 	}
 	if err = client.WaitUntilCanSendMessages(ctx, sendWaitTimeout); err != nil {
-		return messageActionNetworkError("Messenger unsend failed", err)
+		return messageActionNetworkError("Messenger unsend failed", err, a)
 	}
 	tbl, err := client.ExecuteTasks(ctx, &socket.DeleteMessageTask{MessageId: messageID})
 	if err != nil {
-		return messageActionNetworkError("Messenger unsend failed", err)
+		return messageActionNetworkError("Messenger unsend failed", err, a)
 	}
 	a.ingestRegularActionResponse(client, tbl)
 	a.cache.removeMessage(threadID, messageID)

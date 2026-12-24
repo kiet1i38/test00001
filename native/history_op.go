@@ -184,7 +184,7 @@ func (a *app) loadOlderEncryptedHistory(ctx context.Context, thread threadSnapsh
 			case errors.Is(err, securehistory.ErrArchiveBackupMismatch):
 				return historyResponse{Status: "unavailable", Reason: "encrypted history backup does not match this device"}, nil
 			default:
-				return historyResponse{}, errors.New(safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
+				return historyResponse{}, errors.New(a.safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
 			}
 		}
 		if result.unavailableReason != "" {
@@ -330,7 +330,7 @@ func (a *app) loadOlderRegularHistory(ctx context.Context, thread threadSnapshot
 	}()
 	tbl, err := client.ExecuteTasks(ctx, task)
 	if err != nil {
-		return historyResponse{}, errors.New(safeNetworkError(err, "could not request older Messenger history; retry"))
+		return historyResponse{}, errors.New(a.safeNetworkError(err, "could not request older Messenger history; retry"))
 	}
 	if tbl != nil {
 		a.cache.ingestHistoryPage(tbl, thread.id)
@@ -375,7 +375,7 @@ func (a *app) regularHistoryWaitTimeout(threadID int64, position historyPosition
 		return historyResponse{Status: "loaded", Added: added}, nil
 	}
 	if ctxErr != nil {
-		return historyResponse{}, errors.New(safeNetworkError(ctxErr, "timed out waiting for Messenger history rows; retry"))
+		return historyResponse{}, errors.New(a.safeNetworkError(ctxErr, "timed out waiting for Messenger history rows; retry"))
 	}
 	return historyResponse{}, errors.New("timed out waiting for Messenger history rows; retry")
 }

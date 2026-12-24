@@ -86,6 +86,37 @@ func writeEncryptedDebugLog(kind, reason string) {
 			return
 		}
 	}
+	writeDebugLogLine(kind, reason)
+}
+
+var networkDebugKinds = map[string]struct{}{
+	"token_invalidated":   {},
+	"challenge_required":  {},
+	"checkpoint_required": {},
+	"consent_required":    {},
+	"account_suspended":   {},
+}
+
+// writeNetworkDebugLog builds its reason exclusively from fixed kinds and
+// booleans, so URLs, cookie names, cookie values, and server text cannot leak.
+func writeNetworkDebugLog(kind string, redirected, cookieDeleted, userIDZero bool) {
+	if _, ok := networkDebugKinds[kind]; !ok {
+		return
+	}
+	reason := "auth " + kind
+	if redirected {
+		reason += " redirect"
+	}
+	if cookieDeleted {
+		reason += " cookie_deleted"
+	}
+	if userIDZero {
+		reason += " user_id_zero"
+	}
+	writeDebugLogLine("network", reason)
+}
+
+func writeDebugLogLine(kind, reason string) {
 	path := os.Getenv("M_TUI_DEBUG_LOG")
 	if path == "" {
 		return

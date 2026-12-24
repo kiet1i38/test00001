@@ -161,7 +161,7 @@ func (a *app) lookupRequestedGroup(ctx context.Context) error {
 	defer done()
 	info, err := queryRequestedGroupInfo(opCtx, client, requested)
 	if err != nil {
-		return errors.New(safeNetworkError(err, "encrypted group lookup failed; check the connection and retry"))
+		return a.newSafeNetworkError(err, "encrypted group lookup failed; check the connection and retry")
 	}
 	title, err := confirmRequestedGroup(id, requested, info)
 	if err != nil {
