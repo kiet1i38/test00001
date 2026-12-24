@@ -2,18 +2,21 @@
 
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 from m_tui.__main__ import main
 from m_tui.privacy import private_directory
 from m_tui.setup import cookie_path
 
+DEFAULT_HOST = "www.facebook.com"
+ALTERNATE_HOST = "web.facebook.com"
+
 
 def configure_portable(root: Path) -> None:
     data = root / "data"
     private_directory(data)
     private_directory(data / "m-tui")
+    os.environ.setdefault("M_TUI_FACEBOOK_HOST", DEFAULT_HOST)
     os.environ.update(
         XDG_CONFIG_HOME=str(data),
         XDG_CACHE_HOME=str(data),
@@ -24,14 +27,6 @@ def configure_portable(root: Path) -> None:
 
 
 def login() -> int:
-    driver = Path(sys._MEIPASS) / "playwright" / "driver"
-    result = subprocess.run([
-        str(driver / "node.exe"), str(driver / "package" / "cli.js"),
-        "install", "--no-shell", "chromium",
-    ])
-    if result.returncode:
-        print("Không cài được Chromium. Hãy kiểm tra kết nối và dung lượng ổ đĩa.")
-        return result.returncode
     return main(["login"])
 
 
@@ -46,7 +41,7 @@ def menu() -> int:
         print("  3  Dùng thử ngoại tuyến")
         if saved:
             print("  4  Khôi phục lịch sử bằng PIN")
-            print("  5  Thử kết nối qua www.facebook.com")
+            print(f"  5  Thử kết nối qua {ALTERNATE_HOST}")
         print("  0  Thoát")
         default = "2" if saved else "1"
         choice = input(f"\n  Chọn [{default}] > ").strip() or default
@@ -57,13 +52,11 @@ def menu() -> int:
             login()
         elif choice == "3":
             main(["--demo"])
-        elif saved and choice == "4":
-            main(["restore"])
-        elif saved and choice in {"2", "5"}:
+        elif saved and choice in {"2", "4", "5"}:
             os.environ["M_TUI_FACEBOOK_HOST"] = (
-                "www.facebook.com" if choice == "5" else "web.facebook.com"
+                ALTERNATE_HOST if choice == "5" else DEFAULT_HOST
             )
-            main([])
+            main(["restore"] if choice == "4" else [])
         else:
             print("  Hãy chọn một mục trong danh sách.")
 

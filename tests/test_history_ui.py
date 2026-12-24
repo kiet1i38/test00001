@@ -1877,3 +1877,36 @@ async def test_animation_during_insertion_frame_by_frame() -> None:
             f"scroll_target_y not shifted with scroll_y: "
             f"delta_y={delta_y}, delta_target={delta_target}"
         )
+
+
+async def test_large_chat_reveals_local_history_before_network() -> None:
+    backend = HistoryFakeBackend()
+    messages = [Message("Alice", f"msg {i}", id=f"m{i}") for i in range(500)]
+    backend.message_data["alpha"] = messages
+    app = make_app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        assert len(app._current_messages) == 500
+        assert 0 < len(app._message_widgets) < 100
+        assert ("m499", "", 0) in app._message_widgets
+        app._history_exhausted.add("alpha")
+        view.release_anchor()
+        view.scroll_to(y=1, animate=False, immediate=True)
+        await settle(pilot)
+        start = app._window_start
+        held = app._message_widgets[(f"m{start}", "", 0)]
+        y = held.region.y
+        app._maybe_load_history_near_top()
+        await settle(pilot, count=6)
+        assert app._window_start < start
+        assert held.region.y == y
+        assert not backend.history_calls
+        app._message_cursor_thread_id = "alpha"
+        app._message_cursor_id = "m1"
+        app._refresh_message_render(force=True)
+        await settle(pilot)
+        assert app._message_widgets[("m1", "", 0)]._selected
+        assert app._window_start == 0

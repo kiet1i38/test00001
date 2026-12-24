@@ -1267,6 +1267,10 @@ class MessengerApp(App[None]):
         self._highlighted_id: str | None = None
         self._rendered_thread_id: str | None = None
         self._current_messages: list[Message] = []
+        self._window_start = 0
+        self._local_page_pending = False
+        self._visible_media_entries = []
+        self._message_layout = None
         self._message_cursor_id: str | None = None
         self._message_cursor_thread_id: str | None = None
         self._rendered_cursor_id: str | None = None
@@ -1646,11 +1650,11 @@ class MessengerApp(App[None]):
             # line keeps its old width and never wraps into an extra row
             # (a taller shortcuts bar would squeeze the conversation view).
             extra_hint = ""
-            entries = self._compute_widget_keys(self._current_messages)
-            units = compute_media_groups(entries)
-            selected = self._selected_entry(entries, units)
-            if selected is not None and len(units[selected[0]]) > 1:
-                extra_hint = "Left/Right photos | "
+            if message.attachment_id:
+                entries, units = self._current_layout()
+                selected = self._selected_entry(entries, units)
+                if selected is not None and len(units[selected[0]]) > 1:
+                    extra_hint = "Left/Right photos | "
             audio = self._audio_player
             if (
                 audio is not None
@@ -2170,6 +2174,8 @@ class MessengerApp(App[None]):
     def _media_display_for_widget(
         self, message: Message, widget_key: tuple[str, str, int]
     ) -> tuple[str | None, object | None, str, tuple[int, int] | None]:
+        if not message.attachment_id or message.unsent:
+            return None, None, "", None
         media_text, media_image, media_kind = self._media_display_for(
             message, widget_key=widget_key
         )
@@ -2289,9 +2295,7 @@ class MessengerApp(App[None]):
         wanted_entries: list[
             tuple[int, float, float, int, Message, str, tuple[str, str, int]]
         ] = []
-        for index, (message, widget_key, _album_index, _album_size) in enumerate(
-            self._compute_widget_keys(self._current_messages)
-        ):
+        for index, (message, widget_key, _, _) in enumerate(self._visible_media_entries):
             if not message.attachment_id or message.unsent:
                 continue
             if (message.attachment_kind or "file") not in {"image", "video", "audio"}:
@@ -3335,8 +3339,7 @@ class MessengerApp(App[None]):
     def _select_latest_message(self) -> None:
         """when scrolled up, select the lowest visible message;
         otherwise select the newest."""
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         nav_units = self._nav_units(entries, units)
         if self._selected_id is None or not nav_units:
             self._set_status(
@@ -3397,8 +3400,7 @@ class MessengerApp(App[None]):
         view = self.query_one("#conversation", ConversationView)
         view.release_anchor()
         self._release_history_hold()
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         selected = self._selected_entry(entries, units)
         widget = None
         if selected is not None:
@@ -3467,8 +3469,7 @@ class MessengerApp(App[None]):
         Entering a group from above selects its first tile; from below its
         last tile.
         """
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         nav_units = self._nav_units(entries, units)
         selected = self._selected_entry(entries, units)
         if selected is None:
@@ -3507,8 +3508,7 @@ class MessengerApp(App[None]):
         """Move between tiles of the selected group, stopping at the ends."""
         if self._message_cursor_id is None:
             return
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         selected = self._selected_entry(entries, units)
         if selected is None:
             return
@@ -3691,8 +3691,7 @@ class MessengerApp(App[None]):
 
         # Resolve the selected tile: for groups this is the tile's own
         # message, so every action hits exactly that photo.
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         selected = self._selected_entry(entries, units)
         unit = units[selected[0]] if selected is not None else None
         if selected is not None:
@@ -4224,8 +4223,7 @@ class MessengerApp(App[None]):
         if captured is None:
             return
         thread_id, message_id, message = captured
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         selected = self._selected_entry(entries, units)
         if selected is not None:
             message = entries[selected[1]][0]
@@ -4516,6 +4514,9 @@ class MessengerApp(App[None]):
         self._stop_inline()
         self._stop_audio(restore=False)
         view = self.query_one("#conversation", ConversationView)
+        self._window_start = 0
+        self._visible_media_entries = []
+        self._message_layout = None
         self._message_widgets.clear()
         self._media_groups.clear()
         view.remove_children()
@@ -4573,6 +4574,23 @@ class MessengerApp(App[None]):
             if thread_id in self._history_hold:
                 self.call_after_refresh(self._apply_history_hold, thread_id)
             return
+        # A cursor move between standalone text rows only changes two styles.
+        if (
+            same_thread and not selection_lost and preserve_scroll
+            and cursor_id != self._rendered_cursor_id
+            and messages == self._current_messages
+            and (not force or messages is self._current_messages)
+        ):
+            changed = [mid for mid in (self._rendered_cursor_id, cursor_id) if mid]
+            rows = [self._message_widgets.get((mid, "", 0)) for mid in changed]
+            if all(row is not None and row._album_size == 1 for row in rows):
+                for row in rows:
+                    selected = row.message.id == cursor_id
+                    row.update(row.message, selected=selected)
+                    row.set_album_active(selected)
+                self._rendered_cursor_id = cursor_id
+                self._update_shortcuts()
+                return
         if (
             not force
             and not selection_lost
@@ -4594,9 +4612,34 @@ class MessengerApp(App[None]):
                 or view.scroll_offset.y >= view.max_scroll_y
             )
 
-        entries = self._compute_widget_keys(messages)
-        units = compute_media_groups(entries)
-        desired_keys = [key for _, key, _, _ in entries]
+        # Keep the full model for selection, save and refresh. Mount only
+        # recent rows on open, then grow backwards in complete album units.
+        if messages is self._current_messages:
+            entries, units = self._current_layout()
+        else:
+            entries = self._compute_widget_keys(messages)
+            units = compute_media_groups(entries)
+            self._message_layout = (entries, units)
+        start = 0
+        if not same_thread or not self._current_messages:
+            if len(messages) > max(120, view.size.height * 4):
+                start = max(0, len(messages) - max(32, view.size.height * 2))
+        elif self._window_start:
+            first = self._current_messages[self._window_start].id
+            start = next((i for i, m in enumerate(messages) if m.id == first),
+                         min(self._window_start, max(0, len(messages) - 32)))
+        if start and cursor_id is not None:
+            for i in range(start):
+                if messages[i].id == cursor_id:
+                    start = max(0, i - 24)
+                    break
+        if start:
+            first_unit = next(i for i, unit in enumerate(units) if unit[-1] >= start)
+            units = units[first_unit:]
+            start = units[0][0]
+        self._window_start = start
+        self._visible_media_entries = [e for e in entries[start:] if e[0].attachment_id]
+        desired_keys = [key for _, key, _, _ in entries[start:]]
         player = self._inline_player
         if player is not None and (
             not same_thread
@@ -4638,19 +4681,22 @@ class MessengerApp(App[None]):
         matched: dict[int, MediaGroup] = {}
         if same_thread:
             used: set[int] = set()
+            # A tile belongs to at most one old group. Count only groups
+            # sharing tiles, preserving the old order for equal overlaps.
+            owner = {
+                key: index for index, group in enumerate(self._media_groups)
+                for key in group.tile_keys
+            }
             for unit_index in group_units:
-                keys = {entries[i][1] for i in units[unit_index]}
-                best: MediaGroup | None = None
-                best_overlap = 0
-                for group in self._media_groups:
-                    if id(group) in used:
-                        continue
-                    overlap = len(keys & set(group.tile_keys))
-                    if overlap > best_overlap:
-                        best, best_overlap = group, overlap
-                if best is not None:
-                    matched[unit_index] = best
-                    used.add(id(best))
+                overlaps: dict[int, int] = {}
+                for i in units[unit_index]:
+                    index = owner.get(entries[i][1])
+                    if index is not None and id(self._media_groups[index]) not in used:
+                        overlaps[index] = overlaps.get(index, 0) + 1
+                if overlaps:
+                    best = min(overlaps, key=lambda index: (-overlaps[index], index))
+                    matched[unit_index] = self._media_groups[best]
+                    used.add(id(self._media_groups[best]))
             # Drop groups that no longer match any desired group.
             for group in list(self._media_groups):
                 if id(group) in used:
@@ -4697,6 +4743,7 @@ class MessengerApp(App[None]):
                     if isinstance(child, Static) and not isinstance(child, MessageWidget):
                         child.remove()
 
+        new_rows: list[Widget] = []
         previous_top: Widget | None = None
         pending_groups: list[tuple[MediaGroup, list[int]]] = []
         for unit_index, unit in enumerate(units):
@@ -4710,11 +4757,17 @@ class MessengerApp(App[None]):
             else:
                 top = self._update_single(entries, unit[0], cursor_id)
             if top.parent is not view:
-                if previous_top is not None and previous_top.parent is view:
-                    view.mount(top, after=previous_top)
-                else:
-                    view.mount(top, before=0)
+                new_rows.append(top)
+                continue
+            if new_rows:
+                view.mount(*new_rows, before=top)
+                new_rows.clear()
             previous_top = top
+        if new_rows:
+            if previous_top is None:
+                view.mount(*new_rows, before=0)
+            else:
+                view.mount(*new_rows, after=previous_top)
         # Fill groups only after they are mounted: mounting first makes
         # is_attached true synchronously, so applies never run stale.
         for group, unit in pending_groups:
@@ -4775,16 +4828,14 @@ class MessengerApp(App[None]):
         was_at_bottom = preserve_scroll and not self._selection_owns_scroll() and (
             view.is_pinned or view.scroll_offset.y >= view.max_scroll_y
         )
-        previous_top = view.children[-1] if view.children else None
+        rows = []
         for message in added:
             key = (str(message.id), "", 0)
             widget = self._build_message_widget(message, cursor_id, key)
             self._message_widgets[key] = widget
-            if previous_top is not None:
-                view.mount(widget, after=previous_top)
-            else:
-                view.mount(widget, before=0)
-            previous_top = widget
+            rows.append(widget)
+        view.mount(*rows)
+        self._message_layout = None
 
         self._current_messages = list(messages)
         self._rendered_thread_id = thread_id
@@ -4899,8 +4950,7 @@ class MessengerApp(App[None]):
         thread_id = self._selected_id
         if thread_id is None or self._rendered_thread_id != thread_id:
             return
-        entries = self._compute_widget_keys(self._current_messages)
-        units = compute_media_groups(entries)
+        entries, units = self._current_layout()
         keys = set(group.tile_keys)
         if not keys:
             return
@@ -4940,6 +4990,13 @@ class MessengerApp(App[None]):
             media_kind=media_kind,
             media_cell_size=cell_size,
         )
+
+    def _current_layout(self):
+        """Reuse album membership while navigating the same message snapshot."""
+        if self._message_layout is None:
+            entries = self._compute_widget_keys(self._current_messages)
+            self._message_layout = (entries, compute_media_groups(entries))
+        return self._message_layout
 
     def _compute_widget_keys(
         self, messages: list[Message]
@@ -5270,19 +5327,12 @@ class MessengerApp(App[None]):
                 self.call_after_refresh(self._apply_history_hold, thread_id)
             self._retry_pending_media_after_refresh(thread_id, new_messages)
             return
+        # Index once per changed snapshot instead of scanning it per attachment.
+        by_part = {(m.id, m.attachment_id): m for m in new_messages}
         for old in self._current_messages:
             if not old.attachment_id or not old.id:
                 continue
-            # Find the same message in the new list (by id + attachment_id
-            # for album parts, or just by id for non-album messages).
-            match = next(
-                (
-                    m for m in new_messages
-                    if m.id == old.id
-                    and (m.attachment_id == old.attachment_id or not m.attachment_id)
-                ),
-                None,
-            )
+            match = by_part.get((old.id, old.attachment_id)) or by_part.get((old.id, ""))
             if match is None:
                 # Message dropped out of the loaded window entirely — do NOT
                 # delete the cache; it may still exist on the backend.
@@ -5324,7 +5374,7 @@ class MessengerApp(App[None]):
             status.set_class(False, "-error")
             return
         status.set_class(False, "-loading")
-        if thread_id in self._history_exhausted:
+        if not self._window_start and thread_id in self._history_exhausted:
             self._update_static_text(
                 status, Text("Start of conversation", style="#86aeb2"), force=force
             )
@@ -5356,9 +5406,13 @@ class MessengerApp(App[None]):
             return False
         if thread_id in self._history_loading:
             return False
-        if thread_id in self._history_exhausted:
+        if self._local_page_pending:
             return False
-        return True
+        return bool(self._window_start) or thread_id not in self._history_exhausted
+
+    def _finish_local_page(self, thread_id: str) -> None:
+        self._local_page_pending = False
+        self._apply_history_hold(thread_id)
 
     def _trigger_history_load(self) -> None:
         """Entry point for every user-action trigger.
@@ -5372,6 +5426,15 @@ class MessengerApp(App[None]):
         if thread_id is None or not self._can_load_history(thread_id):
             return
         view = self.query_one("#conversation", ConversationView)
+        if self._window_start:
+            self._local_page_pending = True
+            self._capture_history_hold(thread_id)
+            self._window_start = max(0, self._window_start - max(24, view.size.height))
+            self._render_messages(
+                thread_id, self._current_messages, preserve_scroll=True, force=True
+            )
+            self.call_after_refresh(self._finish_local_page, thread_id)
+            return
         self._history_request_at_top = view.scroll_offset.y <= 0
         self._history_error.pop(thread_id, None)
         self._history_loading.add(thread_id)
@@ -5414,7 +5477,8 @@ class MessengerApp(App[None]):
         # Any scroll movement (including animated scrolls) counts as
         # activity: idle-time GC collections must not interrupt it.
         gc_tune.note_input()
-        self._schedule_media_cull()
+        if self._visible_media_entries or self._media_active:
+            self._schedule_media_cull()
         delta = new_y - old_y
         if delta == 0:
             return
@@ -5478,6 +5542,9 @@ class MessengerApp(App[None]):
             return
         # Near top = within one viewport height of y=0.
         if scroll_y > viewport_height:
+            return
+        if self._window_start:
+            self._trigger_history_load()
             return
         at_actual_top = scroll_y <= 0
 

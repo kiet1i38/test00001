@@ -254,7 +254,9 @@ func (a *app) download(ctx context.Context, threadID int64, attachmentID, path s
 	}
 
 	var data []byte
-	if state.thread.encrypted {
+	if strings.HasPrefix(attachmentID, previewPrefix) {
+		data, err = downloadPreview(ctx, a.cache.previewURL(state.thread.id, attachmentID))
+	} else if state.thread.encrypted {
 		data, err = a.downloadEncrypted(ctx, state, attachmentID)
 	} else {
 		data, err = a.downloadRegular(ctx, state, attachmentID)

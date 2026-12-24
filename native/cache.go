@@ -450,20 +450,28 @@ func (c *messageCache) ingestInternal(tbl *table.LSTable, historyThreadID int64)
 		}
 	}
 
+	cards := c.regularSharesLocked(tbl, attachmentsByMessage)
+	body := func(threadID int64, id, text string) string {
+		card, ok := cards[messageRef{threadID: c.mappedThreadIDLocked(threadID), id: id}]
+		if !ok {
+			return text
+		}
+		return withShare(text, card.title, card.link)
+	}
 	for _, msg := range tbl.LSUpsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSInsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, edit := range tbl.LSEditMessage {
 		if threadID, ok := c.messageThreads[edit.MessageID]; ok {
@@ -2187,6 +2195,12 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 		item := pending.item
 		if !item.Unsent && hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
 			item.AttachmentID = pending.messageID
+		}
+		if !item.Unsent && item.AttachmentID == "" && item.ID != "" {
+			if image := providerImage(item.Text); image != "" {
+				item.AttachmentID = previewID(item.ID, image)
+				item.AttachmentKind = "image"
+			}
 		}
 		if item.Unsent || item.AttachmentID == "" {
 			item.AttachmentKind = ""

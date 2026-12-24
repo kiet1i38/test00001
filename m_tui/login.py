@@ -1,4 +1,4 @@
-"""One-time, visible Facebook login using an ephemeral Chromium context.
+"""One-time, visible Facebook login using an ephemeral browser context.
 
 Playwright is imported only when this module's collector is called. The
 collector uses navigation, URL, window state, and cookie APIs only: it never
@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import os
+from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Any
@@ -73,7 +75,7 @@ def _safe_playwright_error(error: Exception) -> LoginError:
     ):
         return LoginError(WINDOW_CLOSED_MESSAGE)
     return LoginError(
-        "Chromium could not complete the Facebook login; "
+        "The browser could not complete the Facebook login; "
         "check the network and try again"
     )
 
@@ -188,6 +190,43 @@ def _wait_for_session(
         sleep(min(poll_interval, remaining))
 
 
+def _install_chromium() -> None:
+    if getattr(sys, "frozen", False):
+        driver = Path(sys._MEIPASS) / "playwright" / "driver"
+        command = [str(driver / "node.exe"), str(driver / "package" / "cli.js")]
+    else:
+        command = [sys.executable, "-m", "playwright"]
+    print("Chrome and Edge were not found. Installing Chromium...")
+    try:
+        subprocess.run([*command, "install", "--no-shell", "chromium"], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        raise LoginError("Could not install Chromium. Check the connection and disk space.") from None
+
+
+def _launch_browser(chromium: Any, error_type: type[Exception]) -> Any:
+    if sys.platform != "win32":
+        return chromium.launch(headless=False)
+
+    # launch() creates a temporary profile. Never attach to an existing browser.
+    launch_failed = False
+    for channel, label in (("chrome", "Google Chrome"), ("msedge", "Microsoft Edge")):
+        try:
+            browser = chromium.launch(channel=channel, headless=False)
+        except error_type as error:
+            if f"distribution '{channel}' is not found" not in str(error).lower():
+                launch_failed = True
+            continue
+        print(f"Using {label} with a temporary profile.")
+        return browser
+
+    if not Path(chromium.executable_path).is_file():
+        if launch_failed:
+            raise LoginError("An installed browser could not start. Check Chrome or Edge and retry.")
+        _install_chromium()
+    print("Using Chromium with a temporary profile.")
+    return chromium.launch(headless=False)
+
+
 def collect_session_cookies(
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -195,14 +234,14 @@ def collect_session_cookies(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, str]:
-    """Open headed Chromium, wait for manual login, and close it before return."""
+    """Open a visible browser, wait for manual login, and close it before return."""
     if timeout <= 0 or poll_interval <= 0:
         raise ValueError("timeout and poll interval must be positive")
 
     sync_playwright, error_type, timeout_type = _playwright_api()
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=False)
+            browser = _launch_browser(playwright.chromium, error_type)
             try:
                 # No storage_state or persistent profile: this is a fresh,
                 # isolated context whose cookies exist only for this login.
@@ -215,7 +254,7 @@ def collect_session_cookies(
                 )
                 print(
                     "Sign in only to your own personal Facebook account in the "
-                    "Chromium window, including any MFA or checkpoint. When "
+                    "browser window, including any MFA or checkpoint. When "
                     "finished, leave the logged-in Facebook home page open for "
                     "detection (https://www.facebook.com/ or "
                     "https://web.facebook.com/).\n"
@@ -275,7 +314,7 @@ def main(
         return 1
     except OSError as error:
         detail = error.strerror or "I/O error"
-        print(f"Login error: could not run Chromium: {detail}", file=sys.stderr)
+        print(f"Login error: could not run the browser: {detail}", file=sys.stderr)
         print(_no_changes_message(replace), file=sys.stderr)
         return 1
 

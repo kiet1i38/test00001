@@ -48,7 +48,6 @@ try {
     } elseif ($Action -eq 'demo') {
         Invoke-CheckedCommand $python @('-m','m_tui','--demo')
     } elseif ($Action -eq 'login') {
-        Invoke-CheckedCommand $python @('-m','playwright','install','--no-shell','chromium')
         Invoke-CheckedCommand $python @('-m','m_tui','login')
     } else {
         if (!(Test-Path 'bin/m-tui-protocol.exe')) {

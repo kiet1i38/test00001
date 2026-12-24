@@ -1,18 +1,20 @@
 # m-tui
 
-A Textual terminal UI for Facebook Messenger with a native Go protocol helper. It does not scrape the DOM. Chromium is used only for the explicit interactive sign-in flow.
+A Textual terminal UI for Facebook Messenger with a native Go protocol helper. It does not scrape the DOM. A browser is used only for the explicit interactive sign-in flow.
 
 ## Windows x64
 
+**[Download Windows x64 (portable ZIP)](https://github.com/ng-th-prj/m-tui/releases/download/windows-v0.1.0/m-tui-windows-x64.zip)** — includes the launcher and runtime. GitHub’s source archives contain only the code.
+
 Extract the entire `m-tui-windows-x64.zip` to a writable local NTFS folder. Double-click **m-tui.exe**. Keep the _internal directory beside it. The portable app includes Python and the Go helper.
 
-- Press **1** to sign in. On first use, the app downloads Chromium. Complete Facebook sign-in and any verification in the visible browser. Type **y** in the terminal to save the session.
-- Press **2** to open Messenger with the saved session. Ctrl+Q returns to the menu.
+- Press **1** to sign in. Windows tries installed Google Chrome first, then Microsoft Edge, using a temporary profile separate from your normal browser. If neither is found, it reuses a compatible Chromium or downloads it once. Complete Facebook sign-in and any verification in the visible browser. Type **y** in the terminal to save the session.
+- Press **2** or Enter to open Messenger with the saved session via `www.facebook.com`. Ctrl+Q returns to the menu.
 - Press **3** to try the offline demo.
-- With a saved session, **4** starts encrypted history restore and **5** tries the alternate www.facebook.com host. Enter the PIN only at the prompt.
+- With a saved session, **4** starts encrypted history restore and **5** tries the alternate `web.facebook.com` host. Enter the PIN only at the prompt.
 - Press **0** to exit. Enter selects the displayed default.
 
-The packaged app keeps its files beside the executable. The session is in `data\m-tui\cookies.json`, account databases and media are under the same directory, and Chromium is in `data\chromium`. Message history is stored in plaintext. Keep this folder private and distribute only the clean release ZIP. Close the app before removing its folder to delete portable data. Separately saved attachments and older installations' AppData and home-directory caches remain in place. The portable version does not import them.
+The packaged app keeps its files beside the executable. The session is in `data\m-tui\cookies.json`, account databases and media are under the same directory, and optional fallback Chromium is in `data\chromium`. Message history is stored in plaintext. Keep this folder private and distribute only the clean release ZIP. Close the app before removing its folder to delete portable data. Separately saved attachments and older installations' AppData and home-directory caches remain in place. The portable version does not import them.
 
 For command-line use, pass --chat, --demo, login or restore to m-tui.exe. Windows Terminal is recommended. Install optional ffmpeg, ffprobe and mpv on PATH for media playback.
 
@@ -45,14 +47,14 @@ The demo is offline and uses seeded conversations. Live use requires the native 
 
 ### Personal Facebook login (one time)
 
-Install Chromium and perform the one-time visible login:
+On Windows, run the login command directly. On other systems install Chromium first:
 
 ```sh
 uv run playwright install --no-shell chromium
 uv run m-tui login
 ```
 
-The login command opens a **visible** Chromium window so you can sign in to your own personal Facebook account and complete any verification. Chromium is used only for this explicit sign-in step, not for normal startup, message retrieval, or DOM scraping. m-tui does not read or enter your password. A regional sign-in may redirect to `https://web.facebook.com/`; leave that logged-in home page open for detection. After detection, Chromium closes and the terminal asks for explicit confirmation before saving the fresh session or replacing existing credentials. Declining makes no changes.
+The login command opens a **visible** browser window so you can sign in to your own personal Facebook account and complete any verification. The browser is used only for this explicit sign-in step, not for normal startup, message retrieval, or DOM scraping. m-tui does not read or enter your password. A regional sign-in may redirect to `https://web.facebook.com/`; leave that logged-in home page open for detection. After detection, the browser closes and the terminal asks for explicit confirmation before saving the fresh session or replacing existing credentials. Declining makes no changes.
 
 After login succeeds, start the client directly each time:
 
@@ -117,6 +119,10 @@ Clicking a message selects it. Typing a printable character while the message ar
 
 Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. Regular-chat unsend removes the message from the local cache.
 
+### Shared links
+
+Supported Messenger share cards show the caption or title and a web address in the message. Select the message and press `c` to copy it, or highlight just the address with the mouse before pressing `c`. When Messenger supplies a usable preview image, it appears alongside the link using the normal image viewer. For messages without attachments, the viewer can request a YouTube video thumbnail or GitHub repository card directly from i.ytimg.com or opengraph.githubassets.com. This exposes your IP and the video ID or repository name to that provider, including in encrypted chats. Set M_TUI_DISABLE_LINK_PREVIEWS=1 before launch to disable these external requests. Previously omitted shares appear when Messenger returns them again during sync or history loading.
+
 ### Loading older messages
 
 Older messages load only on explicit user action, never automatically when a chat opens. Scroll the mouse wheel up, press PageUp or Home while the message view is already at the top, or press Up when the oldest message is selected (or in an empty chat with the message view focused). One request runs at a time per chat; after each request finishes, a new scroll or key press is needed before another starts.
@@ -162,8 +168,8 @@ The message cache uses schema version 3, migrating versions 1 and 2 in place wit
 
 `M_TUI_FACEBOOK_HOST` accepts exactly two case-sensitive host overrides:
 
-- `web.facebook.com` (the default)
-- `www.facebook.com`
+- `web.facebook.com` (default for source builds)
+- `www.facebook.com` (default for Windows portable)
 
 For example, `M_TUI_FACEBOOK_HOST=www.facebook.com uv run m-tui` selects the `www` host. Values other than those two exact hostnames, including URLs with a scheme or path, fall back to `web.facebook.com`.
 

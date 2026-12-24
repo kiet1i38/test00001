@@ -63,9 +63,28 @@ def test_portable_menu_and_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "main", lambda args: calls.append(
         (args, os.environ["M_TUI_FACEBOOK_HOST"])
     ))
-    choices = iter(["2", "", "", "5", "4", "3", "0"])
+    choices = iter(["2", "", "", "5", "2", "5", "4", "3", "0"])
     monkeypatch.setattr("builtins.input", lambda _: next(choices))
     assert launcher.menu() == 0
     assert cookie_path().is_file()
-    assert [args for args, _ in calls] == [[], [], ["restore"], ["--demo"]]
-    assert [host for _, host in calls[:2]] == ["web.facebook.com", "www.facebook.com"]
+    assert calls[:-1] == [
+        ([], "www.facebook.com"),
+        ([], "web.facebook.com"),
+        ([], "www.facebook.com"),
+        ([], "web.facebook.com"),
+        (["restore"], "www.facebook.com"),
+    ]
+    assert calls[-1][0] == ["--demo"]
+
+
+def test_portable_cli_default_host(tmp_path, monkeypatch):
+    from tools import windows_entry as launcher
+
+    for key in ("M_TUI_FACEBOOK_HOST", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                "PLAYWRIGHT_BROWSERS_PATH", "M_TUI_DEBUG_LOG"):
+        monkeypatch.delenv(key, raising=False)
+    launcher.configure_portable(tmp_path)
+    assert os.environ["M_TUI_FACEBOOK_HOST"] == "www.facebook.com"
+    monkeypatch.setenv("M_TUI_FACEBOOK_HOST", "web.facebook.com")
+    launcher.configure_portable(tmp_path)
+    assert os.environ["M_TUI_FACEBOOK_HOST"] == "web.facebook.com"

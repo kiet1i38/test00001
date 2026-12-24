@@ -188,7 +188,10 @@ def test_collector_uses_headed_fresh_context_and_closes_before_return(
         result = login.collect_session_cookies(clock=clock, sleep=clock.sleep)
 
     assert result == VALID_COOKIES
-    assert chromium.launch_calls == [{"headless": False}]
+    expected = {"headless": False}
+    if login.sys.platform == "win32":
+        expected["channel"] = "chrome"
+    assert chromium.launch_calls == [expected]
     assert browser.context_calls == [((), {})]
     assert page.goto_calls == [
         (
@@ -385,6 +388,7 @@ def test_invalid_session_is_not_saved_or_echoed(tmp_path) -> None:
 def test_missing_browser_has_clear_command_and_safe_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    monkeypatch.setattr(login.sys, "platform", "linux")
     browser, _, _ = make_browser()
     patch_playwright(
         monkeypatch,
@@ -430,3 +434,49 @@ def test_cli_demo_does_not_call_login() -> None:
 
     login_main.assert_not_called()
     app.run.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "available,cached,expected,downloads",
+    [
+        ({"chrome", "msedge"}, False, ["chrome"], 0),
+        ({"msedge"}, False, ["chrome", "msedge"], 0),
+        (set(), True, ["chrome", "msedge", None], 0),
+        (set(), False, ["chrome", "msedge", None], 1),
+    ],
+)
+def test_windows_browser_order(monkeypatch, tmp_path, available, cached, expected, downloads):
+    monkeypatch.setattr(login.sys, "platform", "win32")
+    executable = tmp_path / "chromium.exe"
+    if cached:
+        executable.touch()
+    installer = mock.Mock(side_effect=executable.touch)
+    monkeypatch.setattr(login, "_install_chromium", installer)
+    calls = []
+    browser, _, _ = make_browser()
+
+    def launch(*, channel=None, headless):
+        assert not headless
+        calls.append(channel)
+        if channel and channel not in available:
+            raise FakePlaywrightError(f"Chromium distribution '{channel}' is not found")
+        assert channel or executable.exists()
+        return browser
+
+    driver = SimpleNamespace(executable_path=str(executable), launch=launch)
+    assert login._launch_browser(driver, FakePlaywrightError) is browser
+    assert calls == expected
+    assert installer.call_count == downloads
+
+
+def test_browser_launch_error_does_not_download(monkeypatch, tmp_path):
+    monkeypatch.setattr(login.sys, "platform", "win32")
+    installer = mock.Mock()
+    monkeypatch.setattr(login, "_install_chromium", installer)
+    driver = SimpleNamespace(
+        executable_path=str(tmp_path / "missing.exe"),
+        launch=mock.Mock(side_effect=FakePlaywrightError("failed to start")),
+    )
+    with pytest.raises(login.LoginError, match="could not start"):
+        login._launch_browser(driver, FakePlaywrightError)
+    installer.assert_not_called()

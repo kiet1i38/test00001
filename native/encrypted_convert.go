@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -148,6 +149,9 @@ func newEncryptedTextMessage(text string) *waConsumerApplication.ConsumerApplica
 }
 
 func encryptedPlaintext(message any) (string, bool) {
+	if msg, ok := message.(*waArmadilloApplication.Armadillo); ok {
+		return encryptedShare(msg)
+	}
 	consumer, ok := message.(*waConsumerApplication.ConsumerApplication)
 	if !ok || consumer == nil {
 		return "", false
@@ -162,7 +166,11 @@ func encryptedPlaintext(message any) (string, bool) {
 	case *waConsumerApplication.ConsumerApplication_Content_MessageText:
 		text = typed.MessageText
 	case *waConsumerApplication.ConsumerApplication_Content_ExtendedTextMessage:
-		text = typed.ExtendedTextMessage.GetText()
+		extended := typed.ExtendedTextMessage
+		text = extended.GetText()
+		if link := shareURL(extended.GetMatchedText(), extended.GetCanonicalURL()); link != "" {
+			return withShare(text.GetText(), extended.GetTitle(), link), true
+		}
 	default:
 		return "", false
 	}
@@ -241,6 +249,13 @@ func convertEncryptedIncomingMessage(evt *events.FBMessage) (encryptedIncomingMe
 	}
 	consumer, ok := evt.Message.(*waConsumerApplication.ConsumerApplication)
 	if !ok || consumer == nil {
+		if body, valid := encryptedPlaintext(evt.Message); valid {
+			converted.text = body
+			if arm, ok := evt.Message.(*waArmadilloApplication.Armadillo); ok {
+				return converted, sharePreview(arm.GetPayload().GetContent().GetExtendedContentMessage().GetPreviews()...), nil
+			}
+			return converted, nil, nil
+		}
 		return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
 	}
 	payload := consumer.GetPayload()
@@ -281,7 +296,7 @@ func convertEncryptedIncomingMessage(evt *events.FBMessage) (encryptedIncomingMe
 			return encryptedIncomingMessage{}, nil, errUnsupportedEncryptedMessage
 		}
 		converted.text = text
-		return converted, nil, nil
+		return converted, sharePreview(content.GetExtendedTextMessage().GetThumbnail()), nil
 	}
 	if revoke := payload.GetApplicationData().GetRevoke(); revoke != nil {
 		targetID, targetErr := encryptedActionTargetID(evt.Info.Chat, revoke.GetKey())
