@@ -1,5 +1,6 @@
 # Native binary and runtime state
 /bin/
+/Windows/data/
 sessions/
 *.session
 cookies.json

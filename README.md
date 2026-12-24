@@ -4,7 +4,7 @@ A Textual terminal UI for Facebook Messenger with a native Go protocol helper. I
 
 ## Windows x64
 
-**[Download Windows x64 (portable ZIP)](https://github.com/ng-th-prj/m-tui/releases/download/windows-v0.1.0/m-tui-windows-x64.zip)** — includes the launcher and runtime. GitHub’s source archives contain only the code.
+**[Download Windows x64 (portable ZIP)](https://github.com/ng-th-prj/m-tui/releases/download/windows-v0.1.0/m-tui-windows-x64.zip)** — includes the launcher and runtime. If you cloned the **m-tui-window** branch or used **Code → Download ZIP** on that branch, open [Windows](Windows/) and run [m-tui.exe](Windows/m-tui.exe) with the entire [\_internal](Windows/_internal/) folder beside it. Downloading the EXE alone will not work.
 
 Extract the entire `m-tui-windows-x64.zip` to a writable local NTFS folder. Double-click **m-tui.exe**. Keep the _internal directory beside it. The portable app includes Python and the Go helper.
 
