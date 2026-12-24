@@ -37,8 +37,14 @@ _GENERATED_CAPTION_PREFIXES = (
 
 
 def _is_generated_caption(text: str, kind: str) -> bool:
-    """True when the text is a backend-generated caption for image/video."""
-    if kind not in {"image", "video"}:
+    """True when the text is a backend-generated caption for an attachment.
+
+    The kind gate is gone: file and audio attachments show their own one-row
+    summary instead of the generated "Shared a file:" line, so the caption
+    must be hidden for every attachment kind.  Real text sent with a file
+    does not start with a generated prefix and still shows.
+    """
+    if not text:
         return False
     return any(text.startswith(p) for p in _GENERATED_CAPTION_PREFIXES)
 

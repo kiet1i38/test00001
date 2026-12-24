@@ -78,15 +78,50 @@ def poster_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, 
 
 
 def detect_media_kind(data: bytes) -> str:
-    """Detect media kind from content magic bytes, not from the file name."""
+    """Detect media kind from content magic bytes, not from the file name.
+
+    Audio-only containers (Ogg/Opus, MP3, audio-only MP4/M4A) are reported
+    as "audio" so a voice message is never mistaken for a video.
+    """
     if data.startswith(_JPEG_MAGIC) or data.startswith(_PNG_MAGIC):
         return "image"
     if data.startswith(_GIF_MAGIC):
         return "gif"
     if data.startswith(_WEBP_MAGIC) and data[8:12] == b"WEBP":
         return "image"
-    # MP4/MOV: bytes 4-8 are 'ftyp'
+    # Ogg container (Opus/Vorbis voice messages).
+    if data.startswith(b"OggS"):
+        return "audio"
+    # MP3: ID3 tag or an MPEG frame sync (layer bits not reserved).
+    if data.startswith(b"ID3"):
+        return "audio"
+    if (
+        len(data) >= 2
+        and data[0] == 0xFF
+        and (data[1] & 0xE0) == 0xE0
+        and ((data[1] >> 1) & 0x03) != 0
+    ):
+        return "audio"
+    # MP4/MOV: bytes 4-8 are 'ftyp'.  Scan the hdlr boxes to tell an
+    # audio-only file (M4A voice message) apart from a real video.
+    # hdlr full box: type(4) version/flags(4) pre_defined(4) handler_type(4),
+    # so the handler type sits 12 bytes after the 'hdlr' fourcc.
     if len(data) >= 12 and data[4:8] == b"ftyp":
+        has_video = False
+        has_audio = False
+        index = 0
+        while True:
+            index = data.find(b"hdlr", index)
+            if index < 0 or index + 16 > len(data):
+                break
+            handler = data[index + 12:index + 16]
+            if handler == b"vide":
+                has_video = True
+            elif handler == b"soun":
+                has_audio = True
+            index += 4
+        if has_audio and not has_video:
+            return "audio"
         return "video"
     # WebM/MKV
     if data.startswith(b"\x1a\x45\xdf\xa3"):

@@ -441,12 +441,13 @@ class TransferDialog(ModalScreen[str | None]):
         Binding("escape", "cancel", "Cancel", show=False),
     ]
 
-    def __init__(self, kind: str, title: str) -> None:
+    def __init__(self, kind: str, title: str, *, suggested_name: str | None = None) -> None:
         super().__init__()
         if kind not in {"image", "file", "save"}:
             raise ValueError("kind must be 'image', 'file', or 'save'")
         self.kind = kind
         self.title = str(title)
+        self._suggested_name = suggested_name
         self._action = {
             "image": "Send image",
             "file": "Send file",
@@ -472,6 +473,9 @@ class TransferDialog(ModalScreen[str | None]):
                 placeholder="~/attachment.txt",
                 id="path",
                 select_on_focus=False,
+                value=(
+                    f"~/{self._suggested_name}" if self._suggested_name else ""
+                ),
             )
             yield Static(Text(""), id="transfer-error", markup=False)
             with Horizontal(id="transfer-buttons"):

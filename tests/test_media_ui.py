@@ -152,7 +152,10 @@ async def test_file_attachment_shows_text_line(cache_env) -> None:
             await app._refresh_all(manual=True)
             await settle(pilot)
             text = log_text(app)
-            assert "press F5 to save" in text
+            # One compact file row with the real name; no doubled caption.
+            assert "F5 saves" in text
+            assert "press F5 to save" not in text
+            assert ".txt" in text
             # File attachments are never auto-downloaded.
             file_msgs = [
                 m for m in app._current_messages

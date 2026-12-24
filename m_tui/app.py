@@ -23,6 +23,15 @@ from textual_image.widget import Image as _StockImageWidget
 from PIL import Image as PILImage
 
 from .actions import ConfirmUnsendDialog, EmojiPicker, PinDialog, TransferDialog
+from .attachment_rows import (
+    audio_label,
+    audio_row_text,
+    caption_attachment_name,
+    file_row_text,
+    preview_text,
+    safe_file_suggestion,
+)
+from .audio_player import AudioPlayer
 from .inline_video import InlineVideoController, InlineVideoWidget
 from .media_group import (
     TILE_DEFAULT_WIDTH,
@@ -190,7 +199,7 @@ class ConversationItem(ListItem):
 
     def __init__(self, conversation: Conversation) -> None:
         title = Text(str(conversation.title), style="bold")
-        preview = Text(str(conversation.preview), style="#86aeb2")
+        preview = Text(preview_text(str(conversation.preview)), style="#86aeb2")
         super().__init__(Vertical(Label(title), Label(preview)))
         self.conversation_id = str(conversation.id)
 
@@ -459,6 +468,17 @@ class MessageWidget(Vertical):
         # Media or structure changed: full recompose.
         self.refresh(recompose=True)
         return True
+
+    def set_media_hint_text(self, text: str) -> None:
+        """Update only the media hint row, without recomposing the widget.
+
+        Used by the audio player tick so playing audio repaints just its
+        own row at most four times a second.
+        """
+        self._media_text = text
+        hint = self._hint_widget
+        if hint is not None:
+            hint.update(Text(text, style="#86aeb2"))
 
     def _ensure_optional_rows(self, message: Message) -> None:
         """Add newly appearing rows while an inline player is mounted."""
@@ -898,6 +918,8 @@ class PhotoViewer(ModalScreen[None]):
             )
 
     def _hint_text(self) -> str:
+        if self._on_step is not None:
+            return f"{self._position_text} | Left/Right | Esc closes"
         if self._position_text:
             return f"{self._position_text} | Esc closes"
         return "Esc closes"
@@ -1229,6 +1251,8 @@ class MessengerApp(App[None]):
         self._inline_resize_generation = 0
         self._inline_pending_resize: tuple | None = None
         self._inline_missing_mpv_notified = False
+        self._audio_player: AudioPlayer | None = None
+        self._audio_timer: Timer | None = None
 
         # -- older-message history state -----------------------------------
         self._history_loading: set[str] = set()
@@ -1289,6 +1313,7 @@ class MessengerApp(App[None]):
         self._shutting_down = True
         self._ui_ready = False
         self._stop_inline(restore=False)
+        self._stop_audio(restore=False)
         self._conversation_generation += 1
         self._message_generation += 1
         self._send_generation += 1
@@ -1395,10 +1420,45 @@ class MessengerApp(App[None]):
                     media_hint = " | o open"
                 elif kind == "video":
                     media_hint = " | o play inline | f full screen"
+                else:
+                    audio = self._audio_player
+                    if (
+                        audio is not None
+                        and not audio.stopped
+                        and audio.matches(
+                            str(self._selected_id or ""),
+                            str(message.id),
+                            self._cache_key_for(message),
+                        )
+                    ):
+                        action = "resume" if audio.paused else "pause"
+                        media_hint = f" | o {action} | Esc stop"
+                    elif kind == "audio":
+                        media_hint = " | o play"
+            # Extra navigation hints go on the second line so the first
+            # line keeps its old width and never wraps into an extra row
+            # (a taller shortcuts bar would squeeze the conversation view).
+            extra_hint = ""
+            entries = self._compute_widget_keys(self._current_messages)
+            units = compute_media_groups(entries)
+            selected = self._selected_entry(entries, units)
+            if selected is not None and len(units[selected[0]]) > 1:
+                extra_hint = "Left/Right photos | "
+            audio = self._audio_player
+            if (
+                audio is not None
+                and not audio.stopped
+                and audio.matches(
+                    str(self._selected_id or ""),
+                    str(message.id),
+                    self._cache_key_for(message),
+                )
+            ):
+                extra_hint = "Left/Right seek | "
             value = (
                 "Up/Down select | c copy | r reply | e react | u unsend (own only)"
                 f"{media_hint} | Enter/Esc composer\n"
-                "Ctrl+r refresh | Ctrl+q quit"
+                f"{extra_hint}Ctrl+r refresh | Ctrl+q quit"
             )
         elif self._reply_target is not None:
             value = (
@@ -1551,6 +1611,19 @@ class MessengerApp(App[None]):
                 return message
         return None
 
+    def _selection_owns_scroll(self) -> bool:
+        """True while message-selection mode owns the scroll position.
+
+        While a message or tile is selected, automatic scroll-to-end (from
+        culling passes or re-renders) must not move the view: it would undo
+        the explicit selection scroll and cut the selected tile off.
+        """
+        return (
+            self._selected_id is not None
+            and self._message_cursor_id is not None
+            and self._message_cursor_thread_id == self._selected_id
+        )
+
     # -- media helpers -----------------------------------------------------
 
     def _cache_key_for(self, message: Message) -> str:
@@ -1573,12 +1646,21 @@ class MessengerApp(App[None]):
         if widget_key == self._media_viewer_widget:
             return True
         player = self._inline_player
-        return bool(
+        if (
             player is not None
             and not player.stopped
             and player.thread_id == self._selected_id
             and player.cache_key == cache_key
             and player.message_widget.widget_key == widget_key
+        ):
+            return True
+        audio = self._audio_player
+        return bool(
+            audio is not None
+            and not audio.stopped
+            and audio.thread_id == self._selected_id
+            and audio.cache_key == cache_key
+            and audio.widget_key == widget_key
         )
 
     def _media_key_wanted(self, cache_key: str) -> bool:
@@ -1588,11 +1670,19 @@ class MessengerApp(App[None]):
         if cache_key == self._media_viewer_key:
             return True
         player = self._inline_player
-        return bool(
+        if (
             player is not None
             and not player.stopped
             and player.thread_id == self._selected_id
             and player.cache_key == cache_key
+        ):
+            return True
+        audio = self._audio_player
+        return bool(
+            audio is not None
+            and not audio.stopped
+            and audio.thread_id == self._selected_id
+            and audio.cache_key == cache_key
         )
 
     def _media_protected_keys(self) -> set[str]:
@@ -1606,6 +1696,13 @@ class MessengerApp(App[None]):
             and player.thread_id == self._selected_id
         ):
             keys.add(player.cache_key)
+        audio = self._audio_player
+        if (
+            audio is not None
+            and not audio.stopped
+            and audio.thread_id == self._selected_id
+        ):
+            keys.add(audio.cache_key)
         return keys
 
     def _schedule_media_cull(self) -> None:
@@ -1782,6 +1879,20 @@ class MessengerApp(App[None]):
             if not partly_visible:
                 self._stop_inline(restore=True, release_manual=True)
 
+        # A completely off-screen audio player is stopped and reaped too.
+        # Content coordinates are used: compositor regions are unreliable
+        # for widgets far outside the viewport.
+        audio = self._audio_player
+        if audio is not None and not audio.stopped and not self._modal_depth:
+            audio_widget = self._message_widgets.get(audio.widget_key)
+            if audio_widget is not None:
+                region = self._view_region(audio_widget)
+                partly_visible = (
+                    region.bottom > scroll_y and region.y < viewport_bottom
+                )
+                if not partly_visible:
+                    self._stop_audio()
+
         extended_top = scroll_y - 1.5 * viewport_height
         extended_bottom = scroll_y + 2.5 * viewport_height
         wanted_entries: list[
@@ -1792,7 +1903,7 @@ class MessengerApp(App[None]):
         ):
             if not message.attachment_id or message.unsent:
                 continue
-            if (message.attachment_kind or "file") not in {"image", "video"}:
+            if (message.attachment_kind or "file") not in {"image", "video", "audio"}:
                 continue
             widget = self._message_widgets.get(widget_key)
             if widget is None:
@@ -1853,8 +1964,9 @@ class MessengerApp(App[None]):
         if self._media_viewer_widget is not None:
             affected_widgets.add(self._media_viewer_widget)
         view_height = view.content_region.height or viewport_height
-        was_at_bottom = view.is_pinned or (
-            scroll_y + view_height >= view.virtual_size.height - 2
+        was_at_bottom = not self._selection_owns_scroll() and (
+            view.is_pinned
+            or (scroll_y + view_height >= view.virtual_size.height - 2)
         )
         if not was_at_bottom:
             for widget_key in affected_widgets:
@@ -1917,11 +2029,19 @@ class MessengerApp(App[None]):
                 "video",
             )
 
-        if kind in {"audio", "file", ""}:
-            name = message.text or "attachment"
-            return f"File: {name}, press F5 to save", None, "file"
-        if kind not in {"image", "video"}:
-            return f"File: {message.text or 'attachment'}, press F5 to save", None, "file"
+        if kind == "audio":
+            return self._audio_display_for(message, cache_key, widget_key)
+        if kind in {"file", ""} or kind not in {"image", "video"}:
+            name = caption_attachment_name(str(message.text))
+            return (
+                file_row_text(
+                    name,
+                    size_bytes=message.attachment_size,
+                    width=self._media_row_width(),
+                ),
+                None,
+                "file",
+            )
         if cache_key in self._media_retry_pending:
             label = "photo" if kind == "image" else "video"
             return f"Loading {label}...", None, kind
@@ -1990,6 +2110,77 @@ class MessengerApp(App[None]):
         label = "Photo" if kind == "image" else "Video"
         return f"{label} not downloaded. Press o to fetch.", None, kind
 
+    def _media_row_width(self) -> int:
+        """Column budget for one-line attachment rows (audio/file)."""
+        try:
+            view = self.query_one("#conversation", ConversationView)
+            width = view.content_region.width or view.size.width
+        except Exception:
+            width = self._width
+        return max(16, width - 4)
+
+    def _audio_display_for(
+        self,
+        message: Message,
+        cache_key: str,
+        widget_key: tuple[str, str, int] | None,
+    ) -> tuple[str | None, object | None, str]:
+        """Row text for an audio attachment: player row or load state."""
+        thread_id = str(self._selected_id or "")
+        player = self._audio_player
+        if (
+            player is not None
+            and not player.stopped
+            and player.matches(thread_id, str(message.id), cache_key)
+            and (widget_key is None or player.widget_key == widget_key)
+        ):
+            state = "paused" if player.paused else "playing"
+            return (
+                audio_row_text(
+                    player.label,
+                    duration=player.duration,
+                    position=player.position(),
+                    state=state,
+                    width=self._media_row_width(),
+                ),
+                None,
+                "audio",
+            )
+        if cache_key in self._media_retry_pending or cache_key in self._media_loading:
+            return "Loading audio...", None, "audio"
+        if cache_key in self._media_failed:
+            reason = self._media_errors.get(cache_key, "")
+            detail = f": {reason}" if reason else ""
+            return f"Audio failed to load{detail}. Press o to retry.", None, "audio"
+        wanted = (
+            self._media_key_wanted(cache_key)
+            if widget_key is None
+            else self._media_widget_wanted(widget_key, cache_key)
+        )
+        if cache_key not in self._media_ready and wanted:
+            self._try_load_from_disk_cache(message, cache_key, "audio")
+        if cache_key in self._media_revalidating:
+            return "Loading audio...", None, "audio"
+        if cache_key not in self._media_ready:
+            if self._eligible_for_auto_download(message):
+                if wanted:
+                    self._enqueue_media_download(message)
+                return "Loading audio...", None, "audio"
+            return "Audio not downloaded. Press o to fetch.", None, "audio"
+        duration = self._media_duration.get(cache_key, 0.0)
+        label = audio_label(caption_attachment_name(str(message.text)))
+        return (
+            audio_row_text(
+                label,
+                duration=duration,
+                position=0.0,
+                state="idle",
+                width=self._media_row_width(),
+            ),
+            None,
+            "audio",
+        )
+
     def _try_load_from_disk_cache(self, message: Message, cache_key: str, kind: str) -> None:
         """Reuse an existing cache file without any RPC, only when wanted."""
         thread_id = self._selected_id
@@ -2017,6 +2208,15 @@ class MessengerApp(App[None]):
             data = await run_off_ui(lambda: path.read_bytes())
             detected = await run_off_ui(detect_media_kind, data)
             self._media_detected[cache_key] = detected
+            message = next(
+                (
+                    item
+                    for item in self._current_messages
+                    if str(item.attachment_id) == attachment_id and not item.unsent
+                ),
+                None,
+            )
+            message_kind = (message.attachment_kind or "") if message is not None else ""
             if (
                 detected in {"gif", "video"}
                 and thread_id == self._selected_id
@@ -2033,9 +2233,22 @@ class MessengerApp(App[None]):
                     poster.touch()
                 except MediaError:
                     pass
-            self._load_media_image_off_thread(
-                cache_key, thread_id=thread_id, attachment_id=attachment_id
-            )
+            elif (
+                (detected == "audio" or message_kind == "audio")
+                and thread_id == self._selected_id
+                and self._media_key_wanted(cache_key)
+                and ffmpeg_available()
+            ):
+                try:
+                    self._media_duration[cache_key] = await run_off_ui(
+                        probe_video_duration, path
+                    )
+                except MediaError:
+                    pass
+            if detected in {"image", "gif", "video"} or message_kind in {"image", "video"}:
+                self._load_media_image_off_thread(
+                    cache_key, thread_id=thread_id, attachment_id=attachment_id
+                )
             self._refresh_media_item(thread_id, cache_key)
         except Exception:
             self._media_failed.add(cache_key)
@@ -2246,7 +2459,7 @@ class MessengerApp(App[None]):
         if not message.attachment_id or message.unsent:
             return False
         kind = message.attachment_kind or "file"
-        if kind not in {"image", "video"}:
+        if kind not in {"image", "video", "audio"}:
             return False
         size = message.attachment_size
         if size and size > MAX_AUTO_DOWNLOAD_BYTES:
@@ -2373,13 +2586,34 @@ class MessengerApp(App[None]):
                             # Poster/duration are nice-to-have; a failure
                             # here must never mark the download as failed.
                             pass
+                    elif (
+                        (detected == "audio" or (message is not None and (message.attachment_kind or "") == "audio"))
+                        and thread_id == self._selected_id
+                        and self._media_key_wanted(cache_key)
+                        and ffmpeg_available()
+                    ):
+                        # Voice message: probe the duration only, never a poster.
+                        try:
+                            self._media_duration[cache_key] = await run_off_ui(
+                                probe_video_duration, stored
+                            )
+                        except Exception:
+                            pass
                     # Load only current, wanted media; old-chat results stay
                     # on disk without decoding or repainting the new chat.
-                    self._load_media_image_off_thread(
-                        cache_key,
-                        thread_id=thread_id,
-                        attachment_id=attachment_id,
+                    # Audio and document files are never image-decoded.
+                    message_kind = (
+                        (message.attachment_kind or "") if message is not None else ""
                     )
+                    if detected in {"image", "gif", "video"} or message_kind in {
+                        "image",
+                        "video",
+                    }:
+                        self._load_media_image_off_thread(
+                            cache_key,
+                            thread_id=thread_id,
+                            attachment_id=attachment_id,
+                        )
                 except Exception as exc:
                     error = exc
                 finally:
@@ -2509,6 +2743,13 @@ class MessengerApp(App[None]):
             and player.cache_key == cache_key
         ):
             self._stop_inline()
+        audio = self._audio_player
+        if (
+            audio is not None
+            and audio.thread_id == thread_id
+            and audio.cache_key == cache_key
+        ):
+            self._stop_audio(restore=False)
         delete_cached_media(thread_id, str(message.attachment_id))
         self._media_ready.pop(cache_key, None)
         self._media_images.pop(cache_key, None)
@@ -2635,22 +2876,80 @@ class MessengerApp(App[None]):
         )
 
     def _scroll_to_message(self, message_id: str) -> None:
-        """Scroll the selected tile (or first part) into view."""
+        """Scroll the selected tile (or first part) into view.
+
+        The target is computed from ``_view_region`` (content coordinates)
+        rather than ``widget.scroll_visible``: tiles live inside a
+        MediaGroup, whose parent-relative ``virtual_region`` makes
+        scroll_visible land one row off.  Any history hold is released so
+        culling cannot undo the selection scroll.
+        """
         view = self.query_one("#conversation", ConversationView)
         view.release_anchor()
+        self._release_history_hold()
         entries = self._compute_widget_keys(self._current_messages)
         units = compute_media_groups(entries)
         selected = self._selected_entry(entries, units)
+        widget = None
         if selected is not None:
             widget = self._message_widgets.get(entries[selected[1]][1])
-            if widget is not None:
-                self.call_after_refresh(widget.scroll_visible, animate=False)
-                return
-        # Fallback: first widget with this message id.
-        for (key_id, _aid, _occ), widget in self._message_widgets.items():
-            if key_id == message_id:
-                self.call_after_refresh(widget.scroll_visible, animate=False)
-                return
+        if widget is None:
+            # Fallback: first widget with this message id.
+            for (key_id, _aid, _occ), candidate in self._message_widgets.items():
+                if key_id == message_id:
+                    widget = candidate
+                    break
+        if widget is not None:
+            self.call_after_refresh(self._scroll_widget_into_view, widget)
+
+    def _scroll_widget_into_view(self, widget) -> None:
+        """Scroll ``widget`` fully into view using content coordinates.
+
+        A tile in the first row of a group also brings the group's sender
+        line into view when the union fits the viewport.  An item taller
+        than the view aligns to its top.
+        """
+        if self._shutting_down or self._modal_depth:
+            return
+        view = self.query_one("#conversation", ConversationView)
+        region = self._view_region(widget)
+        viewport = view.scrollable_content_region.height
+        if viewport <= 0:
+            viewport = view.content_region.height or view.size.height or 24
+        scroll_y = view.scroll_offset.y
+        # Already fully visible: leave the view alone (no surprise scroll).
+        if scroll_y <= region.y and region.bottom <= scroll_y + viewport:
+            return
+        # A tile in the first row of a group also brings the group's sender
+        # line into view when the union fits the viewport.
+        group = widget.parent
+        if isinstance(group, MediaGroup) and getattr(widget, "_mg_role", "") == "tile":
+            tiles = [t for t in group.tiles.values() if t.is_attached]
+            if tiles:
+                first_row_y = min(self._view_region(t).y for t in tiles)
+                if region.y <= first_row_y:
+                    top = self._view_region(group).y
+                    if region.bottom - top <= viewport:
+                        region = Region(
+                            region.x, top, region.width, region.bottom - top
+                        )
+        if region.height >= viewport:
+            target = region.y
+        elif region.bottom > scroll_y + viewport:
+            target = region.bottom - viewport
+        elif region.y < scroll_y:
+            target = region.y
+        else:
+            return
+        target = min(max(0, target), max(0, view.max_scroll_y))
+        if target == scroll_y:
+            return
+        # Not flagged as a history adjustment: the resulting scroll event
+        # releases any hold captured since, so culling cannot undo this.
+        view.scroll_to(
+            y=target, animate=False, immediate=True,
+            release_anchor=False, force=True,
+        )
 
     def _move_message_selection(self, delta: int) -> None:
         """Move to the previous/next message or group, skipping other tiles.
@@ -2788,14 +3087,38 @@ class MessengerApp(App[None]):
             event.prevent_default()
             self._move_message_selection(-1 if event.key == "up" else 1)
         elif event.key in {"left", "right"}:
-            # Left/Right moves between parts of a selected album.
             event.stop()
             event.prevent_default()
-            self._move_album_selection(-1 if event.key == "left" else 1)
+            # Left/Right seeks a playing/paused audio message; otherwise it
+            # moves between parts of a selected album.
+            audio = self._audio_player
+            cursor_message = self._message_for_cursor()
+            if (
+                audio is not None
+                and not audio.stopped
+                and cursor_message is not None
+                and audio.matches(
+                    str(self._selected_id or ""),
+                    str(cursor_message.id),
+                    self._cache_key_for(cursor_message),
+                )
+            ):
+                delta = -5.0 if event.key == "left" else 5.0
+                current = audio.position()
+                target = max(0.0, current + delta)
+                if audio.duration > 0:
+                    target = min(target, audio.duration)
+                audio.seek(target - current)
+                self._refresh_audio_row()
+            else:
+                self._move_album_selection(-1 if event.key == "left" else 1)
         elif event.key == "escape":
             event.stop()
             event.prevent_default()
-            if self._inline_player is not None:
+            if self._audio_player is not None:
+                # The first Esc stops only playback and preserves selection.
+                self._stop_audio()
+            elif self._inline_player is not None:
                 # The first Esc stops only playback and preserves selection.
                 self._stop_inline()
             else:
@@ -2843,7 +3166,10 @@ class MessengerApp(App[None]):
             return
         kind = message.attachment_kind or "file"
 
-        if kind in {"audio", "file", ""}:
+        if kind == "audio":
+            await self._toggle_audio(thread_id, message)
+            return
+        if kind in {"file", ""}:
             self._set_status("Press F5 to save this file.", priority=1, force=True)
             return
 
@@ -3110,6 +3436,145 @@ class MessengerApp(App[None]):
             force=True,
         )
 
+    # -- inline audio player ------------------------------------------------
+
+    def _stop_audio(self, *, restore: bool = True) -> None:
+        """Stop and reap the audio player; optionally restore its row."""
+        player = self._audio_player
+        if player is None:
+            return
+        self._audio_player = None
+        if self._audio_timer is not None:
+            self._audio_timer.stop()
+            self._audio_timer = None
+        player.stop()
+        if restore and player.thread_id == self._selected_id:
+            self._refresh_media_item(player.thread_id, player.cache_key)
+        self._update_shortcuts()
+        self._schedule_media_cull()
+
+    def _sync_audio_timer(self) -> None:
+        """Run the 4 Hz row timer only while audio is actually playing."""
+        player = self._audio_player
+        if player is not None and not player.paused and not player.stopped:
+            if self._audio_timer is None:
+                self._audio_timer = self.set_interval(0.25, self._audio_tick)
+        elif self._audio_timer is not None:
+            self._audio_timer.stop()
+            self._audio_timer = None
+
+    def _audio_tick(self) -> None:
+        player = self._audio_player
+        if player is None or player.stopped:
+            return
+        if player.clock.error:
+            message = player.clock.error
+            self._stop_audio()
+            self._set_status(
+                f"Audio playback failed: {message}",
+                tone="error", priority=2, force=True,
+            )
+            return
+        if player.clock.ended:
+            # End of audio returns to the start state.
+            self._stop_audio()
+            return
+        self._refresh_audio_row()
+
+    def _refresh_audio_row(self) -> None:
+        """Repaint only the playing audio row, nothing else."""
+        player = self._audio_player
+        if player is None or player.stopped or player.thread_id != self._selected_id:
+            return
+        widget = self._message_widgets.get(player.widget_key)
+        if widget is None:
+            return
+        state = "paused" if player.paused else "playing"
+        widget.set_media_hint_text(
+            audio_row_text(
+                player.label,
+                duration=player.duration,
+                position=player.position(),
+                state=state,
+                width=self._media_row_width(),
+            )
+        )
+
+    async def _toggle_audio(self, thread_id: str, message: Message) -> None:
+        """'o' on an audio message: play, pause, resume or restart."""
+        cache_key = self._cache_key_for(message)
+        player = self._audio_player
+        if (
+            player is not None
+            and not player.stopped
+            and player.matches(thread_id, str(message.id), cache_key)
+        ):
+            if player.clock.ended:
+                # Ended playback restarts from the beginning.
+                self._stop_audio(restore=False)
+            else:
+                player.toggle_pause()
+                self._sync_audio_timer()
+                self._refresh_audio_row()
+                self._update_shortcuts()
+                return
+        if not mpv_available():
+            self._set_status(
+                "mpv is not installed; audio cannot play here. F5 still saves the file.",
+                tone="error", priority=2, force=True,
+            )
+            return
+        if cache_key in self._media_failed:
+            self._retry_media_download(message)
+            self._set_status(
+                "Retrying download...", tone="busy", priority=1, force=True
+            )
+            return
+        if cache_key not in self._media_ready:
+            self._retry_media_download(message)
+            self._set_status(
+                "Downloading audio...", tone="busy", priority=1, force=True
+            )
+            return
+        path = self._media_ready[cache_key]
+        duration = self._media_duration.get(cache_key, 0.0)
+        if duration <= 0 and ffmpeg_available():
+            try:
+                duration = await run_off_ui(probe_video_duration, path)
+                self._media_duration[cache_key] = duration
+            except MediaError:
+                duration = 0.0
+        widget = self._message_widget_for(message)
+        if widget is None:
+            self._set_status(
+                "The audio message is no longer visible.",
+                tone="error", priority=2, force=True,
+            )
+            return
+        # One player at a time: starting audio stops a video/GIF or other audio.
+        self._stop_inline()
+        self._stop_audio(restore=False)
+        label = audio_label(caption_attachment_name(str(message.text)))
+        player = AudioPlayer(
+            thread_id=thread_id,
+            message_id=str(message.id),
+            cache_key=cache_key,
+            widget_key=widget.widget_key,
+            path=path,
+            duration=duration,
+            label=label,
+            audio_output=self._inline_audio_output,
+        )
+        self._audio_player = player
+        player.start()
+        self._sync_audio_timer()
+        self._refresh_audio_row()
+        self._update_shortcuts()
+        self._set_status(
+            "Playing audio; o pauses, Esc stops, Left/Right seek 5 s.",
+            priority=1, force=True,
+        )
+
     def _start_inline_video(
         self,
         thread_id: str,
@@ -3130,6 +3595,8 @@ class MessengerApp(App[None]):
             )
             return
         self._stop_inline()
+        # One player at a time: starting a video stops any audio playback.
+        self._stop_audio()
         cache_key = media_cache_key(thread_id, str(message.attachment_id))
         poster_hint = self._media_display_for(
             message, widget_key=widget.widget_key
@@ -3514,6 +3981,7 @@ class MessengerApp(App[None]):
 
     def _clear_conversation_view(self) -> ConversationView:
         self._stop_inline()
+        self._stop_audio(restore=False)
         view = self.query_one("#conversation", ConversationView)
         self._message_widgets.clear()
         self._media_groups.clear()
@@ -3578,9 +4046,12 @@ class MessengerApp(App[None]):
         was_at_bottom = False
         if same_thread and preserve_scroll:
             view_height = view.content_region.height or view.size.height or 24
-            was_at_bottom = view.is_pinned or (
-                view.scroll_offset.y + view_height
-                >= view.virtual_size.height - 2
+            was_at_bottom = not self._selection_owns_scroll() and (
+                view.is_pinned
+                or (
+                    view.scroll_offset.y + view_height
+                    >= view.virtual_size.height - 2
+                )
             )
 
         entries = self._compute_widget_keys(messages)
@@ -3596,6 +4067,16 @@ class MessengerApp(App[None]):
             )
         ):
             self._stop_inline()
+        audio = self._audio_player
+        if audio is not None and (
+            not same_thread
+            or not any(
+                key[0] == audio.message_id
+                and media_cache_key(thread_id, key[1]) == audio.cache_key
+                for key in desired_keys
+            )
+        ):
+            self._stop_audio(restore=False)
 
         if not same_thread:
             self._message_widgets.clear()
@@ -4010,6 +4491,11 @@ class MessengerApp(App[None]):
             or self._rendered_thread_id != thread_id
         ):
             return
+        if self._selection_owns_scroll():
+            # The offset was captured before the selection scroll ran;
+            # restoring it would undo that scroll (scroll_to defers the
+            # actual move by another refresh when immediate is False).
+            return
         self.query_one("#conversation", ConversationView).scroll_to(
             x=offset.x, y=offset.y, animate=False,
         )
@@ -4142,6 +4628,21 @@ class MessengerApp(App[None]):
                 != player.cache_key
             ):
                 self._stop_inline()
+        audio = self._audio_player
+        if audio is not None and audio.thread_id == thread_id:
+            current = next(
+                (m for m in new_messages if str(m.id) == audio.message_id),
+                None,
+            )
+            if (
+                current is None
+                or current.unsent
+                or not current.attachment_id
+                or (current.attachment_kind or "") != "audio"
+                or media_cache_key(thread_id, str(current.attachment_id))
+                != audio.cache_key
+            ):
+                self._stop_audio(restore=False)
         for old in self._current_messages:
             if not old.attachment_id or not old.id:
                 continue
@@ -4592,6 +5093,7 @@ class MessengerApp(App[None]):
             return
 
         self._stop_inline()
+        self._stop_audio(restore=False)
         self._save_draft()
         self._clear_reply_target()
         self._clear_message_selection()
@@ -5155,8 +5657,24 @@ class MessengerApp(App[None]):
         await self._open_save_destination(thread_id, result)
 
     async def _open_save_destination(self, thread_id: str, attachment_id: str) -> None:
+        message = next(
+            (
+                m
+                for m in self._current_messages
+                if str(m.attachment_id) == str(attachment_id)
+            ),
+            None,
+        )
+        suggested = (
+            safe_file_suggestion(caption_attachment_name(str(message.text)))
+            if message is not None
+            else None
+        )
         await self._push_modal(
-            TransferDialog("save", self._title_for(thread_id)), thread_id,
+            TransferDialog(
+                "save", self._title_for(thread_id), suggested_name=suggested
+            ),
+            thread_id,
             lambda path: self._download_closed(thread_id, attachment_id, path),
         )
 
@@ -5237,6 +5755,9 @@ class MessengerApp(App[None]):
 
     def action_back(self) -> None:
         if self._shutting_down or self._modal_depth:
+            return
+        if self._audio_player is not None:
+            self._stop_audio()
             return
         if self._inline_player is not None:
             self._stop_inline()

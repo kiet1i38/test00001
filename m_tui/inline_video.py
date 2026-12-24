@@ -525,6 +525,21 @@ class AudioClock:
             self._updated = time.monotonic()
         self._commands.put(("pause", paused))
 
+    def seek(self, delta: float) -> float:
+        """Seek relative seconds (clamped at 0); returns the new position.
+
+        The local clock moves immediately so the UI never shows a stale
+        position; the mpv child applies the absolute seek before its next
+        position poll (commands are drained before polling in ``_run``).
+        """
+        current = self.position()
+        target = max(0.0, current + delta)
+        with self._lock:
+            self._position = target
+            self._updated = time.monotonic()
+        self._commands.put(("seek", target))
+        return target
+
     def _set_position(self, value: object) -> None:
         try:
             position = float(value)
@@ -608,6 +623,12 @@ class AudioClock:
                             stream,
                             request_id,
                             ["set_property", "pause", bool(value)],
+                        )
+                    elif command == "seek":
+                        self._send_request(
+                            stream,
+                            request_id,
+                            ["seek", float(value), "absolute"],
                         )
                     elif command == "quit":
                         self._send_request(stream, request_id, ["quit"])

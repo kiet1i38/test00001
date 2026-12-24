@@ -1156,14 +1156,15 @@ def test_generated_caption_hidden_for_image():
     assert _is_generated_caption("Shared a file: video-123.mp4", "video")
     assert _is_generated_caption("Shared an attachment", "image")
     assert not _is_generated_caption("Check out this photo!", "image")
-    assert not _is_generated_caption("Shared a file: doc.pdf", "file")
 
 
-def test_generated_caption_kept_for_files():
-    """Item 10a: file/audio messages keep their text."""
+def test_generated_caption_hidden_for_files():
+    """File/audio messages hide the generated caption too: the compact
+    file/audio row replaces it, so no doubled 'Shared a file:' line."""
     from m_tui.app import _is_generated_caption
-    assert not _is_generated_caption("Shared a file: doc.pdf", "file")
-    assert not _is_generated_caption("Shared a file: song.mp3", "audio")
+    assert _is_generated_caption("Shared a file: doc.pdf", "file")
+    assert _is_generated_caption("Shared a file: song.mp3", "audio")
+    assert not _is_generated_caption("See the attached report", "file")
 
 
 def test_kind_label():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -105,8 +106,10 @@ async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
 async def _settle_media(pilot, app: MessengerApp) -> None:
     """Wait until media work drains and visible tiles have their pictures.
 
-    Repeats a few rounds because the cull timer can enqueue more work after
-    a queue looks drained (regions shift as pictures load)."""
+    Uses a short stability window instead of fixed sleeps: the debounced
+    cull pass can enqueue more work after a queue looks drained, so the
+    pipeline must stay quiet for a moment before the layout is stable.
+    """
     view = app.query_one("#conversation", ConversationView)
 
     def drained() -> bool:
@@ -128,10 +131,18 @@ async def _settle_media(pilot, app: MessengerApp) -> None:
             w._image_widget is not None and w._image_widget.is_mounted for w in visible
         )
 
-    for _ in range(3):
-        await _until(pilot, drained)
-        await _until(pilot, pictures_done)
-        await pilot.pause(0.4)
+    stable_since: float | None = None
+    async with asyncio.timeout(20.0):
+        while True:
+            if drained() and pictures_done():
+                now = time.monotonic()
+                if stable_since is None:
+                    stable_since = now
+                elif now - stable_since >= 0.25:
+                    return
+            else:
+                stable_since = None
+            await pilot.pause(0.05)
 
 
 def _entries(app: MessengerApp):
@@ -589,36 +600,35 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
         group = app._media_groups[0]
         assert len(group.tile_keys) == 4
         _select_tile(app, group.tile_keys[0])  # p1
-        await pilot.pause(0.2)
+        await _until(pilot, lambda: app._message_widgets[group.tile_keys[0]]._selected)
         await app._open_selected_media()
         await _until(pilot, lambda: isinstance(app.screen, PhotoViewer))
         viewer = app.screen
         hint = viewer.query_one("#photo-hint")
         assert "1/3" in hint.content.plain
 
+        def hint_has(text: str) -> bool:
+            return text in viewer.query_one("#photo-hint").content.plain
+
         await pilot.press("right")
-        await pilot.pause(0.4)
-        assert "2/3" in viewer.query_one("#photo-hint").content.plain
+        await _until(pilot, lambda: hint_has("2/3"))
         assert app._media_viewer_widget == group.tile_keys[1]
 
         await pilot.press("right")
-        await pilot.pause(0.4)
-        assert "3/3" in viewer.query_one("#photo-hint").content.plain
+        await _until(pilot, lambda: hint_has("3/3"))
 
         # Right at the end stops (the video tile is skipped, not wrapped).
         await pilot.press("right")
-        await pilot.pause(0.4)
-        assert "3/3" in viewer.query_one("#photo-hint").content.plain
+        await pilot.pause(0.15)
+        assert hint_has("3/3")
 
         await pilot.press("left")
-        await pilot.pause(0.4)
-        assert "2/3" in viewer.query_one("#photo-hint").content.plain
+        await _until(pilot, lambda: hint_has("2/3"))
 
         # Closing leaves the viewed tile selected.
         await pilot.press("escape")
         await _until(pilot, lambda: not isinstance(app.screen, PhotoViewer))
-        await pilot.pause(0.3)
-        assert app._message_cursor_id == "p2"
+        await _until(pilot, lambda: app._message_cursor_id == "p2")
 
 
 # -- inline video in a tile ---------------------------------------------------
@@ -664,16 +674,16 @@ async def test_inline_video_in_tile_keeps_layout(tmp_path) -> None:
                 for k in group.tile_keys
             ),
         )
-        await pilot.pause(0.5)
+        await pilot.pause(0.15)
         regions_before = {k: app._message_widgets[k].region for k in group.tile_keys}
         group_region_before = group.region
 
         _select_tile(app, group.tile_keys[1])  # the video tile
-        await pilot.pause(0.2)
+        await _until(pilot, lambda: app._message_widgets[group.tile_keys[1]]._selected)
         await app._open_selected_media()
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
-        await pilot.pause(0.8)
+        await _until(pilot, lambda: player.position() > 0)
         # The player plays inside the tile box at the same size.
         tile = app._message_widgets[group.tile_keys[1]]
         assert player.widget.cell_width == tile._media_cell_size[0]
@@ -684,15 +694,16 @@ async def test_inline_video_in_tile_keeps_layout(tmp_path) -> None:
 
         # Playing survives selection moves inside the group.
         app._move_album_selection(-1)
-        await pilot.pause(0.4)
+        await _until(pilot, lambda: app._message_cursor_id == "p1")
         assert app._inline_player is player and not player.stopped
         app._move_album_selection(1)
-        await pilot.pause(0.4)
+        await _until(pilot, lambda: app._message_cursor_id == "v1")
         assert app._inline_player is player and not player.stopped
 
         # No layout move when playback stops.
         app._stop_inline()
-        await pilot.pause(0.5)
+        await _until(pilot, lambda: app._inline_player is None)
+        await pilot.pause(0.15)
         assert {k: app._message_widgets[k].region for k in group.tile_keys} == regions_before
 
 
@@ -915,10 +926,15 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
         backend.message_data = older + backend.message_data
         app._capture_history_hold("t1")
         await app._load_messages("t1", preserve_scroll=True)
-        await pilot.pause(1.0)
+        await _until(
+            pilot,
+            lambda: bool(app._media_groups)
+            and [k[0] for k in app._media_groups[0].tile_keys][:2] == ["old1", "old2"],
+        )
         # The group now starts with the older photos.
         group = app._media_groups[0]
         assert [k[0] for k in group.tile_keys][:2] == ["old1", "old2"]
         assert abs(ref.region.y - y0) <= 1, (
             f"read row moved from {y0} to {ref.region.y}"
         )
+
