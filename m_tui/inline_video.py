@@ -693,7 +693,7 @@ def _transmit_rgb_frame(
                 i=image_id,
                 f=24,
                 s=frame.width,
-                h=frame.height,
+                v=frame.height,
                 o="z",
                 m=1 if index + 1 < len(chunks) else 0,
                 q=2,
@@ -843,7 +843,7 @@ class InlineVideoWidget(Widget):
     ) -> str:
         from textual_image.renderable.tgp import _NUMBER_TO_DIACRITIC, _PLACEHOLDER
 
-        id_char = _NUMBER_TO_DIACRITIC[(image_id >> 24) & 255]
+        id_char = chr(_NUMBER_TO_DIACRITIC[(image_id >> 24) & 255])
         return "".join(
             f"{chr(_PLACEHOLDER)}{chr(_NUMBER_TO_DIACRITIC[row])}"
             f"{chr(_NUMBER_TO_DIACRITIC[column])}{id_char}"
