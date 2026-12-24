@@ -359,7 +359,7 @@ func TestCacheStorePermissions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
+		if !isPrivate(path, info, 0o600) {
 			t.Fatalf("cache file mode = %o, want 600", info.Mode().Perm())
 		}
 	}
@@ -372,7 +372,7 @@ func TestCacheStorePermissions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o700 {
+		if !isPrivate(path, info, 0o700) {
 			t.Fatalf("cache directory mode = %o, want 700", info.Mode().Perm())
 		}
 	}
@@ -393,6 +393,9 @@ func TestCacheStoreRefusesSymlinks(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(target, dbPath+suffix); err != nil {
+				if symlinkPrivilegeMissing(err) {
+					t.Skip("Windows symlink privilege unavailable")
+				}
 				t.Fatal(err)
 			}
 			cache := newMessageCache()

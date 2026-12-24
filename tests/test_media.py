@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import os
-import stat
+from private_storage import assert_private
 from pathlib import Path
 
 import pytest
@@ -54,12 +54,13 @@ def test_media_cache_dir_uses_xdg_and_sets_0700(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     path = media_cache_dir()
     assert path == tmp_path / "m-tui" / "media"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    assert_private(path, 0o700)
 
 
 def test_media_cache_dir_defaults_to_home_cache(tmp_path, monkeypatch):
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     path = media_cache_dir()
     assert path == tmp_path / ".cache" / "m-tui" / "media"
 
@@ -81,7 +82,7 @@ def test_store_in_cache_atomic_and_0600(tmp_path, monkeypatch):
     path = store_in_cache("t1", "a1", data)
     assert path.exists()
     assert path.read_bytes() == data
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert_private(path, 0o600)
     # No leftover temp files.
     assert len(list(path.parent.iterdir())) == 1
 
@@ -197,7 +198,7 @@ def test_build_mpv_args_kitty():
     assert "--ytdl=no" in args
     assert "--vo=kitty" in args
     assert "--loop-file=inf" not in args
-    assert args[-1] == "/tmp/video.mp4"
+    assert args[-1] == str(Path("/tmp/video.mp4"))
     # All args are strings, no shell.
     assert all(isinstance(a, str) for a in args)
 
@@ -213,8 +214,8 @@ def test_build_mpv_args_loop_for_gif():
 
 
 def test_build_mpv_args_absolute_path_only():
-    args = build_mpv_args(Path("/abs/path/video.mp4"), loop=False, kitty_graphics=False)
-    assert args[-1] == "/abs/path/video.mp4"
+    args = build_mpv_args(Path("/abs/path/video.mp4").absolute(), loop=False, kitty_graphics=False)
+    assert args[-1] == str(Path("/abs/path/video.mp4").absolute())
     assert os.path.isabs(args[-1])
 
 

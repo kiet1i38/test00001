@@ -2,7 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
+from private_storage import assert_private
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -115,8 +115,8 @@ class SaveCookiesTests(unittest.TestCase):
     def test_creates_private_directory_and_atomic_json_file(self):
         setup.save_cookies(self.path, VALID_COOKIES)
 
-        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        assert_private(self.path.parent, 0o700)
+        assert_private(self.path, 0o600)
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), VALID_COOKIES)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
@@ -124,7 +124,7 @@ class SaveCookiesTests(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         os.chmod(self.path.parent, 0o755)
         setup.save_cookies(self.path, VALID_COOKIES)
-        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+        assert_private(self.path.parent, 0o700)
 
     def test_refuses_to_replace_without_confirmation(self):
         setup.save_cookies(self.path, VALID_COOKIES)
@@ -156,7 +156,7 @@ class SaveCookiesTests(unittest.TestCase):
         setup.save_cookies(self.path, replacement, replace=True)
 
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), replacement)
-        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        assert_private(self.path, 0o600)
         self.assertNotEqual(self.path.stat().st_ino, original_inode)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 

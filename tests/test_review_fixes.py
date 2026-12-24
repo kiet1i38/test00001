@@ -242,7 +242,7 @@ def test_mpv_args_has_input_conf_and_double_dash(tmp_path):
     assert "--" in args
     # -- must come before the path.
     dash_idx = args.index("--")
-    path_idx = args.index("/tmp/video.mp4")
+    path_idx = args.index(str(Path("/tmp/video.mp4")))
     assert dash_idx < path_idx
     # input.conf binds ESC and q.
     content = conf.read_text()

@@ -116,7 +116,7 @@ class ProtocolError(BackendError):
 def _default_binary_path() -> str:
     """Locate the binary: <project root>/bin first, then PATH."""
     project_root = Path(__file__).resolve().parent.parent
-    candidate = project_root / "bin" / BINARY_NAME
+    candidate = project_root / "bin" / (BINARY_NAME + ".exe" if os.name == "nt" else BINARY_NAME)
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return str(candidate)
     on_path = shutil.which(BINARY_NAME)
@@ -212,7 +212,7 @@ class ProtocolBackend:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL,
                         limit=STREAM_LIMIT,
-                        start_new_session=True,
+                        start_new_session=os.name != "nt",
                     )
                 except OSError as exc:
                     if self._closed:
@@ -233,6 +233,15 @@ class ProtocolBackend:
                         raise BackendClosedError("protocol backend is closed") from None
                     raise
 
+                if os.name == "nt":
+                    import pywintypes
+
+                    try:
+                        self._watch_windows_child(proc)
+                    except pywintypes.error:
+                        # Some hosts already constrain children to their job.
+                        # The native helper itself needs no subprocesses.
+                        pass
                 if self._closed:
                     await self._reap_process(proc, self._reap_timeout())
                     raise BackendClosedError("protocol backend is closed")
@@ -389,11 +398,37 @@ class ProtocolBackend:
             self._proc = None
 
     @staticmethod
+    def _watch_windows_child(proc: asyncio.subprocess.Process) -> None:
+        # Keep the job handle with the process so even a hung helper's
+        # descendants cannot keep stdout open after cancellation.
+        import win32api
+        import win32con
+        import win32job
+
+        job = win32job.CreateJobObject(None, "")
+        level = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, level)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, level, limits)
+        access = win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE
+        child = win32api.OpenProcess(access, False, proc.pid)
+        win32job.AssignProcessToJobObject(job, child)
+        proc._windows_job = job
+
+    @staticmethod
     def _kill_process(proc: asyncio.subprocess.Process) -> None:
         # Helpers start in a new session, so this also kills children holding
         # stdout/stderr open after the direct child has exited.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if os.name == "nt":
+                job = getattr(proc, "_windows_job", None)
+                if job is not None:
+                    proc._windows_job = None
+                    job.Close()
+                elif proc.returncode is None:
+                    proc.kill()
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             try:
                 proc.kill()
@@ -419,6 +454,9 @@ class ProtocolBackend:
             self._kill_process(proc)
             await proc.wait()
             raise
+        finally:
+            if os.name == "nt" and getattr(proc, "_windows_job", None) is not None:
+                self._kill_process(proc)
 
     # -- public operations -------------------------------------------------
 

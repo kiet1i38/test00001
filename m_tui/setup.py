@@ -11,6 +11,8 @@ import re
 import sys
 import tempfile
 
+from .privacy import private_directory
+
 
 Prompt = Callable[[str], str]
 
@@ -18,7 +20,7 @@ Prompt = Callable[[str], str]
 def cookie_path(environ: Mapping[str, str] | None = None) -> Path:
     """Return the credential path without creating any files."""
     env = os.environ if environ is None else environ
-    config_home = env.get("XDG_CONFIG_HOME")
+    config_home = env.get("XDG_CONFIG_HOME") or (env.get("LOCALAPPDATA") if os.name == "nt" else None)
     base = Path(config_home).expanduser() if config_home else Path.home() / ".config"
     return base / "m-tui" / "cookies.json"
 
@@ -118,8 +120,7 @@ def save_cookies(
     if not replace and os.path.lexists(path):
         raise FileExistsError("cookie file already exists; confirmation is required")
 
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
+    private_directory(directory)
 
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".cookies-", suffix=".tmp", dir=directory
@@ -127,7 +128,8 @@ def save_cookies(
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), 0o600)
             json.dump(
                 validated,
                 stream,

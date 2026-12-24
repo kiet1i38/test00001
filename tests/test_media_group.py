@@ -864,7 +864,7 @@ async def test_80_photos_in_groups_idle_and_scroll_stability(tmp_path, monkeypat
         while view.scroll_y > 0 and steps < 200:
             viewport = view.scrollable_content_region
             view.scroll_to(y=max(0, view.scroll_y - 9), animate=False)
-            await pilot.pause(0.02)
+            await pilot.pause()  # Measure the row after the requested scroll is rendered.
             ref = [
                 w
                 for w in app._message_widgets.values()

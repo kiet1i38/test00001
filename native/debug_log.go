@@ -128,7 +128,7 @@ func writeDebugLogLine(kind, reason string) {
 	if err != nil {
 		return
 	}
-	if err := file.Chmod(0o600); err != nil {
+	if err := restrictFile(path, file); err != nil {
 		_ = file.Close()
 		return
 	}

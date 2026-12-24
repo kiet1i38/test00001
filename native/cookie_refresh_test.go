@@ -34,7 +34,7 @@ func writeRefreshTestFile(t *testing.T, path string, values map[string]string) {
 	if err := os.WriteFile(path, encoded, 0o600); err != nil {
 		t.Fatal("could not write synthetic cookie fixture")
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := restrictPath(path, 0o600); err != nil {
 		t.Fatal("could not set synthetic cookie fixture mode")
 	}
 }
@@ -84,7 +84,13 @@ func TestCookieRefresherWritesOnlyAllowedChangedValuesAtomically(t *testing.T) {
 	jar.Set(cookies.FBCookieXS, "fake-xs-new")
 	jar.Set(cookies.FBCookieFR, "")
 	jar.Set(cookies.MetaCookieName("presence"), "fake-new-not-allowed")
-	beforeInfo, err := os.Stat(path)
+	// Stat an open handle to capture the Windows file ID before replacement.
+	beforeFile, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := beforeFile.Stat()
+	beforeFile.Close()
 	if err != nil {
 		t.Fatal("could not stat synthetic cookie fixture")
 	}
@@ -104,7 +110,7 @@ func TestCookieRefresherWritesOnlyAllowedChangedValuesAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not stat replacement cookie file")
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !isPrivate(path, info, 0o600) {
 		t.Fatal("replacement cookie file is not mode 0600")
 	}
 	if os.SameFile(beforeInfo, info) {
@@ -259,6 +265,9 @@ func TestCookieRefresherHandlesSymlinksAndModesLikeLoad(t *testing.T) {
 		writeRefreshTestFile(t, target, initial)
 		before := readRefreshTestBytes(t, target)
 		if err := os.Symlink(target, link); err != nil {
+			if symlinkPrivilegeMissing(err) {
+				t.Skip("Windows symlink privilege unavailable")
+			}
 			t.Fatal("could not create synthetic symlink")
 		}
 		jar := newRefreshTestJar(initial)
@@ -279,7 +288,7 @@ func TestCookieRefresherHandlesSymlinksAndModesLikeLoad(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "cookies.json")
 		initial := refreshTestValues()
 		writeRefreshTestFile(t, path, initial)
-		if err := os.Chmod(path, 0o644); err != nil {
+		if err := setFixtureMode(path, 0o644); err != nil {
 			t.Fatal("could not set synthetic broad mode")
 		}
 		before := readRefreshTestBytes(t, path)
@@ -292,7 +301,7 @@ func TestCookieRefresherHandlesSymlinksAndModesLikeLoad(t *testing.T) {
 		if !reflect.DeepEqual(before, readRefreshTestBytes(t, path)) {
 			t.Fatal("broad-mode file was modified")
 		}
-		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+		if info, err := os.Stat(path); err != nil || isPrivate(path, info, 0o600) {
 			t.Fatal("refresher changed the existing file mode")
 		}
 	})

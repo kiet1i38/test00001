@@ -16,7 +16,7 @@ import (
 const maxCookieFileSize = 64 << 10
 
 func defaultCookiePath() (string, error) {
-	configDir, err := os.UserConfigDir()
+	configDir, err := configHome()
 	if err != nil {
 		return "", errors.New("cannot determine the user config directory; set XDG_CONFIG_HOME and retry")
 	}
@@ -33,8 +33,8 @@ func loadCookies(path string) (*cookies.Cookies, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("cookie path %s is not a regular file; replace it with a private JSON file", path)
 	}
-	if info.Mode().Perm() != 0o600 {
-		return nil, fmt.Errorf("cookie file %s has mode %04o; run 'chmod 600 %s' before starting", path, info.Mode().Perm(), path)
+	if !isPrivate(path, info, 0o600) {
+		return nil, fmt.Errorf("cookie file %s is not private; %s", path, cookiePermissionHint)
 	}
 
 	file, err := os.Open(path)

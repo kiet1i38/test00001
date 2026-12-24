@@ -574,12 +574,16 @@ class DemoBackend:
 
         target = Path(os.path.expanduser(path))
         try:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         except FileExistsError:
             raise AttachmentError(f"target file already exists: {path}") from None
         except OSError as exc:
             raise AttachmentError(f"cannot create {path}: {exc.strerror or exc}") from exc
         try:
+            if os.name == "nt":
+                from .privacy import restrict_windows_access
+
+                restrict_windows_access(target)
             os.write(fd, data)
         finally:
             os.close(fd)

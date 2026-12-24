@@ -217,7 +217,7 @@ def spawn_child(
         stdout=stdout,
         stderr=stderr,
         shell=False,
-        start_new_session=True,
+        start_new_session=os.name != "nt",
     )
 
 
@@ -466,9 +466,14 @@ class AudioClock:
         self._ready = threading.Event()
 
     def start(self) -> None:
-        self.directory = Path(tempfile.mkdtemp(prefix="m-tui-inline-audio-"))
-        os.chmod(self.directory, 0o700)
-        self.socket_path = self.directory / "mpv.sock"
+        if os.name == "nt":
+            import secrets
+
+            self.socket_path = Path(r"\\.\pipe\m-tui-" + secrets.token_hex(16))
+        else:
+            self.directory = Path(tempfile.mkdtemp(prefix="m-tui-inline-audio-"))
+            os.chmod(self.directory, 0o700)
+            self.socket_path = self.directory / "mpv.sock"
         args = build_audio_mpv_args(
             self.path,
             self.socket_path,
@@ -547,8 +552,12 @@ class AudioClock:
             return
         now = time.monotonic()
         with self._lock:
+            if self._paused:
+                # A delayed mpv reply must not overwrite a local pause/seek.
+                self._ready.set()
+                return
             first_report = not self._ready.is_set()
-            if not first_report and not self._paused and not self._ended:
+            if not first_report and not self._ended:
                 estimated = self._position + max(0.0, now - self._updated)
                 # IPC polling can report a slightly older position than the
                 # interpolated clock.  Never move the presentation clock back.
@@ -590,7 +599,13 @@ class AudioClock:
             while not self._stop.is_set() and time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise EOFError("mpv exited before IPC was ready")
-                if socket_path.exists():
+                if os.name == "nt":
+                    try:
+                        stream = open(socket_path, "r+b", buffering=0)
+                        break
+                    except OSError:
+                        pass
+                elif socket_path.exists():
                     try:
                         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                         sock.settimeout(0.25)
@@ -603,9 +618,10 @@ class AudioClock:
                             pass
                         sock = None
                 time.sleep(0.02)
-            if sock is None:
-                raise EOFError("mpv IPC socket did not become ready")
-            stream = sock.makefile("rwb")
+            if sock is not None:
+                stream = sock.makefile("rwb")
+            if stream is None:
+                raise EOFError("mpv IPC did not become ready")
             next_poll = 0.0
             while not self._stop.is_set():
                 if process.poll() is not None:
@@ -673,7 +689,7 @@ class AudioClock:
         thread = self.thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        if self.socket_path is not None:
+        if self.socket_path is not None and os.name != "nt":
             try:
                 self.socket_path.unlink(missing_ok=True)
             except OSError:

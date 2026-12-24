@@ -58,8 +58,9 @@ def media_cache_dir(environ: dict[str, str] | None = None) -> Path:
     xdg = env.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg) if xdg else Path.home() / ".cache"
     path = base / MEDIA_DIR_NAME
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    from .privacy import private_directory
+
+    private_directory(path)
     return path
 
 
@@ -167,8 +168,9 @@ def store_in_cache(thread_id: str, attachment_id: str, data: bytes, *, environ: 
     target = cache_dir / media_cache_key(thread_id, attachment_id)
     fd, tmp_name = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-")
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as stream:
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
             stream.write(data)
         os.replace(tmp_name, target)
         os.chmod(target, 0o600)

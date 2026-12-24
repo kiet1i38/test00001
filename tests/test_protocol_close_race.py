@@ -7,7 +7,6 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
-import signal
 import sys
 import time
 
@@ -81,6 +80,10 @@ async def wait_for_path(path: Path) -> None:
 
 
 def process_running(pid: int) -> bool:
+    if os.name == "nt":
+        import win32process
+
+        return pid in win32process.EnumProcesses()
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -114,7 +117,7 @@ async def tracked_processes(monkeypatch):
     yield processes
     for process in processes:
         with suppress(OSError):
-            os.killpg(process.pid, signal.SIGKILL)
+            ProtocolBackend._kill_process(process)
         if process.returncode is None:
             await process.wait()
 
@@ -213,7 +216,7 @@ async def test_close_during_subprocess_creation_reaps_late_process(tmp_path):
                 await start_task
         for process in processes:
             with suppress(OSError):
-                os.killpg(process.pid, signal.SIGKILL)
+                ProtocolBackend._kill_process(process)
             if process.returncode is None:
                 await process.wait()
 

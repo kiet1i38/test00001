@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import json
-import stat
+from private_storage import assert_private
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
@@ -360,8 +360,8 @@ def test_explicit_consent_saves_private_allowlisted_session(tmp_path) -> None:
     confirm.assert_called_once()
     assert str(path) in confirm.call_args.args[0]
     assert json.loads(path.read_text(encoding="utf-8")) == VALID_COOKIES
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert_private(path, 0o600)
+    assert_private(path.parent, 0o700)
     assert "secret-xs" not in stdout
 
 

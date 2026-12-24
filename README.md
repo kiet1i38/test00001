@@ -2,6 +2,33 @@
 
 A Textual terminal UI for Facebook Messenger with a native Go protocol helper. It does not scrape the DOM. Chromium is used only for the explicit interactive sign-in flow.
 
+## Windows x64
+
+Extract the entire `m-tui-windows-x64.zip` to a writable local NTFS folder. Double-click **m-tui.exe**. Keep the _internal directory beside it. The portable app includes Python and the Go helper.
+
+- Press **1** to sign in. On first use, the app downloads Chromium. Complete Facebook sign-in and any verification in the visible browser. Type **y** in the terminal to save the session.
+- Press **2** to open Messenger with the saved session. Ctrl+Q returns to the menu.
+- Press **3** to try the offline demo.
+- With a saved session, **4** starts encrypted history restore and **5** tries the alternate www.facebook.com host. Enter the PIN only at the prompt.
+- Press **0** to exit. Enter selects the displayed default.
+
+The packaged app keeps its files beside the executable. The session is in `data\m-tui\cookies.json`, account databases and media are under the same directory, and Chromium is in `data\chromium`. Message history is stored in plaintext. Keep this folder private and distribute only the clean release ZIP. Close the app before removing its folder to delete portable data. Separately saved attachments and older installations' AppData and home-directory caches remain in place. The portable version does not import them.
+
+For command-line use, pass --chat, --demo, login or restore to m-tui.exe. Windows Terminal is recommended. Install optional ffmpeg, ffprobe and mpv on PATH for media playback.
+
+### Windows development
+
+From a source checkout, install `uv` and Go with toolchain downloads enabled. The build script uses an existing cgo compiler or downloads Zig into the local virtual environment when GCC and CC are absent. The initial build may take several minutes. The demo runs without a Go build. Source runs still use %LOCALAPPDATA%\m-tui and %USERPROFILE%\.cache\m-tui unless XDG overrides are set.
+
+```powershell
+.\tools\windows.ps1 demo
+.\tools\windows.ps1 build
+.\tools\windows.ps1 test
+.\tools\windows.ps1 package
+```
+
+The package command rebuilds the Windows distribution in `dist\m-tui` and creates `dist\m-tui-windows-x64.zip`. Keep personal files outside the build output. Use `.\tools\windows.ps1 login` and `.\tools\windows.ps1 run` to use the source version. Run login only when you want to connect your own account.
+
 ## Build
 
 Requirements: `uv`, Python 3.11 or newer, Go 1.27.5, and a cgo C compiler.

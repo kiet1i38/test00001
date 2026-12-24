@@ -60,6 +60,13 @@ def main(argv: list[str] | None = None) -> int:
 
         backend = ProtocolBackend()
 
+    if sys.platform == "win32":
+        # ConPTY may not answer the graphics query. textual-image already
+        # falls back to half blocks, so keep its timeout off the chat screen.
+        import logging
+
+        logging.getLogger("textual_image._terminal").setLevel(logging.ERROR)
+
     try:
         from .app import MessengerApp
     except ImportError:

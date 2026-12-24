@@ -56,7 +56,7 @@ func readCookieSnapshot(path string) (cookieFileSnapshot, error) {
 	if err != nil {
 		return cookieFileSnapshot{}, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if !info.Mode().IsRegular() || !isPrivate(path, info, 0o600) {
 		return cookieFileSnapshot{}, errors.New("cookie file is not a private regular file")
 	}
 	file, err := os.Open(path)
@@ -68,7 +68,7 @@ func readCookieSnapshot(path string) (cookieFileSnapshot, error) {
 	if err != nil {
 		return cookieFileSnapshot{}, err
 	}
-	if !openedInfo.Mode().IsRegular() || openedInfo.Mode().Perm() != 0o600 {
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) || !isPrivate(path, openedInfo, 0o600) {
 		return cookieFileSnapshot{}, errors.New("cookie file is not a private regular file")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxCookieFileSize+1))
@@ -252,7 +252,7 @@ func writeCookieFileAtomic(path string, data []byte, expected cookieFileFingerpr
 			_ = os.Remove(temporaryName)
 		}
 	}()
-	if err := temporary.Chmod(0o600); err != nil {
+	if err := restrictFile(temporaryName, temporary); err != nil {
 		return cookieFileFingerprint{}, err
 	}
 	if _, err := temporary.Write(data); err != nil {
@@ -288,7 +288,7 @@ func writeCookieFileAtomic(path string, data []byte, expected cookieFileFingerpr
 	if err != nil {
 		return cookieFileFingerprint{}, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if !info.Mode().IsRegular() || !isPrivate(path, info, 0o600) {
 		return cookieFileFingerprint{}, errors.New("replacement cookie file is not private")
 	}
 	return makeCookieFileFingerprint(info, data), nil

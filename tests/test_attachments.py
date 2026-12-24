@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import stat
+from private_storage import assert_private
 import sys
 from pathlib import Path
 
@@ -85,7 +85,7 @@ async def test_demo_send_image_then_download_roundtrip(demo, tmp_path):
     await demo.download(target.id, msgs[-1].attachment_id, str(dest))
 
     assert dest.read_bytes() == JPEG_BYTES
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert_private(dest, 0o600)
 
 
 async def test_demo_send_document_then_download_roundtrip(demo, tmp_path):
@@ -103,7 +103,7 @@ async def test_demo_send_document_then_download_roundtrip(demo, tmp_path):
     await demo.download(target.id, msgs[-1].attachment_id, str(dest))
 
     assert dest.read_bytes() == DOCUMENT_BYTES
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert_private(dest, 0o600)
 
 
 async def test_demo_send_png_image(demo, tmp_path):

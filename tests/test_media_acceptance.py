@@ -169,6 +169,7 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         view = app.query_one("#conversation", ConversationView)
         await pilot.pause(0.2)
         await app._open_conversation("t1")
+        await pilot.pause()  # Finish initial layout before requesting the top row.
         view.release_anchor()
         view.scroll_to(y=0, animate=False)
         await _until(pilot, lambda: bool(_images(app, "mt")))

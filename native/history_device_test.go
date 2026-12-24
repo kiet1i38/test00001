@@ -90,14 +90,14 @@ func TestHistoryDevicePersistenceAndReplacementGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat saved state: %v", err)
 	}
-	if info.Mode().Perm() != historyDeviceFileMode {
+	if !isPrivate(path, info, historyDeviceFileMode) {
 		t.Fatalf("state mode = %04o, want %04o", info.Mode().Perm(), historyDeviceFileMode)
 	}
 	dirInfo, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
 		t.Fatalf("stat account directory: %v", err)
 	}
-	if dirInfo.Mode().Perm() != historyAccountDirMode {
+	if !isPrivate(filepath.Dir(path), dirInfo, historyAccountDirMode) {
 		t.Fatalf("account directory mode = %04o, want %04o", dirInfo.Mode().Perm(), historyAccountDirMode)
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
@@ -225,14 +225,14 @@ func TestHistoryDeviceRejectsInvalidStateAndIDs(t *testing.T) {
 	if err := os.MkdirAll(dir, historyAccountDirMode); err != nil {
 		t.Fatalf("create account directory: %v", err)
 	}
-	if err := os.Chmod(dir, historyAccountDirMode); err != nil {
+	if err := restrictPath(dir, historyAccountDirMode); err != nil {
 		t.Fatalf("secure account directory: %v", err)
 	}
 	path := filepath.Join(dir, historyDeviceFilename)
 	if err := os.WriteFile(path, []byte("not json"), historyDeviceFileMode); err != nil {
 		t.Fatalf("write malformed state: %v", err)
 	}
-	if err := os.Chmod(path, historyDeviceFileMode); err != nil {
+	if err := restrictPath(path, historyDeviceFileMode); err != nil {
 		t.Fatalf("secure malformed state: %v", err)
 	}
 	if _, err := loadHistoryDevice(userID); err == nil {
@@ -245,7 +245,7 @@ func TestHistoryDeviceRejectsInvalidStateAndIDs(t *testing.T) {
 	if err := os.WriteFile(path, validJSON, historyDeviceFileMode); err != nil {
 		t.Fatalf("replace malformed state: %v", err)
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
+	if err := setFixtureMode(path, 0o644); err != nil {
 		t.Fatalf("loosen state permissions: %v", err)
 	}
 	if _, err := loadHistoryDevice(userID); err == nil {

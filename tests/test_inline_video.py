@@ -7,7 +7,6 @@ import base64
 import json
 import os
 import re
-import resource
 import shutil
 import subprocess
 import sys
@@ -166,6 +165,8 @@ async def _open_media_at_top(app: MessengerApp, pilot, attachment_id: str) -> No
     await pilot.pause(0.1)
     await app._open_conversation("t1")
     view = app.query_one("#conversation", ConversationView)
+    # Wait for the initial layout and scroll-to-latest before scrolling up.
+    await pilot.pause()
     view.release_anchor()
     view.scroll_to(y=0, animate=False)
     key = media_cache_key("t1", attachment_id)
@@ -664,7 +665,7 @@ def test_media_argument_safety_and_audio_flags(media_files):
     assert "-re" in args
     assert args[-1] == "pipe:1"
     assert str(path) in args and os.path.isabs(str(path))
-    audio = build_audio_mpv_args(path, Path("/tmp/m-tui-test.sock"), audio_output="null")
+    audio = build_audio_mpv_args(path, path.parent / "m-tui-test.sock", audio_output="null")
     for flag in ("--no-video", "--no-config", "--load-scripts=no", "--ytdl=no", "--no-terminal"):
         assert flag in audio
     assert any(value.startswith("--input-ipc-server=") for value in audio)
@@ -846,6 +847,7 @@ async def test_decoder_error_stops_and_reaps(media_files):
         _assert_reaped(player, children)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX resource counters")
 async def test_measurement_at_60x16_cells(media_files, monkeypatch):
     path = media_files["main"]
     backend = _Backend([_message("v", "a", path)], {"a": path})
@@ -870,6 +872,8 @@ async def test_measurement_at_60x16_cells(media_files, monkeypatch):
         widget._image_widget.refresh(layout=True)
         await pilot.pause(0.2)
         _select(app, pilot, "v")
+        import resource
+
         cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.monotonic()
         await pilot.press("o")
@@ -919,6 +923,7 @@ async def test_measurement_at_60x16_cells(media_files, monkeypatch):
         assert cpu_seconds >= 0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_PDEATHSIG")
 def test_children_die_with_parent():
     """The exec wrapper sets PR_SET_PDEATHSIG without preexec_fn."""
     program = (

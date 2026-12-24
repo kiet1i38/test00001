@@ -342,7 +342,7 @@ func finishNewTransferFile(path string, file transferOutputFile, data []byte) er
 		}
 	}()
 
-	if err := file.Chmod(0o600); err != nil {
+	if err := restrictFile(path, file); err != nil {
 		return errors.New("could not secure download destination; check the path and permissions")
 	}
 	for written := 0; written < len(data); {

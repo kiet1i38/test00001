@@ -169,7 +169,7 @@ func transferTestAssertFile(t *testing.T, path string, want []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !isPrivate(path, info, 0o600) {
 		t.Fatalf("file mode = %o, want 600", info.Mode().Perm())
 	}
 }

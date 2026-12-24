@@ -209,7 +209,7 @@ func TestAttachDownloadRPCDelegateToPeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat download: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !isPrivate(destination, info, 0o600) {
 		t.Fatalf("download permissions = %v", info.Mode())
 	}
 	if len(encrypted.downloadCalls) != 1 || encrypted.downloadCalls[0] != (routerTestDownloadCall{

@@ -223,7 +223,7 @@ func encryptedConnectionReady(client *whatsmeow.Client) error {
 }
 
 func openEncryptedDeviceStore(ctx context.Context, userID int64) (*sqlstore.Container, error) {
-	configDir, err := os.UserConfigDir()
+	configDir, err := configHome()
 	if err != nil {
 		return nil, fmt.Errorf("find user config directory: %w", err)
 	}
@@ -238,7 +238,7 @@ func openEncryptedDeviceStore(ctx context.Context, userID int64) (*sqlstore.Cont
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("encrypted store path is not a real directory")
 	}
-	if err = os.Chmod(accountDir, 0o700); err != nil {
+	if err = restrictPath(accountDir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure encrypted store directory: %w", err)
 	}
 
@@ -255,7 +255,7 @@ func openEncryptedDeviceStore(ctx context.Context, userID int64) (*sqlstore.Cont
 	if err != nil {
 		return nil, fmt.Errorf("open encrypted device store: %w", err)
 	}
-	if err = os.Chmod(dbPath, 0o600); err != nil {
+	if err = restrictPath(dbPath, 0o600); err != nil {
 		_ = container.Close()
 		return nil, fmt.Errorf("secure encrypted store file: %w", err)
 	}
@@ -263,7 +263,12 @@ func openEncryptedDeviceStore(ctx context.Context, userID int64) (*sqlstore.Cont
 }
 
 func encryptedSQLiteDSN(dbPath string) string {
-	dsn := &url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath)}
+	path := filepath.ToSlash(dbPath)
+	// A drive letter must be a path component, not the URI authority.
+	if len(filepath.VolumeName(dbPath)) == 2 && filepath.IsAbs(dbPath) {
+		path = "/" + path
+	}
+	dsn := &url.URL{Scheme: "file", Path: path}
 	query := dsn.Query()
 	query.Set("_foreign_keys", "on")
 	query.Set("_busy_timeout", "5000")

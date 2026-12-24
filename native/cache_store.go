@@ -129,7 +129,7 @@ func secureCacheStoreDirectory(configDir string, userID int64) (string, error) {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return "", errors.New("cache directory is not a real directory")
 		}
-		if err = os.Chmod(current, 0o700); err != nil {
+		if err = restrictPath(current, 0o700); err != nil {
 			return "", errors.New("could not secure cache directory")
 		}
 	}
@@ -155,7 +155,7 @@ func secureCacheStoreFile(path string) error {
 	if err != nil || !exists {
 		return err
 	}
-	if err = os.Chmod(path, 0o600); err != nil {
+	if err = restrictPath(path, 0o600); err != nil {
 		return errors.New("could not secure cache file")
 	}
 	return nil
@@ -492,7 +492,7 @@ func initializeCacheStoreSchema(db *sql.DB, userID int64) error {
 }
 
 func openCacheStore(userID int64) (*cacheStore, error) {
-	configDir, err := os.UserConfigDir()
+	configDir, err := configHome()
 	if err != nil {
 		return nil, errors.New("could not find user config directory")
 	}

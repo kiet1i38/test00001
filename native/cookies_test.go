@@ -9,13 +9,20 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
+func setFixtureMode(path string, mode os.FileMode) error {
+	if mode == 0600 {
+		return restrictPath(path, mode)
+	}
+	return broadenFixture(path)
+}
+
 func writeCookieTestFile(t *testing.T, contents string, mode os.FileMode) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "cookies.json")
 	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, mode); err != nil {
+	if err := setFixtureMode(path, mode); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -35,7 +42,7 @@ func TestLoadCookiesValidPrivateJSONObject(t *testing.T) {
 func TestLoadCookiesRejectsBroadPermissionsWithoutLeakingSecrets(t *testing.T) {
 	path := writeCookieTestFile(t, `{"c_user":"12345","xs":"do-not-print","datr":"also-private"}`, 0o644)
 	_, err := loadCookies(path)
-	if err == nil || !strings.Contains(err.Error(), "chmod 600") {
+	if err == nil || !strings.Contains(err.Error(), cookiePermissionHint) {
 		t.Fatalf("expected actionable permissions error, got %v", err)
 	}
 	if strings.Contains(err.Error(), "do-not-print") || strings.Contains(err.Error(), "also-private") {

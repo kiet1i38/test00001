@@ -212,13 +212,13 @@ async def test_timeout_is_retryable_with_backoff_and_reaps_child(
         binary,
         cookie_file=cookie,
         clock=clock,
-        timeout=0.05,
+        timeout=0.5 if os.name == "nt" else 0.05,
         close_timeout=0.05,
     )
 
     with pytest.raises(BackendUnavailableError) as first:
         await backend.start()
-    expected = "timed out after 0.05s waiting for the 'start' response"
+    expected = f"timed out after {backend._timeout}s waiting for the 'start' response"
     assert str(first.value) == expected
     assert_safe_start_message(str(first.value), binary)
     assert launch_count(launches) == 1

@@ -311,7 +311,8 @@ def main(
         print(f"Login error: could not write credentials: {detail}", file=sys.stderr)
         return 1
 
-    print(f"Saved private Facebook session to {path} (directory 0700, file 0600).")
+    protection = "Windows ACL" if os.name == "nt" else "directory 0700, file 0600"
+    print(f"Saved private Facebook session to {path} ({protection}).")
     return 0
 
 

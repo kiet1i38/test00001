@@ -254,7 +254,7 @@ func historyAccountDir(userID int64) (string, error) {
 	if userID <= 0 {
 		return "", errors.New("invalid history account ID")
 	}
-	configDir, err := os.UserConfigDir()
+	configDir, err := configHome()
 	if err != nil {
 		return "", fmt.Errorf("find user config directory: %w", err)
 	}
@@ -276,7 +276,7 @@ func ensureHistoryAccountDir(userID int64) (string, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", errors.New("history account path is not a real directory")
 	}
-	if err := os.Chmod(dir, historyAccountDirMode); err != nil {
+	if err := restrictPath(dir, historyAccountDirMode); err != nil {
 		return "", fmt.Errorf("secure history account directory: %w", err)
 	}
 	return dir, nil
@@ -307,7 +307,7 @@ func loadHistoryDevice(userID int64) (*securehistory.Device, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("history device path is not a regular file")
 	}
-	if dirInfo.Mode().Perm() != historyAccountDirMode || info.Mode().Perm() != historyDeviceFileMode {
+	if !isPrivate(dir, dirInfo, historyAccountDirMode) || !isPrivate(path, info, historyDeviceFileMode) {
 		return nil, errors.New("history device state has unsafe permissions")
 	}
 	if info.Size() > maxHistoryDeviceSize {
@@ -441,7 +441,7 @@ func writeHistoryDeviceAtomically(path string, data []byte) error {
 		}
 	}()
 
-	if err := file.Chmod(historyDeviceFileMode); err != nil {
+	if err := restrictFile(tempPath, file); err != nil {
 		return err
 	}
 	for written := 0; written < len(data); {
@@ -473,5 +473,5 @@ func writeHistoryDeviceAtomically(path string, data []byte) error {
 		return err
 	}
 	keep = true
-	return os.Chmod(path, historyDeviceFileMode)
+	return restrictPath(path, historyDeviceFileMode)
 }

@@ -89,6 +89,7 @@ async def test_upload_accepts_regular_file_with_spaces(kind, tmp_path: Path):
 
 async def test_upload_expands_tilde(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     path = tmp_path / "tilde file.txt"
     path.write_text("attachment", encoding="utf-8")
 
