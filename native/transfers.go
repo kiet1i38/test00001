@@ -289,6 +289,12 @@ func (a *app) downloadEncrypted(ctx context.Context, state transferAppState, att
 	}
 	data, err := downloader.DownloadAttachment(ctx, thread.id, attachmentID)
 	if err != nil {
+		// Preserve clear user-facing sentinel messages from the re-sign flow.
+		for _, known := range []error{errMediaLinkExpiredNoHistory, errMediaNoLongerAvailable, errMediaRefreshFailed} {
+			if errors.Is(err, known) {
+				return nil, known
+			}
+		}
 		return nil, errors.New(safeNetworkError(err, "encrypted attachment download failed; check the connection and retry"))
 	}
 	return data, nil

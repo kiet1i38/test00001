@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/whatsmeow/proto/waMediaTransport"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -801,6 +803,101 @@ func (c *messageCache) putEncryptedAttachmentLocked(threadID int64, messageID st
 	attachment.integral = append([]byte(nil), attachment.integral...)
 	c.encryptedAttachments[key] = attachment
 	c.boundEncryptedAttachmentsLocked()
+}
+
+// mergeRecoveredAttachment merges recovered objectID/serverMediaType into a cached
+// attachment that lacks them. When only the IDs are missing, an unexpired stored
+// DirectPath is preserved rather than replaced by the page's (possibly expired) one.
+// Returns the merged mediaRef, or nil if no update is needed. Callers must hold no
+// lock; this method takes the cache lock internally.
+func (c *messageCache) mergeRecoveredAttachment(key encryptedAttachmentKey, recovered *mediaRef) *mediaRef {
+	if c == nil || recovered == nil || recovered.integral == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	existing, ok := c.encryptedAttachments[key]
+	if !ok {
+		return nil
+	}
+	// Already has both IDs; nothing to recover.
+	if existing.objectID != "" && existing.serverMediaType != "" {
+		return nil
+	}
+	if c.messagesByThread[key.threadID][key.messageID] == nil {
+		return nil
+	}
+
+	existingIntegral := &waMediaTransport.WAMediaTransport_Integral{}
+	if proto.Unmarshal(existing.integral, existingIntegral) != nil {
+		return nil
+	}
+
+	// Build the merged ref from the recovered data.
+	merged := &mediaRef{
+		Name:            recovered.Name,
+		Image:           recovered.Image,
+		integral:        recovered.integral,
+		mediaType:       recovered.mediaType,
+		advertisedSize:  recovered.advertisedSize,
+		objectID:        recovered.objectID,
+		serverMediaType: recovered.serverMediaType,
+	}
+
+	// If the existing ref already has IDs but the recovered one does not enhance them,
+	// keep the existing IDs.
+	if merged.objectID == "" {
+		merged.objectID = existing.objectID
+	}
+	if merged.serverMediaType == "" {
+		merged.serverMediaType = existing.serverMediaType
+	}
+
+	// When only the IDs were missing, preserve an unexpired stored DirectPath.
+	if existing.objectID == "" || existing.serverMediaType == "" {
+		existingPath := existingIntegral.GetDirectPath()
+		recoveredPath := recovered.integral.GetDirectPath()
+		if existingPath != "" && !directPathExpired(existingPath, time.Now()) {
+			// Stored path is still valid; keep it and only take the IDs.
+			cloned, ok := proto.Clone(existingIntegral).(*waMediaTransport.WAMediaTransport_Integral)
+			if ok && cloned != nil {
+				merged.integral = cloned
+			}
+		} else if directPathExpired(recoveredPath, time.Now()) && !directPathExpired(existingPath, time.Now()) {
+			// Recovered path is expired but stored is not; keep stored.
+			cloned, ok := proto.Clone(existingIntegral).(*waMediaTransport.WAMediaTransport_Integral)
+			if ok && cloned != nil {
+				merged.integral = cloned
+			}
+		}
+	}
+
+	attachment, ok := makeCachedEncryptedAttachment(merged)
+	if !ok {
+		return nil
+	}
+	c.putEncryptedAttachmentLocked(key.threadID, key.messageID, attachment)
+	return merged
+}
+
+// updateEncryptedAttachment replaces the cached attachment for a message, used to
+// persist refreshed direct paths and recovered object IDs.
+func (c *messageCache) updateEncryptedAttachment(threadID int64, messageID string, ref *mediaRef) {
+	if c == nil || threadID <= 0 || messageID == "" || ref == nil {
+		return
+	}
+	attachment, ok := makeCachedEncryptedAttachment(ref)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	if c.messagesByThread[threadID][messageID] == nil {
+		c.mu.Unlock()
+		return
+	}
+	c.putEncryptedAttachmentLocked(threadID, messageID, attachment)
+	c.mu.Unlock()
+	c.flush()
 }
 
 func (c *messageCache) deleteEncryptedAttachmentLocked(key encryptedAttachmentKey) {
@@ -1778,6 +1875,16 @@ func (c *messageCache) oldestMessage(threadID int64) (cachedMessage, bool) {
 		}
 	}
 	return cachedMessage{}, false
+}
+
+func (c *messageCache) messageTimestamp(threadID int64, messageID string) (int64, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	msg := c.messagesByThread[threadID][messageID]
+	if msg == nil || msg.timestamp <= 0 {
+		return 0, false
+	}
+	return msg.timestamp, true
 }
 
 func (c *messageCache) messageIDSet(threadID int64) map[string]struct{} {

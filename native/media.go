@@ -36,9 +36,11 @@ type mediaRef struct {
 	Name  string
 	Image bool
 
-	integral       *waMediaTransport.WAMediaTransport_Integral
-	mediaType      whatsmeow.MediaType
-	advertisedSize uint64
+	integral        *waMediaTransport.WAMediaTransport_Integral
+	mediaType       whatsmeow.MediaType
+	advertisedSize  uint64
+	objectID        string
+	serverMediaType string
 }
 
 func encryptedAttachmentKind(mediaType whatsmeow.MediaType, image bool) string {
@@ -257,11 +259,13 @@ func parseImageMessage(msg *waConsumerApplication.ConsumerApplication_ImageMessa
 		name = "image." + ext
 	}
 	return &mediaRef{
-		Name:           sanitizeFilename(name),
-		Image:          true,
-		integral:       integral,
-		mediaType:      whatsmeow.MediaImage,
-		advertisedSize: advertisedSize,
+		Name:            sanitizeFilename(name),
+		Image:           true,
+		integral:        integral,
+		mediaType:       whatsmeow.MediaImage,
+		advertisedSize:  advertisedSize,
+		objectID:        wmTransport.GetAncillary().GetObjectID(),
+		serverMediaType: "image",
 	}
 }
 
@@ -291,11 +295,13 @@ func parseAudioMessage(msg *waConsumerApplication.ConsumerApplication_AudioMessa
 		name += "." + strings.TrimPrefix(mimeType, "audio/")
 	}
 	return &mediaRef{
-		Name:           sanitizeFilename(name),
-		Image:          false,
-		integral:       integral,
-		mediaType:      whatsmeow.MediaAudio,
-		advertisedSize: advertisedSize,
+		Name:            sanitizeFilename(name),
+		Image:           false,
+		integral:        integral,
+		mediaType:       whatsmeow.MediaAudio,
+		advertisedSize:  advertisedSize,
+		objectID:        wmTransport.GetAncillary().GetObjectID(),
+		serverMediaType: "audio",
 	}
 }
 
@@ -324,11 +330,13 @@ func parseDocumentMessage(msg *waConsumerApplication.ConsumerApplication_Documen
 		name = "file"
 	}
 	return &mediaRef{
-		Name:           sanitizeFilename(name),
-		Image:          false,
-		integral:       integral,
-		mediaType:      whatsmeow.MediaDocument,
-		advertisedSize: advertisedSize,
+		Name:            sanitizeFilename(name),
+		Image:           false,
+		integral:        integral,
+		mediaType:       whatsmeow.MediaDocument,
+		advertisedSize:  advertisedSize,
+		objectID:        wmTransport.GetAncillary().GetObjectID(),
+		serverMediaType: "file",
 	}
 }
 
@@ -353,15 +361,19 @@ func parseVideoMessage(msg *waConsumerApplication.ConsumerApplication_VideoMessa
 		return nil
 	}
 	name := "video.mp4"
+	serverMediaType := "video"
 	if wmTransport.GetAncillary().GetMimetype() == "image/gif" || transport.GetAncillary().GetGifPlayback() {
 		name = "animation.gif"
+		serverMediaType = "gif"
 	}
 	return &mediaRef{
-		Name:           name,
-		Image:          false,
-		integral:       integral,
-		mediaType:      whatsmeow.MediaVideo,
-		advertisedSize: advertisedSize,
+		Name:            name,
+		Image:           false,
+		integral:        integral,
+		mediaType:       whatsmeow.MediaVideo,
+		advertisedSize:  advertisedSize,
+		objectID:        wmTransport.GetAncillary().GetObjectID(),
+		serverMediaType: serverMediaType,
 	}
 }
 

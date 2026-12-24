@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
+	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -457,9 +458,48 @@ func (c *messageCache) putEncryptedHistoryMessageWithReplyMode(threadID, senderI
 	}
 	c.mu.Lock()
 	thread := c.threads[threadID]
-	if thread == nil || !thread.encrypted || c.messagesByThread[threadID][id] != nil {
+	if thread == nil || !thread.encrypted {
 		c.mu.Unlock()
 		return false
+	}
+	if existingMessage := c.messagesByThread[threadID][id]; existingMessage != nil {
+		// The message already exists. Update a stored attachment that lacks
+		// objectID/serverMediaType when the re-fetched media provides them.
+		if !hasAttachment || existingMessage.unsent {
+			c.mu.Unlock()
+			return false
+		}
+		key := encryptedAttachmentKey{threadID: threadID, messageID: id}
+		existing, hasExisting := c.encryptedAttachments[key]
+		if hasExisting && existing.objectID != "" && existing.serverMediaType != "" {
+			c.mu.Unlock()
+			return false
+		}
+		if attachment.objectID == "" && attachment.serverMediaType == "" {
+			c.mu.Unlock()
+			return false
+		}
+		// When only the IDs are missing, preserve an unexpired stored DirectPath
+		// rather than replacing it with the page's possibly expired one.
+		if hasExisting && (existing.objectID == "" || existing.serverMediaType == "") {
+			existingIntegral := &waMediaTransport.WAMediaTransport_Integral{}
+			if proto.Unmarshal(existing.integral, existingIntegral) == nil {
+				existingPath := existingIntegral.GetDirectPath()
+				if existingPath != "" && !directPathExpired(existingPath, time.Now()) {
+					newIntegral := &waMediaTransport.WAMediaTransport_Integral{}
+					if proto.Unmarshal(attachment.integral, newIntegral) == nil {
+						newIntegral.DirectPath = existingIntegral.DirectPath
+						if data, err := proto.Marshal(newIntegral); err == nil && len(data) > 0 {
+							attachment.integral = data
+						}
+					}
+				}
+			}
+		}
+		c.putEncryptedAttachmentLocked(threadID, id, attachment)
+		c.mu.Unlock()
+		c.flush()
+		return true
 	}
 	if timestamp <= 0 {
 		timestamp = c.now().UnixMilli()

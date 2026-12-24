@@ -3,9 +3,28 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
+
+// sanitizeMediaDebugEnum filters a resign exception enum to [A-Z0-9_] with a
+// maximum of 40 characters. Returns "unknown" if nothing valid remains.
+func sanitizeMediaDebugEnum(enum string) string {
+	var b strings.Builder
+	for _, r := range enum {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
 
 var encryptedDebugLogMu sync.Mutex
 
@@ -15,6 +34,7 @@ var encryptedDebugKinds = map[string]struct{}{
 	"reply":    {},
 	"reaction": {},
 	"revoke":   {},
+	"media":    {},
 }
 
 var encryptedDebugReasons = map[string]struct{}{
@@ -33,16 +53,38 @@ var encryptedDebugReasons = map[string]struct{}{
 	"revoke dropped: target unavailable":     {},
 	"revoke dropped: author mismatch":        {},
 	"revoke applied":                         {},
+	"link expired":                           {},
+	"download http 403":                      {},
+	"download http 404":                      {},
+	"download http 410":                      {},
+	"ids recovered from archive":             {},
+	"ids not found in archive":               {},
+	"resign ok":                              {},
+	"resign failed: network":                 {},
+	"download after resign ok":               {},
+	"download after resign failed":           {},
 }
+
+// mediaDebugResignRefusedPrefix is the only dynamic reason prefix. The caller
+// must sanitize the enum portion to [A-Z0-9_] with max 40 chars.
+const mediaDebugResignRefusedPrefix = "resign refused: "
 
 // writeEncryptedDebugLog accepts only fixed kind and reason strings. Event
 // IDs, JIDs, message text, and emoji must never be passed to this function.
+// The sole exception is the "resign refused: <ENUM>" reason, where the caller
+// must pass a sanitized enum (see sanitizeMediaDebugEnum).
 func writeEncryptedDebugLog(kind, reason string) {
 	if _, ok := encryptedDebugKinds[kind]; !ok {
 		return
 	}
 	if _, ok := encryptedDebugReasons[reason]; !ok {
-		return
+		if !strings.HasPrefix(reason, mediaDebugResignRefusedPrefix) {
+			return
+		}
+		enum := strings.TrimPrefix(reason, mediaDebugResignRefusedPrefix)
+		if enum != sanitizeMediaDebugEnum(enum) {
+			return
+		}
 	}
 	path := os.Getenv("M_TUI_DEBUG_LOG")
 	if path == "" {

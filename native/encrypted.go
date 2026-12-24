@@ -45,6 +45,15 @@ type encryptedClient struct {
 	cancel             context.CancelFunc
 	runCtx             context.Context
 
+	// Re-sign dependencies for expired encrypted attachment paths.
+	resigner            attachmentResigner
+	historyDeviceLoader historyDeviceLoader
+	historyFetcher      encryptedHistoryFetcher
+	userID              int64
+	cache               *messageCache
+	downloadMedia       func(ctx context.Context, ref *mediaRef, client *whatsmeow.Client) ([]byte, error)
+	recoverMediaRef     func(ctx context.Context, threadID int64, messageID string) (*mediaRef, error)
+
 	lifecycleMu sync.RWMutex
 	closed      bool
 	operations  sync.WaitGroup
@@ -478,7 +487,7 @@ func (ec *encryptedClient) DownloadAttachment(ctx context.Context, threadID int6
 	if err = encryptedConnectionReady(client); err != nil {
 		return nil, err
 	}
-	data, err := ref.Download(opCtx, client)
+	data, err := ec.downloadWithResign(opCtx, client, threadID, messageID, ref)
 	if err != nil {
 		return nil, fmt.Errorf("download encrypted attachment: %w", err)
 	}

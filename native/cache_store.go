@@ -20,7 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const cacheStoreSchemaVersion = 2
+const cacheStoreSchemaVersion = 3
 
 type cachedThreadAlias struct {
 	threadID int64
@@ -33,11 +33,13 @@ type cachedParticipantNickname struct {
 }
 
 type cachedEncryptedAttachment struct {
-	name           string
-	image          bool
-	mediaType      whatsmeow.MediaType
-	advertisedSize uint64
-	integral       []byte
+	name            string
+	image           bool
+	mediaType       whatsmeow.MediaType
+	advertisedSize  uint64
+	integral        []byte
+	objectID        string
+	serverMediaType string
 }
 
 type cachedEncryptedAttachmentSnapshot struct {
@@ -271,6 +273,8 @@ CREATE TABLE IF NOT EXISTS encrypted_attachments (
 	advertised_size INTEGER NOT NULL,
 	integral BLOB NOT NULL,
 	position INTEGER NOT NULL,
+	object_id TEXT NOT NULL DEFAULT '',
+	server_media_type TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (thread_id, message_id)
 );
 `
@@ -310,6 +314,102 @@ func validateCacheStoreV1Schema(db *sql.DB) error {
 		if !columns[column] {
 			return errors.New("invalid version 1 cache schema")
 		}
+	}
+	return nil
+}
+
+func validateCacheStoreV2Schema(db *sql.DB) error {
+	for _, table := range []string{
+		"cache_meta", "contacts", "threads", "thread_aliases", "participant_nicknames", "messages", "encrypted_attachments",
+	} {
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil || count != 1 {
+			return errors.New("invalid version 2 cache schema")
+		}
+	}
+	rows, err := db.Query("PRAGMA table_info(encrypted_attachments)")
+	if err != nil {
+		return errors.New("invalid version 2 cache schema")
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var position int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err = rows.Scan(&position, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return errors.New("invalid version 2 cache schema")
+		}
+		columns[name] = true
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return errors.New("invalid version 2 cache schema")
+	}
+	for _, column := range []string{
+		"thread_id", "message_id", "name", "image", "media_type", "advertised_size", "integral", "position",
+	} {
+		if !columns[column] {
+			return errors.New("invalid version 2 cache schema")
+		}
+	}
+	if columns["object_id"] || columns["server_media_type"] {
+		return errors.New("invalid version 2 cache schema")
+	}
+	return nil
+}
+
+func migrateCacheStoreV2ToV3(db *sql.DB) error {
+	if err := validateCacheStoreV2Schema(db); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return errors.New("could not begin cache migration")
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		return errors.New("cache schema changed during migration")
+	}
+	rows, err := tx.Query("PRAGMA table_info(encrypted_attachments)")
+	if err != nil {
+		return errors.New("could not inspect cache migration")
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var position int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err = rows.Scan(&position, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return errors.New("could not inspect cache migration")
+		}
+		columns[name] = true
+	}
+	if err = finishCacheRows(rows); err != nil {
+		return errors.New("could not inspect cache migration")
+	}
+	for _, migration := range []struct {
+		name       string
+		definition string
+	}{
+		{name: "object_id", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "server_media_type", definition: "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if columns[migration.name] {
+			continue
+		}
+		if _, err = tx.Exec("ALTER TABLE encrypted_attachments ADD COLUMN " + migration.name + " " + migration.definition); err != nil {
+			return errors.New("could not migrate cache attachments")
+		}
+	}
+	if _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
+		return errors.New("could not version migrated cache schema")
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.New("could not commit cache migration")
 	}
 	return nil
 }
@@ -361,7 +461,7 @@ func migrateCacheStoreV1ToV2(db *sql.DB) error {
 			return errors.New("could not migrate cache messages")
 		}
 	}
-	if _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", cacheStoreSchemaVersion)); err != nil {
+	if _, err = tx.Exec("PRAGMA user_version = 2"); err != nil {
 		return errors.New("could not version migrated cache schema")
 	}
 	if err = tx.Commit(); err != nil {
@@ -421,7 +521,7 @@ func openCacheStore(userID int64) (*cacheStore, error) {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return closeWithError(errors.New("could not read cache schema version"))
 	}
-	if version != 0 && version != 1 && version != cacheStoreSchemaVersion {
+	if version != 0 && version != 1 && version != 2 && version != cacheStoreSchemaVersion {
 		return closeWithError(errors.New("unsupported cache schema version"))
 	}
 	var tableCount int
@@ -441,6 +541,16 @@ func openCacheStore(userID int64) (*cacheStore, error) {
 			return closeWithError(err)
 		}
 		if err = migrateCacheStoreV1ToV2(db); err != nil {
+			return closeWithError(err)
+		}
+		if err = migrateCacheStoreV2ToV3(db); err != nil {
+			return closeWithError(err)
+		}
+	case 2:
+		if err = checkCacheStoreIntegrity(db); err != nil {
+			return closeWithError(err)
+		}
+		if err = migrateCacheStoreV2ToV3(db); err != nil {
 			return closeWithError(err)
 		}
 	default:
@@ -601,7 +711,7 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 	}
 
 	rows, err = s.db.Query(`SELECT thread_id, message_id, name, image, media_type, advertised_size,
-		integral, position FROM encrypted_attachments`)
+		integral, position, object_id, server_media_type FROM encrypted_attachments`)
 	if err != nil {
 		return cacheSnapshot{}, errors.New("could not load cached attachments")
 	}
@@ -611,7 +721,8 @@ func (s *cacheStore) load() (cacheSnapshot, error) {
 		var mediaType string
 		var advertisedSize int64
 		if err = rows.Scan(&key.threadID, &key.messageID, &attachment.name, &attachment.image,
-			&mediaType, &advertisedSize, &attachment.integral, &attachment.position); err != nil {
+			&mediaType, &advertisedSize, &attachment.integral, &attachment.position,
+			&attachment.objectID, &attachment.serverMediaType); err != nil {
 			rows.Close()
 			return cacheSnapshot{}, errors.New("invalid cached attachment")
 		}
@@ -736,7 +847,8 @@ func cachedMessagesEqual(a, b cachedMessage) bool {
 
 func cachedAttachmentsEqual(a, b cachedEncryptedAttachmentSnapshot) bool {
 	if a.name != b.name || a.image != b.image || a.mediaType != b.mediaType ||
-		a.advertisedSize != b.advertisedSize || a.position != b.position || len(a.integral) != len(b.integral) {
+		a.advertisedSize != b.advertisedSize || a.position != b.position || len(a.integral) != len(b.integral) ||
+		a.objectID != b.objectID || a.serverMediaType != b.serverMediaType {
 		return false
 	}
 	for i := range a.integral {
@@ -895,11 +1007,13 @@ func (s *cacheStore) apply(snapshot cacheSnapshot) error {
 			return errors.New("invalid encrypted attachment snapshot")
 		}
 		if _, err = tx.Exec(`INSERT INTO encrypted_attachments (thread_id, message_id, name, image, media_type,
-			advertised_size, integral, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			advertised_size, integral, position, object_id, server_media_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(thread_id, message_id) DO UPDATE SET name = excluded.name, image = excluded.image,
 			media_type = excluded.media_type, advertised_size = excluded.advertised_size,
-			integral = excluded.integral, position = excluded.position`, key.threadID, key.messageID, attachment.name,
-			attachment.image, string(attachment.mediaType), advertisedSize, attachment.integral, attachment.position); err != nil {
+			integral = excluded.integral, position = excluded.position,
+			object_id = excluded.object_id, server_media_type = excluded.server_media_type`, key.threadID, key.messageID, attachment.name,
+			attachment.image, string(attachment.mediaType), advertisedSize, attachment.integral, attachment.position,
+			attachment.objectID, attachment.serverMediaType); err != nil {
 			return errors.New("could not save cached attachment")
 		}
 	}
@@ -1269,6 +1383,7 @@ func makeCachedEncryptedAttachment(ref *mediaRef) (cachedEncryptedAttachment, bo
 	return cachedEncryptedAttachment{
 		name: ref.Name, image: ref.Image, mediaType: ref.mediaType,
 		advertisedSize: ref.advertisedSize, integral: integral,
+		objectID: ref.objectID, serverMediaType: ref.serverMediaType,
 	}, true
 }
 
@@ -1299,6 +1414,7 @@ func (c *messageCache) restoreEncryptedAttachments(ec *encryptedClient) {
 		ec.storeEncryptedAttachment(key.threadID, key.messageID, &mediaRef{
 			Name: attachment.name, Image: attachment.image, integral: integral,
 			mediaType: attachment.mediaType, advertisedSize: attachment.advertisedSize,
+			objectID: attachment.objectID, serverMediaType: attachment.serverMediaType,
 		})
 	}
 }

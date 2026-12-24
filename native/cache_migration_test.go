@@ -21,6 +21,9 @@ func TestCacheStoreMigratesRealV1DatabaseInPlace(t *testing.T) {
 	reply_to TEXT NOT NULL DEFAULT '',
 	reactions TEXT NOT NULL DEFAULT 'null',
 	unsent INTEGER NOT NULL DEFAULT 0,`, "", 1)
+	v1Schema = strings.Replace(v1Schema, `
+	object_id TEXT NOT NULL DEFAULT '',
+	server_media_type TEXT NOT NULL DEFAULT '',`, "", 1)
 	if v1Schema == cacheStoreSchema {
 		t.Fatal("test could not derive the version 1 schema")
 	}
@@ -73,7 +76,7 @@ func TestCacheStoreMigratesRealV1DatabaseInPlace(t *testing.T) {
 	}
 	t.Cleanup(cache.closeStore)
 	var version int
-	if err = cache.store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err = cache.store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != cacheStoreSchemaVersion {
 		t.Fatalf("migrated schema version = %d, %v", version, err)
 	}
 	for _, tableName := range []string{

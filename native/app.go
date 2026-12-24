@@ -218,6 +218,12 @@ func (a *app) start(ctx context.Context) error {
 		encryptedErr = errors.New("encrypted transport returned no client")
 	}
 	if encrypted != nil {
+		secureHistory := client.GetSecureHistoryClient()
+		encrypted.resigner = secureHistoryResigner{client: secureHistory}
+		encrypted.historyFetcher = secureHistory
+		encrypted.historyDeviceLoader = a.historyDeviceLoader
+		encrypted.userID = userID
+		encrypted.cache = a.cache
 		a.cache.restoreEncryptedAttachments(encrypted)
 	}
 	if err := ctx.Err(); err != nil {
