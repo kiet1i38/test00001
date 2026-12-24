@@ -387,7 +387,7 @@ class MessageWidget(Vertical):
         return reaction_line
 
     def _apply_selected_class(self, selected: bool) -> None:
-        """Toggle the selection class; tiles use an outline, not a background."""
+        """Toggle the selection class; tiles use a border, not a background."""
         if self._tile_mode:
             self.set_class(selected, "-tile-selected")
         else:
@@ -685,14 +685,6 @@ class ConversationView(VerticalScroll):
 
     can_focus = True
 
-    # Minimum seconds between wheel events before one may trigger a history
-    # load.  Updated on every wheel event so a long spin yields one request.
-    HISTORY_WHEEL_THROTTLE = 0.4
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)
-        self._last_wheel_time = 0.0
-
     @property
     def is_pinned(self) -> bool:
         """True while the view follows the newest message."""
@@ -708,32 +700,46 @@ class ConversationView(VerticalScroll):
             self.focus()
 
     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        """Wheel up at the very top may trigger older-message loading.
+        """Wheel up: mark user scroll intent and check near-top history load.
 
         Plain (non-async) method: Textual dispatches the handler of every
         class in the MRO, so the base scroll behavior still runs.  Calling
-        super() here would scroll twice and can crash when the base handler
-        is not awaitable.
+        super() here would scroll twice.  The history hold is NOT released
+        here; _on_conversation_scroll moves it by the scroll delta instead.
         """
-        now = time.monotonic()
-        previous = self._last_wheel_time
-        self._last_wheel_time = now
-        if now - previous > self.HISTORY_WHEEL_THROTTLE and self.scroll_offset.y <= 0:
-            handler = getattr(self.app, "_trigger_history_load", None)
-            if handler is not None:
-                handler()
-                return
-        # Any other wheel-up is the user scrolling: release the hold.
-        release = getattr(self.app, "_release_history_hold", None)
-        if release is not None:
-            release()
+        app = self.app
+        # Check BEFORE marking intent: the retry gap is measured from the
+        # previous input event, not this one.
+        checker = getattr(app, "_maybe_load_history_near_top", None)
+        if checker is not None:
+            checker()
+        marker = getattr(app, "_mark_user_scroll_intent", None)
+        if marker is not None:
+            marker()
 
     def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        """Track wheel-down too: every wheel event resets the throttle."""
-        self._last_wheel_time = time.monotonic()
-        release = getattr(self.app, "_release_history_hold", None)
-        if release is not None:
-            release()
+        """Wheel down: mark user scroll intent."""
+        marker = getattr(self.app, "_mark_user_scroll_intent", None)
+        if marker is not None:
+            marker()
+
+    def _on_scroll_to(self, message) -> None:
+        """Scrollbar drag: mark user intent.  Base Widget handler scrolls."""
+        marker = getattr(self.app, "_mark_user_scroll_intent", None)
+        if marker is not None:
+            marker()
+
+    def _on_scroll_up(self, message) -> None:
+        """Scrollbar up button: mark user intent.  Base handler scrolls."""
+        marker = getattr(self.app, "_mark_user_scroll_intent", None)
+        if marker is not None:
+            marker()
+
+    def _on_scroll_down(self, message) -> None:
+        """Scrollbar down button: mark user intent.  Base handler scrolls."""
+        marker = getattr(self.app, "_mark_user_scroll_intent", None)
+        if marker is not None:
+            marker()
 
     def _size_updated(
         self,
@@ -779,7 +785,7 @@ class ConversationView(VerticalScroll):
             return
         handler = getattr(self.app, "_on_conversation_scroll", None)
         if handler is not None:
-            handler()
+            handler(old_value, new_value)
 
 
 class ComposerInput(Input):
@@ -1069,7 +1075,7 @@ class MessengerApp(App[None]):
     MessageWidget .album-indicator { height: 1; color: #527a80; }
     MessageWidget.-album-active { border-left: tall #5eead4; }
     MessageWidget.-tile {
-        width: auto; height: auto; padding: 1; margin: 0;
+        width: auto; height: auto; padding: 0; border: blank; margin: 0;
         background: transparent;
     }
     MessageWidget.-tile .message-media {
@@ -1085,7 +1091,7 @@ class MessengerApp(App[None]):
         height: 1; overflow: hidden; text-overflow: ellipsis;
     }
     MessageWidget.-tile-selected {
-        outline: heavy #5eead4; background: #123a3e;
+        border: heavy #5eead4; background: #123a3e;
     }
     #reply-bar {
         display: none; height: auto; max-height: 2; margin: 1 1 0 1;
@@ -1232,6 +1238,7 @@ class MessengerApp(App[None]):
         self._media_viewer_key: str | None = None
         self._media_viewer_widget: tuple[str, str, int] | None = None
         self._media_cull_timer: Timer | None = None
+        self._media_cull_max_timer: Timer | None = None
         self._media_wanted_clock = 0
         self._media_last_wanted: dict[str, int] = {}
         self._media_decoded_bytes: dict[str, int] = {}
@@ -1262,7 +1269,20 @@ class MessengerApp(App[None]):
         # thread_id -> (widget_key, row_offset_within_viewport)
         self._history_hold: dict[str, tuple[tuple[str, str, int], int]] = {}
         self._history_scroll_adjustment = False
-        self._last_history_key_time = 0.0
+        # Infinite-scroll gesture tracking.
+        # Monotonic time of the last user wheel/key/scroll input event.
+        self._last_user_input_time = 0.0
+        # Monotonic time of the last user scroll intent (wheel/key/scrollbar).
+        # Scroll changes within ~1 s of this are treated as user-caused.
+        self._user_scroll_intent_at = 0.0
+        # True after a result that was not "loaded with added > 0"; the next
+        # request needs a >0.4 s pause since the last input AND y <= 0.
+        self._history_gesture_failed = False
+        # True when pin_required arrived while near-top (y > 0); the dialog
+        # opens only on a new user request at the actual top (y <= 0).
+        self._history_pin_deferred = False
+        # Whether the in-flight history request was made at y <= 0.
+        self._history_request_at_top = True
 
     def compose(self) -> ComposeResult:
         inbox_heading = "INBOX (DEMO)" if self.demo else "INBOX"
@@ -1325,6 +1345,9 @@ class MessengerApp(App[None]):
         if self._media_cull_timer is not None:
             self._media_cull_timer.stop()
             self._media_cull_timer = None
+        if self._media_cull_max_timer is not None:
+            self._media_cull_max_timer.stop()
+            self._media_cull_max_timer = None
         for worker in self._media_decode_workers.values():
             worker.cancel()
         self._media_decode_workers.clear()
@@ -1375,6 +1398,7 @@ class MessengerApp(App[None]):
             event.stop()
             event.prevent_default()
             self._select_latest_message()
+            self._mark_user_scroll_intent()
         elif event.key == "down":
             # Down with nothing selected returns to the composer (draft kept).
             event.stop()
@@ -1706,21 +1730,48 @@ class MessengerApp(App[None]):
         return keys
 
     def _schedule_media_cull(self) -> None:
-        """Trailing-edge debounce; the final scroll position always wins."""
+        """Trailing 100 ms debounce with a 300 ms max wait.
+
+        The trailing edge means the final scroll position always wins, but
+        during a long continuous scroll the trailing timer never fires.
+        The max-wait timer guarantees work starts at most 300 ms after the
+        first unserved request, so photos load while scrolling.
+        """
         if not self._ui_ready or self._shutting_down:
             return
         if self._media_cull_timer is not None:
             self._media_cull_timer.stop()
+        else:
+            # First call in a burst: arm the max-wait timer.
+            if self._media_cull_max_timer is not None:
+                self._media_cull_max_timer.stop()
+            self._media_cull_max_timer = self.set_timer(
+                0.3, self._media_cull_max_fired
+            )
         self._media_cull_timer = self.set_timer(0.1, self._media_cull_timer_fired)
 
     def _media_cull_timer_fired(self) -> None:
         self._media_cull_timer = None
+        if self._media_cull_max_timer is not None:
+            self._media_cull_max_timer.stop()
+            self._media_cull_max_timer = None
+        self._recompute_media_wanted()
+
+    def _media_cull_max_fired(self) -> None:
+        """Max-wait fired: run the pass even if the trailing timer is pending."""
+        self._media_cull_max_timer = None
+        if self._media_cull_timer is not None:
+            self._media_cull_timer.stop()
+            self._media_cull_timer = None
         self._recompute_media_wanted()
 
     def _reset_media_culling(self, previous_thread: str | None) -> None:
         if self._media_cull_timer is not None:
             self._media_cull_timer.stop()
             self._media_cull_timer = None
+        if self._media_cull_max_timer is not None:
+            self._media_cull_max_timer.stop()
+            self._media_cull_max_timer = None
         self._media_wanted.clear()
         self._media_wanted_widgets.clear()
         self._media_active.clear()
@@ -1964,9 +2015,12 @@ class MessengerApp(App[None]):
         if self._media_viewer_widget is not None:
             affected_widgets.add(self._media_viewer_widget)
         view_height = view.content_region.height or viewport_height
+        # Exact bottom test: after the user scrolls up even one notch, the
+        # view must not be re-pinned.  A 2-row tolerance would match one
+        # wheel notch and snap the view back to the end.
         was_at_bottom = not self._selection_owns_scroll() and (
             view.is_pinned
-            or (scroll_y + view_height >= view.virtual_size.height - 2)
+            or scroll_y >= view.max_scroll_y
         )
         if not was_at_bottom:
             for widget_key in affected_widgets:
@@ -2841,9 +2895,10 @@ class MessengerApp(App[None]):
         # headless/test environments before layout settles.
         view_height = view.content_region.height or view.size.height or 24
         scroll_y = view.scroll_offset.y
-        # Check if the user has scrolled up from the bottom.
+        # Check if the user has scrolled up from the bottom.  Exact test:
+        # a 2-row tolerance would match one wheel notch.
         at_bottom = (
-            scroll_y + view_height >= view.virtual_size.height - 2
+            view.is_pinned or scroll_y >= view.max_scroll_y
         )
         if at_bottom:
             target_entry = nav_units[-1][0]
@@ -2944,8 +2999,8 @@ class MessengerApp(App[None]):
         target = min(max(0, target), max(0, view.max_scroll_y))
         if target == scroll_y:
             return
-        # Not flagged as a history adjustment: the resulting scroll event
-        # releases any hold captured since, so culling cannot undo this.
+        # Not flagged as a history adjustment: the caller (_scroll_to_message)
+        # already released any hold, so this explicit selection scroll stands.
         view.scroll_to(
             y=target, animate=False, immediate=True,
             release_anchor=False, force=True,
@@ -2977,9 +3032,9 @@ class MessengerApp(App[None]):
             self._exit_message_selection()
             return
         if new_nav < 0:
-            # Up at the oldest message triggers older-message loading.
-            if self._key_history_throttle_ok():
-                self._trigger_history_load()
+            # Up at the oldest message: check near-top, then record input.
+            self._maybe_load_history_near_top()
+            self._mark_user_scroll_intent()
             return
         target_unit = nav_units[new_nav]
         # Moving down enters the target from above (first tile); moving up
@@ -3055,23 +3110,28 @@ class MessengerApp(App[None]):
         ):
             return
         view = self.query_one("#conversation", ConversationView)
-        # PageUp/Home at the top of the view trigger older-message loading.
-        if event.key in {"pageup", "home"} and view.scroll_offset.y <= 0:
-            event.stop()
-            event.prevent_default()
-            if self._key_history_throttle_ok():
-                self._trigger_history_load()
-            return
+        # PageUp/Home/ctrl+up are user upward movement.  Mark intent so the
+        # resulting scroll (via _on_conversation_scroll) is treated as
+        # user-caused.  When already at the top the key produces no scroll
+        # event, so check near-top directly for that case only; otherwise
+        # the scroll event handles it (avoids double-triggering).
+        if event.key in {"pageup", "home", "ctrl+up"}:
+            if view.scroll_offset.y <= 0:
+                self._maybe_load_history_near_top()
+            self._mark_user_scroll_intent()
         if self._message_cursor_id is None:
             if event.key == "up":
                 event.stop()
                 event.prevent_default()
-                # Up in an empty chat (or with nothing selected) when the
-                # view is at the top triggers older-message loading.
-                if not self._current_messages and view.scroll_offset.y <= 0:
-                    if self._key_history_throttle_ok():
-                        self._trigger_history_load()
+                # Up with nothing selected enters message selection; the
+                # resulting scroll (if any) is checked for near-top by
+                # _on_conversation_scroll.  In an empty chat there is
+                # nothing to select, so check directly.
+                if not self._current_messages:
+                    self._maybe_load_history_near_top()
+                    self._mark_user_scroll_intent()
                 else:
+                    self._mark_user_scroll_intent()
                     self._select_latest_message()
             elif event.key == "down":
                 # Down with nothing selected returns to the composer.
@@ -3086,6 +3146,7 @@ class MessengerApp(App[None]):
             event.stop()
             event.prevent_default()
             self._move_message_selection(-1 if event.key == "up" else 1)
+            self._mark_user_scroll_intent()
         elif event.key in {"left", "right"}:
             event.stop()
             event.prevent_default()
@@ -4042,16 +4103,13 @@ class MessengerApp(App[None]):
             return
         view = self.query_one("#conversation", ConversationView)
         scroll_offset = view.scroll_offset if preserve_scroll and same_thread else None
-        # detect if user is at the bottom before re-render.
+        # detect if user is at the bottom before re-render.  Exact test:
+        # a 2-row tolerance would match one wheel notch and snap back.
         was_at_bottom = False
         if same_thread and preserve_scroll:
-            view_height = view.content_region.height or view.size.height or 24
             was_at_bottom = not self._selection_owns_scroll() and (
                 view.is_pinned
-                or (
-                    view.scroll_offset.y + view_height
-                    >= view.virtual_size.height - 2
-                )
+                or view.scroll_offset.y >= view.max_scroll_y
             )
 
         entries = self._compute_widget_keys(messages)
@@ -4673,7 +4731,8 @@ class MessengerApp(App[None]):
 
     # -- older-message history ---------------------------------------------
 
-    # Minimum seconds between key-triggered history loads (auto-repeat guard).
+    # Minimum pause (seconds) since the last user input before a retry
+    # after a failed history request is allowed.
     HISTORY_KEY_THROTTLE = 0.4
 
     def _update_history_status(self) -> None:
@@ -4726,11 +4785,15 @@ class MessengerApp(App[None]):
         """Entry point for every user-action trigger.
 
         Only one request per chat at a time; repeats while loading are
-        ignored. Wheel and key auto-repeat are throttled at the call sites.
+        ignored.  Records whether the request was made at the actual top
+        (y <= 0) so a pin_required response can be deferred when the user
+        is merely approaching the top.
         """
         thread_id = self._selected_id
         if thread_id is None or not self._can_load_history(thread_id):
             return
+        view = self.query_one("#conversation", ConversationView)
+        self._history_request_at_top = view.scroll_offset.y <= 0
         self._history_error.pop(thread_id, None)
         self._history_loading.add(thread_id)
         self._history_generation += 1
@@ -4743,23 +4806,131 @@ class MessengerApp(App[None]):
             exit_on_error=False,
         )
 
-    def _key_history_throttle_ok(self) -> bool:
-        """Return True when a key trigger may fire (0.4 s since the last)."""
-        now = time.monotonic()
-        previous = self._last_history_key_time
-        self._last_history_key_time = now
-        return now - previous > self.HISTORY_KEY_THROTTLE
-
     def _release_history_hold(self) -> None:
         """Drop the place-hold: the user scrolled, selected, or switched."""
         thread_id = self._selected_id
         if thread_id is not None:
             self._history_hold.pop(thread_id, None)
 
-    def _on_conversation_scroll(self) -> None:
-        if not self._history_scroll_adjustment:
-            self._release_history_hold()
+    def _mark_user_scroll_intent(self) -> None:
+        """Mark that the user initiated a scroll (wheel/key/scrollbar).
+
+        Sets both the gesture-tracking timestamp (for the 0.4 s retry gap)
+        and the scroll-intent timestamp (for the ~1 s user-caused window).
+        """
+        now = time.monotonic()
+        self._last_user_input_time = now
+        self._user_scroll_intent_at = now
+
+    def _on_conversation_scroll(self, old_y: float = 0.0, new_y: float = 0.0) -> None:
+        """Handle a scroll position change in the conversation view.
+
+        Called from ConversationView.watch_scroll_y with the old and new
+        scroll_y values.  When a history hold exists, moves the hold by the
+        scroll delta instead of dropping it, so an insertion's layout can
+        still be compensated.  Checks whether an upward user movement near
+        the top should load older messages; only movement caused by a fresh
+        user intent (wheel/key/scrollbar within ~1 s) counts.
+        """
         self._schedule_media_cull()
+        delta = new_y - old_y
+        if delta == 0:
+            return
+        # Move the history hold by the user's scroll delta rather than
+        # dropping it.  Only for user-caused scrolls; programmatic
+        # adjustments (_history_scroll_adjustment) don't move the hold.
+        if not self._history_scroll_adjustment:
+            self._move_history_hold(delta)
+        # Only upward movement can trigger a history load.
+        if delta >= 0:
+            return
+        # History-hold adjustments are programmatic; never load from them.
+        if self._history_scroll_adjustment:
+            return
+        # Only scrolls caused by a fresh user intent count.  This is a
+        # positive signal: wheel, key, and scrollbar handlers mark intent;
+        # programmatic scrolls (opening, clamping, photo resize) don't.
+        if time.monotonic() - self._user_scroll_intent_at > 1.0:
+            return
+        self._maybe_load_history_near_top()
+
+    def _move_history_hold(self, delta: float) -> None:
+        """Move the history hold's row offset by a user scroll delta.
+
+        When the user scrolls by ``delta`` (positive = down), the held
+        widget's row within the viewport changes by ``-delta``.  Updating
+        the offset keeps the hold tracking the user's new position so a
+        pending insertion can still be compensated.
+        """
+        thread_id = self._selected_id
+        if thread_id is None:
+            return
+        hold = self._history_hold.get(thread_id)
+        if hold is None:
+            return
+        widget_key, row_offset = hold
+        self._history_hold[thread_id] = (widget_key, row_offset - delta)
+
+    def _maybe_load_history_near_top(self) -> None:
+        """Shared near-top history load trigger for all user upward movement.
+
+        Called from the wheel handler (via _on_conversation_scroll), key
+        handlers, and scrollbar-driven scrolls.  Loads older messages when
+        the view is within one viewport height of the top, subject to the
+        gesture rules: one request at a time, no retry after a non-success
+        result without a >0.4 s pause at the actual top, and deferred
+        pin_required only opening the dialog at y <= 0.
+        """
+        thread_id = self._selected_id
+        if thread_id is None or not self._can_load_history(thread_id):
+            return
+        view = self.query_one("#conversation", ConversationView)
+        scroll_y = view.scroll_offset.y
+        viewport_height = (
+            view.scrollable_content_region.height
+            or view.content_region.height
+            or view.size.height
+            or 24
+        )
+        if viewport_height <= 0:
+            return
+        # Near top = within one viewport height of y=0.
+        if scroll_y > viewport_height:
+            return
+        at_actual_top = scroll_y <= 0
+
+        # A deferred pin_required opens the dialog at the actual top.
+        # Reaching the top in the same spin is enough (no pause required);
+        # this check comes before the gesture-failed gate so the deferred
+        # dialog is not blocked by it.
+        if self._history_pin_deferred:
+            if not at_actual_top:
+                return
+            self._history_pin_deferred = False
+            self._history_gesture_failed = False
+            self._history_generation += 1
+            generation = self._history_generation
+            self.run_worker(
+                self._show_pin_dialog(thread_id, generation),
+                name="m-tui-history-pin",
+                exclusive=False,
+                exit_on_error=False,
+            )
+            return
+
+        # After a non-success result, the same continuous gesture must not
+        # retry: require a >0.4 s pause since the last input AND y <= 0.
+        if self._history_gesture_failed:
+            now = time.monotonic()
+            if now - self._last_user_input_time <= self.HISTORY_KEY_THROTTLE:
+                return
+            if not at_actual_top:
+                return
+            # Retry is allowed now; clear the flag so a failure of this
+            # request sets it again.
+            self._history_gesture_failed = False
+
+        self._trigger_history_load()
 
     def _on_history_layout_changed(self) -> None:
         """Called by ConversationView._size_updated after super().
@@ -4781,8 +4952,11 @@ class MessengerApp(App[None]):
 
         Shift scroll_y by the virtual-height delta so content that grew
         above the viewport stays at the same screen row in the same paint
-        cycle.  Only acts while a history hold is active; the deferred
-        _apply_history_hold fine-tunes afterwards using exact positions.
+        cycle.  Also stops any running scroll animation and shifts its
+        target by the same delta, so the animation does not drag the view
+        to a stale absolute position after the insertion.  Only acts while
+        a history hold is active; the deferred _apply_history_hold
+        fine-tunes afterwards using exact positions.
         """
         thread_id = self._selected_id
         if thread_id is None or thread_id not in self._history_hold:
@@ -4796,6 +4970,13 @@ class MessengerApp(App[None]):
         if new_y != view.scroll_y:
             self._history_scroll_adjustment = True
             try:
+                # Stop a running scroll animation: its absolute target is
+                # stale after the insertion.  Shift BOTH scroll_y and
+                # scroll_target_y by delta: wheel scrolling computes its
+                # next position from scroll_target_y, so a stale target
+                # would yank the view back on the next wheel event.
+                view.app.animator.force_stop_animation(view, "scroll_y")
+                view.scroll_target_y = max(0, view.scroll_target_y + delta)
                 view.scroll_y = new_y
             finally:
                 self._history_scroll_adjustment = False
@@ -4891,6 +5072,7 @@ class MessengerApp(App[None]):
 
             if error is not None:
                 self._history_error[thread_id] = "Could not load older messages"
+                self._history_gesture_failed = True
                 self._update_history_status()
                 return
 
@@ -4906,17 +5088,32 @@ class MessengerApp(App[None]):
     async def _handle_history_result(
         self, thread_id: str, result: HistoryResult, generation: int
     ) -> None:
-        """Process a load_history response."""
+        """Process a load_history response.
+
+        Sets _history_gesture_failed for any result that is not a success
+        with added > 0, so the same continuous gesture cannot retry.  A
+        pin_required received while near-top (not at y <= 0) is deferred:
+        the dialog opens only on a new user request at the actual top.
+        """
         if result.status == "end":
             self._history_exhausted.add(thread_id)
+            self._history_gesture_failed = True
             self._update_history_status()
             return
         if result.status == "unavailable":
             reason = result.reason or "Older messages are unavailable"
             self._history_error[thread_id] = reason
+            self._history_gesture_failed = True
             self._update_history_status()
             return
         if result.status == "pin_required":
+            if not self._history_request_at_top:
+                # Near-top (y > 0): do not interrupt; remember and open
+                # the dialog only on a new request at the actual top.
+                self._history_pin_deferred = True
+                self._history_gesture_failed = True
+                self._update_history_status()
+                return
             self._update_history_status()
             await self._show_pin_dialog(thread_id, generation)
             return
@@ -4926,8 +5123,12 @@ class MessengerApp(App[None]):
         # status == "loaded"
         if result.added == 0:
             self._history_error[thread_id] = "No new messages yet"
+            self._history_gesture_failed = True
             self._update_history_status()
             return
+        # Success with added > 0: the same spin may load the next page.
+        self._history_gesture_failed = False
+        self._history_pin_deferred = False
         # Fetch the updated message list and re-render with place kept.
         await self._refresh_after_history(thread_id, generation)
 
@@ -4955,6 +5156,7 @@ class MessengerApp(App[None]):
             return
         if error is not None:
             self._history_error[thread_id] = "Could not refresh messages"
+            self._history_gesture_failed = True
             self._update_history_status()
             return
         self._history_error.pop(thread_id, None)
@@ -5007,6 +5209,8 @@ class MessengerApp(App[None]):
     ) -> None:
         """After the PIN dialog closes, continue history once on success."""
         if result != "success":
+            # Cancelled or failed: the same gesture must not retry.
+            self._history_gesture_failed = True
             self._update_history_status()
             return
         if (
@@ -5058,6 +5262,7 @@ class MessengerApp(App[None]):
 
             if error is not None:
                 self._history_error[thread_id] = "Setup could not be finished"
+                self._history_gesture_failed = True
                 self._update_history_status()
                 return
 
@@ -5075,6 +5280,7 @@ class MessengerApp(App[None]):
                 return
             reason = result.reason or "Setup could not be finished"
             self._history_error[thread_id] = reason
+            self._history_gesture_failed = True
             self._update_history_status()
         finally:
             if generation == self._history_generation:
@@ -5113,6 +5319,10 @@ class MessengerApp(App[None]):
             self._history_loading.discard(previous_id)
             self._history_hold.pop(previous_id, None)
         self._history_hold.pop(thread_id, None)
+        # Reset infinite-scroll gesture state for the new chat.
+        self._history_gesture_failed = False
+        self._history_pin_deferred = False
+        self._history_request_at_top = True
         self._set_chat_chrome()
         self._set_composer_value(self._drafts.get(self._selected_id, ""))
         self._render_loading()
@@ -5783,6 +5993,8 @@ class MessengerApp(App[None]):
             self._history_generation += 1
             self._media_queue.clear()
             self._media_queue_thread = None
+            self._history_gesture_failed = False
+            self._history_pin_deferred = False
             self._set_composer_value("")
             self._render_welcome()
             self._set_chat_chrome()

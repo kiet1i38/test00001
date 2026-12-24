@@ -399,7 +399,7 @@ async def test_left_right_move_between_tiles_stopping_at_ends(tmp_path) -> None:
             if app._message_widgets[k].has_class("-tile-selected")
         ]
         assert selected == [group.tile_keys[1]], "only the selected tile is highlighted"
-        # The accent outline must not change the tile's size.
+        # The accent border must not change the tile's size.
         sizes = {k: app._message_widgets[k].region.size for k in group.tile_keys}
         app._move_album_selection(-1)
         await pilot.pause(0.2)
@@ -937,3 +937,76 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
         assert abs(ref.region.y - y0) <= 1, (
             f"read row moved from {y0} to {ref.region.y}"
         )
+
+
+# -- selected tile border rendering (FIX 1) -----------------------------------
+
+
+async def test_selected_tile_border_rows_render_correctly(tmp_path) -> None:
+    """The selected tile must show ┏━┓ on top, ┗━┛ on bottom, ┃ on sides.
+
+    Regression test: with padding+outline, Textual's StylesCache reused the
+    top padding strip (with outline) for the bottom row, drawing ┏━┓ at the
+    bottom instead of ┗━┛.  The fix uses border: blank / border: heavy
+    instead of padding + outline.
+    """
+    messages = [_photo("alb", f"a{i}") for i in range(3)]
+    app, _backend = await _open_group_app(tmp_path, messages)
+    async with app.run_test(size=(125, 65)) as pilot:
+        await _open(app, pilot)
+        await _settle_media(pilot, app)
+        group = app._media_groups[0]
+        key = group.tile_keys[0]
+        _select_tile(app, key)
+        await _until(pilot, lambda: app._message_widgets[key]._selected)
+        await pilot.pause(0.2)
+
+        tile = app._message_widgets[key]
+        region = tile.region
+        strips = app.screen._compositor.render_strips()
+        # Find the strip for each row of the tile and check the border chars
+        # at the tile's left and right edges.
+        rows: list[str] = []
+        for strip in strips:
+            # Each strip is a list of (segment, style) or similar; we need
+            # the text content.  render_strips returns Strip objects.
+            text = strip.text if hasattr(strip, "text") else str(strip)
+            rows.append(text)
+
+        # Locate the tile's rows within the screen strips.
+        top_row = region.y
+        bottom_row = region.y + region.height - 1
+        left_col = region.x
+        right_col = region.x + region.width - 1
+
+        def char_at(row: int, col: int) -> str:
+            if row < 0 or row >= len(rows):
+                return ""
+            line = rows[row]
+            if col < 0 or col >= len(line):
+                return ""
+            return line[col]
+
+        # Top row: ┏ at left, ┓ at right.
+        assert char_at(top_row, left_col) == "┏", (
+            f"top-left: expected ┏, got {char_at(top_row, left_col)!r} "
+            f"at ({top_row},{left_col})"
+        )
+        assert char_at(top_row, right_col) == "┓", (
+            f"top-right: expected ┓, got {char_at(top_row, right_col)!r}"
+        )
+        # Bottom row: ┗ at left, ┛ at right (NOT ┏━┓ again).
+        assert char_at(bottom_row, left_col) == "┗", (
+            f"bottom-left: expected ┗, got {char_at(bottom_row, left_col)!r}"
+        )
+        assert char_at(bottom_row, right_col) == "┛", (
+            f"bottom-right: expected ┛, got {char_at(bottom_row, right_col)!r}"
+        )
+        # Middle rows: ┃ on both sides.
+        for row in range(top_row + 1, bottom_row):
+            assert char_at(row, left_col) == "┃", (
+                f"row {row} left: expected ┃, got {char_at(row, left_col)!r}"
+            )
+            assert char_at(row, right_col) == "┃", (
+                f"row {row} right: expected ┃, got {char_at(row, right_col)!r}"
+            )

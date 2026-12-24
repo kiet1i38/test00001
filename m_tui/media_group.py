@@ -59,7 +59,8 @@ TILE_HEIGHT = 12
 TILE_DEFAULT_WIDTH = 20
 # Columns between two tiles.
 TILE_GAP = 2
-# Padding around a tile's content; the selection outline is drawn on it.
+# Gutter around a tile's content (CSS border, 1 cell per side); the
+# selection border replaces the blank border on the same cells.
 TILE_PADDING = 1
 
 Entry = tuple[Message, tuple[str, str, int], int, int]

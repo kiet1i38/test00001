@@ -961,7 +961,13 @@ async def test_wheel_in_empty_chat_loads_history() -> None:
 
 @pytest.mark.asyncio
 async def test_one_wheel_spin_sends_one_request() -> None:
-    """25 wheel events 40ms apart must produce exactly one history request."""
+    """A continuous spin loads pages until the backend returns 'end'.
+
+    Updated for infinite scroll: after a successful load the same spin may
+    load the next page.  The backend here returns 'loaded' once then 'end'
+    (the default), so exactly two requests are expected: the successful
+    page load and the follow-up that discovers the end.
+    """
     backend = HistoryFakeBackend()
     backend.history_results["alpha"] = [HistoryResult(status="loaded", added=1)]
     app = make_app(backend)
@@ -980,7 +986,10 @@ async def test_one_wheel_spin_sends_one_request() -> None:
             wheel(app)
             await pilot.pause(0.04)
         await settle(pilot, count=5)
-        assert backend.history_calls == ["alpha"]
+        # First call loads a page; the spin continues and the next request
+        # hits 'end' (the fake's default), which stops further requests.
+        assert backend.history_calls == ["alpha", "alpha"]
+        assert "alpha" in app._history_exhausted
 
 
 @pytest.mark.asyncio
@@ -1249,3 +1258,622 @@ async def test_empty_pin_submit_ignored() -> None:
         error_after = static_text(dialog.query_one("#pin-error", Static))
         assert error_after == error_before
         assert "Wrong PIN" in error_after
+
+
+# -- infinite scroll (FIX 2) ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_continuous_spin_from_bottom_loads() -> None:
+    """One continuous spin from the bottom loads history (events ~20ms apart)."""
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(50)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=3)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        # Start at the bottom.
+        view.scroll_to(y=view.max_scroll_y, animate=False)
+        await settle(pilot)
+        assert view.scroll_y > 0
+
+        # Continuous spin upward, ~20ms apart.
+        for _ in range(40):
+            wheel(app)
+            await pilot.pause(0.02)
+        await wait_until(pilot, lambda: len(backend.history_calls) >= 1)
+        assert backend.history_calls[0] == "alpha"
+
+
+@pytest.mark.asyncio
+async def test_continuous_spin_composer_focused_loads() -> None:
+    """Wheel spin loads history even when the composer has focus."""
+    backend = HistoryFakeBackend()
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        # Composer has focus after opening a chat.
+        composer = app.query_one("#composer", Input)
+        composer.focus()
+        await settle(pilot)
+        assert app.focused is composer
+
+        view = app.query_one("#conversation", ConversationView)
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await settle(pilot)
+
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 1)
+        assert backend.history_calls == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_continuous_spin_message_list_focused_loads() -> None:
+    """Wheel spin loads history when the message list has focus."""
+    backend = HistoryFakeBackend()
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await settle(pilot)
+        assert app.focused is view
+
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 1)
+        assert backend.history_calls == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_no_load_on_open_short_chat() -> None:
+    """Opening a short chat (always near top) must not load history."""
+    backend = HistoryFakeBackend()
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=10)
+        await settle(pilot, count=5)
+        assert backend.history_calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_load_on_open_long_chat() -> None:
+    """Opening a long chat must not load history."""
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(100)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=10)
+        await settle(pilot, count=5)
+        assert backend.history_calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_load_on_resize() -> None:
+    """Resizing the terminal must not load history."""
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(50)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        # Resize the terminal.
+        await pilot.resize_terminal(80, 24)
+        await settle(pilot, count=5)
+        await pilot.resize_terminal(120, 40)
+        await settle(pilot, count=5)
+        assert backend.history_calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_load_on_new_message() -> None:
+    """Receiving a new message must not load history."""
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(50)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        # Simulate a new message arriving.
+        backend.message_data["alpha"].append(
+            Message("Alice", "new msg", id="new1")
+        )
+        await app._load_messages("alpha", preserve_scroll=True)
+        await settle(pilot, count=10)
+        assert backend.history_calls == []
+
+
+@pytest.mark.asyncio
+async def test_spin_with_errors_one_request_then_retry_after_pause() -> None:
+    """A spin with errors sends one request; retry needs a pause at top."""
+    backend = HistoryFakeBackend()
+    backend.history_errors["alpha"] = [RuntimeError("net")] * 50
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await settle(pilot)
+
+        # Continuous spin: all events are part of one gesture.
+        for _ in range(25):
+            wheel(app)
+            await pilot.pause(0.02)
+        await settle(pilot, count=5)
+        # Only one request despite 25 wheel events.
+        assert backend.history_calls == ["alpha"]
+
+        # Continue spinning without pause: still no retry.
+        for _ in range(10):
+            wheel(app)
+            await pilot.pause(0.02)
+        await settle(pilot, count=5)
+        assert backend.history_calls == ["alpha"]
+
+        # Pause > 0.4s, then a new gesture at the top retries.
+        await asyncio.sleep(0.5)
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 2)
+
+
+@pytest.mark.asyncio
+async def test_loaded_zero_one_request() -> None:
+    """loaded with added=0: one request per gesture, no auto-retry."""
+    backend = HistoryFakeBackend()
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=0)] * 50
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await settle(pilot)
+
+        for _ in range(25):
+            wheel(app)
+            await pilot.pause(0.02)
+        await settle(pilot, count=5)
+        assert backend.history_calls == ["alpha"]
+        assert "No new messages yet" in history_status_text(app)
+
+
+@pytest.mark.asyncio
+async def test_two_pages_load_in_one_long_spin() -> None:
+    """After a successful load, the same spin can load the next page."""
+    backend = HistoryFakeBackend()
+    backend.history_results["alpha"] = [
+        HistoryResult(status="loaded", added=2),
+        HistoryResult(status="loaded", added=2),
+    ]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await settle(pilot)
+
+        # Long continuous spin.
+        for _ in range(60):
+            wheel(app)
+            await pilot.pause(0.02)
+        await wait_until(pilot, lambda: len(backend.history_calls) >= 2)
+        await settle(pilot, count=5)
+        assert len(backend.history_calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_pin_required_near_top_defers_dialog_until_at_top() -> None:
+    """pin_required at y>0 shows no dialog; reaching y=0 opens it."""
+    backend = HistoryFakeBackend()
+    backend.message_data["enc"] = [
+        Message("Eve", f"msg {i}", id=f"e{i}") for i in range(50)
+    ]
+    backend.history_results["enc"] = [
+        HistoryResult(status="pin_required"),
+        HistoryResult(status="pin_required"),
+    ]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("down", "down", "down", "enter")
+        await settle(pilot, count=5)
+        assert app._selected_id == "enc"
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        # Scroll to near-top but NOT at top (y > 0, within one viewport).
+        viewport_h = view.content_region.height or 24
+        view.scroll_to(y=max(1, viewport_h // 2), animate=False)
+        await settle(pilot)
+        assert 0 < view.scroll_y <= viewport_h
+
+        # Wheel up: near-top request returns pin_required. No dialog yet.
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 1)
+        await settle(pilot, count=5)
+        assert app._modal_depth == 0, "PIN dialog should not open at y > 0"
+        assert app._history_pin_deferred
+
+        # Continue spinning to reach the actual top (y <= 0).
+        for _ in range(20):
+            wheel(app)
+            await pilot.pause(0.02)
+            if view.scroll_y <= 0:
+                break
+        await settle(pilot, count=5)
+        # Now at the top: the deferred PIN dialog should open.
+        await wait_until(pilot, lambda: app._modal_depth == 1, timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_scrollbar_drag_near_top_loads() -> None:
+    """A scrollbar drag (real ScrollTo message) near the top loads history."""
+    from textual.scrollbar import ScrollTo
+
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(100)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        # Scroll near the top via a real ScrollTo message (scrollbar drag).
+        # This marks user intent via ConversationView._on_scroll_to.
+        viewport_h = view.content_region.height or 24
+        view.post_message(ScrollTo(y=float(viewport_h // 2), animate=False))
+        await settle(pilot)
+        # Now scroll up a bit more, still near top.
+        view.post_message(ScrollTo(y=float(max(0, viewport_h // 4)), animate=False))
+        await wait_until(pilot, lambda: len(backend.history_calls) >= 1)
+        assert backend.history_calls[0] == "alpha"
+
+
+@pytest.mark.asyncio
+async def test_no_jump_when_loading_mid_animation() -> None:
+    """A running scroll animation must not drag the view to the new top.
+
+    When older messages are inserted while a smooth-scroll animation
+    towards y=0 is in progress, the animation target (y=0) would show
+    different content after the insertion.  The history hold must keep
+    the current content in place instead of letting the animation drag
+    the view to the new top.
+    """
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(100)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=5)]
+    backend.history_messages["alpha"] = [[
+        Message("Old", f"older {i}", id=f"old{i}") for i in range(5)
+    ]]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        # Scroll to a middle position.
+        view.scroll_to(y=50, animate=False)
+        await settle(pilot)
+        y_before = view.scroll_y
+        assert y_before > 0
+
+        # Start a smooth scroll animation towards y=0 and trigger a load
+        # while the animation is in progress.
+        view.scroll_to(y=0, animate=True)
+        await pilot.pause(0.03)
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 1)
+        await settle(pilot, count=10)
+        # Let any animation finish.
+        await pilot.pause(0.5)
+        await settle(pilot, count=5)
+
+        # After the load, the view must NOT have been dragged to y=0 (the
+        # new top).  The history hold keeps the current content in place,
+        # so scroll_y should be roughly y_before + inserted_height, not 0.
+        y_after = view.scroll_y
+        assert y_after > 0, (
+            f"view was dragged to the new top: y={y_after} (was {y_before})"
+        )
+
+
+@pytest.mark.asyncio
+async def test_cull_max_wait_starts_work_while_scrolling() -> None:
+    """The 300ms max-wait ensures media work starts during continuous scroll."""
+    backend = HistoryFakeBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+
+        # Schedule many culls in rapid succession (simulating continuous
+        # scroll).  The trailing 100ms debounce would never fire; the 300ms
+        # max-wait must fire.
+        for _ in range(20):
+            app._schedule_media_cull()
+            await pilot.pause(0.02)
+
+        # Within ~300ms of the first call, the max-wait timer fires and
+        # _recompute_media_wanted runs (clearing the timer handles).
+        await pilot.pause(0.35)
+        assert app._media_cull_timer is None
+        assert app._media_cull_max_timer is None
+
+
+# -- review rework tests (FIX 2 rework) ---------------------------------------
+
+
+def _content_top(app: MessengerApp) -> int:
+    """Content position at the viewport top, independent of prepends.
+
+    Same measure as the g.py script: message_id * 2 (2 rows per message)
+    minus the widget's row within the viewport.
+    """
+    view = app.query_one("#conversation", ConversationView)
+    y = view.scroll_offset.y
+    for _k, w in app._message_widgets.items():
+        r = app._view_region(w)
+        if r.height and r.bottom > y:
+            return int(w.message.id) * 2 - (r.y - y)
+    return 0
+
+
+@pytest.mark.asyncio
+async def test_spin_with_inserts_keeps_steps_small() -> None:
+    """During a spin with history inserts, content steps stay <= 4 rows.
+
+    Same measure as g.py: track the content position at the viewport top
+    after each wheel event.  Insertions must be compensated by the history
+    hold + scroll_target_y shift, not cause jumps.  Uses numeric message
+    ids so the content position is independent of prepends.
+    """
+
+    class SpinBackend(HistoryFakeBackend):
+        """Backend with numeric ids and g.py-style history prepending."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.lo = 5000 - 60
+            self.message_data["alpha"] = [
+                Message("Alice", f"msg {i}", id=str(i))
+                for i in range(self.lo, 5000)
+            ]
+
+        async def load_history(self, thread_id: str) -> HistoryResult:
+            self.history_calls.append(thread_id)
+            await asyncio.sleep(0.1)
+            self.lo -= 20
+            self.message_data[thread_id] = [
+                Message("Alice", f"msg {i}", id=str(i))
+                for i in range(self.lo, self.lo + 20)
+            ] + self.message_data.get(thread_id, [])
+            return HistoryResult(status="loaded", added=20)
+
+    backend = SpinBackend()
+    app = make_app(backend)
+
+    async with app.run_test(size=(125, 45)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+
+        positions = [_content_top(app)]
+        for _ in range(70):
+            wheel(app)
+            await pilot.pause(0.02)
+            positions.append(_content_top(app))
+        await settle(pilot, count=10)
+
+        steps = [b - a for a, b in zip(positions, positions[1:])]
+        # Steps are negative (scrolling up).  Max upward step per event
+        # must be small (<= 4 rows); insertions must not cause jumps.
+        max_up = max(-s for s in steps)
+        assert max_up <= 4, f"content jumped: max step {max_up}, steps={steps}"
+        # Total movement should be close to events * 2 (some events may be
+        # absorbed while waiting at the true top for a load).
+        total = positions[0] - positions[-1]
+        assert total >= 70 * 2 - 40, f"too little movement: {total}"
+
+
+@pytest.mark.asyncio
+async def test_slow_scroll_from_bottom_moves() -> None:
+    """Slow wheel-up from the bottom of a long chat moves the view.
+
+    Regression: the old 2-row at-bottom tolerance matched one wheel notch
+    and snapped the view back to the end via _scroll_to_end.
+    """
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=str(i)) for i in range(800)
+    ]
+    app = make_app(backend)
+
+    async with app.run_test(size=(125, 45)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        # View is anchored at the bottom after opening.
+        assert view.is_pinned
+        start_y = view.scroll_y
+
+        # Slow scroll up: 8 events, 0.4s apart (well past any animation).
+        for _ in range(8):
+            wheel(app)
+            await pilot.pause(0.4)
+        await settle(pilot, count=5)
+
+        # Each wheel notch is 2 rows; 8 events should move ~16 rows.
+        moved = start_y - view.scroll_y
+        assert moved >= 12, f"snapped back: only moved {moved} rows"
+
+
+@pytest.mark.asyncio
+async def test_photo_shrink_and_slow_opening_do_not_load() -> None:
+    """Photo shrink/clamp and slow chat opening must not trigger loads.
+
+    Under the positive-intent system, programmatic scrolls (layout
+    clamping, photo resize, chat opening) don't mark user intent, so they
+    can't trigger history loads even when they move scroll_y upward.
+    """
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(100)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=2)]
+    app = make_app(backend)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        # Slow opening: the backend takes time, layout settles gradually.
+        await pilot.press("enter")
+        await settle(pilot, count=20)
+        # No user input yet; programmatic scrolls during opening must not load.
+        assert backend.history_calls == []
+
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        # Programmatic scroll_to (no user intent marked) near the top.
+        view.scroll_to(y=5, animate=False)
+        await settle(pilot, count=5)
+        # Direct scroll_to without intent must NOT load.
+        assert backend.history_calls == []
+
+        # Simulate a photo shrink: change virtual size via resize.
+        await pilot.resize_terminal(90, 25)
+        await settle(pilot, count=5)
+        assert backend.history_calls == []
+
+
+@pytest.mark.asyncio
+async def test_animation_during_insertion_frame_by_frame() -> None:
+    """scroll_target_y is shifted by the inserted height during insertion.
+
+    When messages are prepended while a scroll animation is running (or
+    when scroll_target_y differs from scroll_y), the virtual-size change
+    handler must shift scroll_target_y by the same delta as scroll_y.
+    Otherwise the next wheel event computes its position from the stale
+    target and yanks the view back.
+    """
+    backend = HistoryFakeBackend()
+    backend.message_data["alpha"] = [
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(200)
+    ]
+    backend.history_results["alpha"] = [HistoryResult(status="loaded", added=10)]
+    backend.history_messages["alpha"] = [[
+        Message("Old", f"older {i}", id=f"old{i}") for i in range(10)
+    ]]
+    app = make_app(backend)
+
+    async with app.run_test(size=(125, 45)) as pilot:
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot, count=5)
+        view = app.query_one("#conversation", ConversationView)
+        view.focus()
+        view.release_anchor()
+        view.scroll_to(y=100, animate=False)
+        await settle(pilot)
+
+        # Capture scroll_y and scroll_target_y before the load.
+        y_before = view.scroll_y
+        target_before = view.scroll_target_y
+
+        # Trigger a load via wheel (marks intent, near-top check).
+        # First scroll near the top so the load triggers.
+        view.scroll_to(y=10, animate=False)
+        await settle(pilot)
+        y_near_top = view.scroll_y
+        target_near_top = view.scroll_target_y
+
+        wheel(app)
+        await wait_until(pilot, lambda: len(backend.history_calls) == 1)
+        await settle(pilot, count=10)
+
+        # After the insertion, scroll_target_y must have been shifted by
+        # the same delta as scroll_y (the inserted height).  The key
+        # invariant: scroll_target_y - scroll_y stays consistent across
+        # the insertion (both shifted by the same amount).
+        y_after = view.scroll_y
+        target_after = view.scroll_target_y
+
+        # The inserted height is 10 messages * 2 rows = 20 rows (approx).
+        # Both scroll_y and scroll_target_y should have increased by
+        # roughly the same amount.
+        delta_y = y_after - y_near_top
+        delta_target = target_after - target_near_top
+        assert abs(delta_y - delta_target) <= 4, (
+            f"scroll_target_y not shifted with scroll_y: "
+            f"delta_y={delta_y}, delta_target={delta_target}"
+        )
