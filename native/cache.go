@@ -2123,11 +2123,12 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 	for _, msg := range ordered {
 		fromMe := msg.fromMe || (c.selfID != 0 && msg.senderID == c.selfID)
 		base := message{
-			Sender: c.senderNameInThreadLocked(id, msg.senderID, fromMe),
-			Text:   msg.text,
-			ID:     msg.id,
-			FromMe: fromMe,
-			Unsent: msg.unsent,
+			Sender:      c.senderNameInThreadLocked(id, msg.senderID, fromMe),
+			Text:        msg.text,
+			ID:          msg.id,
+			FromMe:      fromMe,
+			Unsent:      msg.unsent,
+			TimestampMs: msg.timestamp,
 		}
 		if msg.unsent {
 			base.Text = unsentMessageText

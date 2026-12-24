@@ -83,6 +83,7 @@ type message struct {
 	ReplyTo        *messageReplyTo    `json:"reply_to,omitempty"`
 	Reactions      *[]messageReaction `json:"reactions,omitempty"`
 	Unsent         bool               `json:"unsent,omitempty"`
+	TimestampMs    int64              `json:"timestamp_ms,omitempty"`
 }
 
 func errorResponse(format string, args ...any) response {

@@ -14,7 +14,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.geometry import Offset, Size
+from textual.geometry import Offset, Region, Size
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, Label, ListItem, ListView, Static
@@ -24,6 +24,16 @@ from PIL import Image as PILImage
 
 from .actions import ConfirmUnsendDialog, EmojiPicker, PinDialog, TransferDialog
 from .inline_video import InlineVideoController, InlineVideoWidget
+from .media_group import (
+    TILE_DEFAULT_WIDTH,
+    TILE_HEIGHT,
+    TILE_PADDING,
+    MediaGroup,
+    TileSpec,
+    _is_generated_caption,
+    compute_media_groups,
+    group_counter_text,
+)
 from .media import (
     MAX_AUTO_DOWNLOAD_BYTES,
     MAX_DECODED_IMAGE_BYTES,
@@ -151,22 +161,8 @@ def _display_emoji(emoji: str) -> str:
     return emoji
 
 
-# Generated attachment caption prefixes sent by the backend when there is no
-# real caption. These are hidden for image/video messages.
-_GENERATED_CAPTION_PREFIXES = (
-    "Shared a file:",
-    "Shared an image:",
-    "Shared an attachment",
-    "Shared a video:",
-    "Shared a photo:",
-)
-
-
-def _is_generated_caption(text: str, kind: str) -> bool:
-    """True when the text is a backend-generated caption for image/video."""
-    if kind not in {"image", "video"}:
-        return False
-    return any(text.startswith(p) for p in _GENERATED_CAPTION_PREFIXES)
+# Generated attachment caption prefixes live in media_group (shared with the
+# grouping logic); _is_generated_caption is re-exported here for callers.
 
 
 def _kind_label(kind: str, detected: str = "") -> str:
@@ -218,6 +214,7 @@ class MessageWidget(Vertical):
         media_image: object | None = None,
         media_kind: str = "",
         media_cell_size: tuple[int, int] | None = None,
+        tile_mode: bool = False,
     ) -> None:
         super().__init__(classes="message-widget")
         self.message = message
@@ -231,15 +228,23 @@ class MessageWidget(Vertical):
         self._media_image = media_image
         self._media_kind = media_kind
         self._media_cell_size = media_cell_size
+        self._tile_mode = tile_mode
         self._image_widget: ImageWidget | None = None
         self._inline_widget: InlineVideoWidget | None = None
         self._hint_widget: Static | None = None
         self._media_placeholder: Static | None = None
-        self.set_class(selected, "-selected")
+        if tile_mode:
+            self.add_class("-tile")
+            self.set_class(selected, "-tile-selected")
+        else:
+            self.set_class(selected, "-selected")
         if album_size > 1:
             self.set_class(True, "-album")
 
     def compose(self) -> ComposeResult:
+        if self._tile_mode:
+            yield from self._compose_tile()
+            return
         message = self.message
         self._hint_widget = None
         self._image_widget = None
@@ -312,6 +317,73 @@ class MessageWidget(Vertical):
                 reaction_line.append(label, style="#5eead4" if reaction.mine else "#d7e6e8")
             yield Static(reaction_line, classes="reactions", markup=False)
 
+    def _compose_tile(self) -> ComposeResult:
+        """Tile mode: media box, optional play hint and reactions under it.
+
+        No sender line (the group shows one), no album indicator (the group
+        shows one counter line).  The media box always has an explicit size
+        supplied by the group; a missing picture shows its loading/failed
+        text wrapped inside the box.
+        """
+        message = self.message
+        self._hint_widget = None
+        self._image_widget = None
+        self._media_placeholder = None
+        box = self._media_cell_size or (TILE_DEFAULT_WIDTH, TILE_HEIGHT)
+        if self._inline_widget is not None:
+            yield self._inline_widget
+        elif self._media_image is not None:
+            self._image_widget = ImageWidget(self._media_image, classes="message-media")
+            self._image_widget.styles.width = box[0]
+            self._image_widget.styles.height = box[1]
+            yield self._image_widget
+        else:
+            text = self._media_text if self._media_kind == "image" else ""
+            placeholder = Static(
+                Text(text or "", style="#86aeb2"),
+                classes="message-media media-cull-placeholder",
+                markup=False,
+            )
+            placeholder.styles.width = box[0]
+            placeholder.styles.height = box[1]
+            self._media_placeholder = placeholder
+            yield placeholder
+        if self._media_kind in {"gif", "video"} and self._media_text:
+            self._hint_widget = Static(
+                Text(self._media_text, style="#86aeb2"),
+                classes="media-hint",
+                markup=False,
+            )
+            self._hint_widget.styles.width = box[0]
+            self._hint_widget.styles.height = 1
+            yield self._hint_widget
+        if message.reactions and not message.unsent:
+            reactions = Static(
+                self._reactions_text(message), classes="reactions", markup=False
+            )
+            reactions.styles.width = box[0]
+            reactions.styles.height = 1
+            yield reactions
+
+    @staticmethod
+    def _reactions_text(message: Message) -> Text:
+        reaction_line = Text("Reactions: ", style="#86aeb2")
+        for position, reaction in enumerate(message.reactions):
+            if position:
+                reaction_line.append("  ")
+            label = f"{_display_emoji(reaction.emoji)} {reaction.count}"
+            if reaction.mine:
+                label += " (you)"
+            reaction_line.append(label, style="#5eead4" if reaction.mine else "#d7e6e8")
+        return reaction_line
+
+    def _apply_selected_class(self, selected: bool) -> None:
+        """Toggle the selection class; tiles use an outline, not a background."""
+        if self._tile_mode:
+            self.set_class(selected, "-tile-selected")
+        else:
+            self.set_class(selected, "-selected")
+
     def update(
         self,
         message: Message,
@@ -342,7 +414,7 @@ class MessageWidget(Vertical):
         ):
             if selected != self._selected:
                 self._selected = selected
-                self.set_class(selected, "-selected")
+                self._apply_selected_class(selected)
             return False
 
         old_message = self.message
@@ -359,7 +431,7 @@ class MessageWidget(Vertical):
         self._media_image = media_image
         self._media_kind = media_kind
         self._media_cell_size = media_cell_size
-        self.set_class(selected, "-selected")
+        self._apply_selected_class(selected)
         self.set_class(album_size > 1, "-album")
 
         # If only text/reactions changed (same media), try in-place update.
@@ -390,6 +462,22 @@ class MessageWidget(Vertical):
 
     def _ensure_optional_rows(self, message: Message) -> None:
         """Add newly appearing rows while an inline player is mounted."""
+        if self._tile_mode:
+            # Tiles never show a reply quote or album indicator; the group
+            # owns those lines.  Reactions appear under the tile.
+            if (
+                message.reactions
+                and not message.unsent
+                and not any(child.has_class("reactions") for child in self.children)
+            ):
+                reactions = Static(
+                    self._reactions_text(message), classes="reactions", markup=False
+                )
+                box = self._media_cell_size or (TILE_DEFAULT_WIDTH, TILE_HEIGHT)
+                reactions.styles.width = box[0]
+                reactions.styles.height = 1
+                self.mount(reactions)
+            return
         if message.reply_to is not None and not any(
             child.has_class("reply-quote") for child in self.children
         ):
@@ -506,8 +594,21 @@ class MessageWidget(Vertical):
             self._hint_widget.display = True
             return
         hint = Static(Text(text, style="#86aeb2"), classes="media-hint", markup=False)
+        if self._tile_mode:
+            box = self._media_cell_size or (TILE_DEFAULT_WIDTH, TILE_HEIGHT)
+            hint.styles.width = box[0]
+            hint.styles.height = 1
         self._hint_widget = hint
-        self.mount(hint)
+        if self._tile_mode:
+            reactions = next(
+                (c for c in self.children if c.has_class("reactions")), None
+            )
+            if reactions is not None:
+                self.mount(hint, before=reactions)
+            else:
+                self.mount(hint)
+        else:
+            self.mount(hint)
 
     def show_inline_player(self, player: InlineVideoWidget, hint: str) -> None:
         """Replace only the poster child, retaining its exact cell box."""
@@ -556,7 +657,7 @@ class MessageWidget(Vertical):
         event.stop()
         handler = getattr(self.app, "_handle_message_click", None)
         if handler is not None:
-            handler(self.widget_key)
+            handler(self.widget_key, self._album_index)
 
 
 class ConversationView(VerticalScroll):
@@ -753,7 +854,8 @@ class AttachmentPicker(ModalScreen[str | None]):
 
 
 class PhotoViewer(ModalScreen[None]):
-    """A larger view of a single photo; Esc closes."""
+    """A larger view of a single photo; Esc closes, Left/Right step through
+    the photos of the same group when the app provides a step callback."""
 
     CSS = """
     PhotoViewer { align: center middle; background: #071418 90%; }
@@ -769,18 +871,36 @@ class PhotoViewer(ModalScreen[None]):
     BINDINGS = [
         Binding("escape", "close", "Close", show=False),
         Binding("q", "close", "Close", show=False),
+        Binding("left", "step_left", "Previous photo", show=False),
+        Binding("right", "step_right", "Next photo", show=False),
     ]
 
-    def __init__(self, image: PILImage.Image) -> None:
+    def __init__(
+        self,
+        image: PILImage.Image,
+        *,
+        position_text: str = "",
+        on_step: Callable[[int], Awaitable[tuple[PILImage.Image, str] | None]] | None = None,
+    ) -> None:
         super().__init__()
         self._image = image
+        self._position_text = position_text
+        self._on_step = on_step
+        self._stepping = False
         self._image_widget: ImageWidget | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="photo-container"):
             self._image_widget = ImageWidget(self._image, id="photo-full")
             yield self._image_widget
-            yield Static(Text("Esc closes", style="#86aeb2"), id="photo-hint", markup=False)
+            yield Static(
+                Text(self._hint_text(), style="#86aeb2"), id="photo-hint", markup=False
+            )
+
+    def _hint_text(self) -> str:
+        if self._position_text:
+            return f"{self._position_text} | Esc closes"
+        return "Esc closes"
 
     def on_mount(self) -> None:
         self._fit_photo()
@@ -798,10 +918,50 @@ class PhotoViewer(ModalScreen[None]):
             self.size.width * 0.7 * cell.width / width,
             self.size.height * 0.7 * cell.height / height,
         )
-        photo = self.query_one("#photo-full", ImageWidget)
+        photo = self._image_widget
+        if photo is None:
+            photo = self.query_one("#photo-full", ImageWidget)
         photo.styles.width = columns = max(1, round(width * scale / cell.width))
         photo.styles.height = max(1, round(height * scale / cell.height))
         self.query_one("#photo-hint").styles.width = max(columns, 10)
+
+    async def action_step_left(self) -> None:
+        await self._step(-1)
+
+    async def action_step_right(self) -> None:
+        await self._step(1)
+
+    async def _step(self, delta: int) -> None:
+        if self._on_step is None or self._stepping:
+            return
+        self._stepping = True
+        try:
+            result = await self._on_step(delta)
+        finally:
+            self._stepping = False
+        if result is None:
+            return
+        image, position_text = result
+        self._swap_image(image, position_text)
+
+    def _swap_image(self, image: PILImage.Image, position_text: str) -> None:
+        old = self._image_widget
+        # No id on the replacement: the original keeps "photo-full" and a
+        # duplicate id would be rejected while both are mounted.
+        new = ImageWidget(image)
+        self._image = image
+        self._position_text = position_text
+        self._image_widget = new
+        if old is not None:
+            self.mount(new, before=old)
+            _cleanup_image_widget(old)
+            old.remove()
+        else:
+            self.mount(new, before=0)
+        self._fit_photo()
+        self.query_one("#photo-hint", Static).update(
+            Text(self._hint_text(), style="#86aeb2")
+        )
 
     def _free_image(self) -> None:
         _cleanup_image_widget(self._image_widget)
@@ -886,6 +1046,25 @@ class MessengerApp(App[None]):
     MessageWidget .reactions { height: 1; color: #86aeb2; }
     MessageWidget .album-indicator { height: 1; color: #527a80; }
     MessageWidget.-album-active { border-left: tall #5eead4; }
+    MessageWidget.-tile {
+        width: auto; height: auto; padding: 1; margin: 0;
+        background: transparent;
+    }
+    MessageWidget.-tile .message-media {
+        margin-top: 0;
+    }
+    MessageWidget.-tile .media-cull-placeholder {
+        overflow: hidden; color: #86aeb2;
+    }
+    MessageWidget.-tile .media-hint {
+        height: 1; overflow: hidden; text-overflow: ellipsis;
+    }
+    MessageWidget.-tile .reactions {
+        height: 1; overflow: hidden; text-overflow: ellipsis;
+    }
+    MessageWidget.-tile-selected {
+        outline: heavy #5eead4; background: #123a3e;
+    }
     #reply-bar {
         display: none; height: auto; max-height: 2; margin: 1 1 0 1;
         padding: 0 1; background: #0b2227; color: #86aeb2; overflow-y: auto;
@@ -1001,6 +1180,7 @@ class MessengerApp(App[None]):
         self._refresh_timer: Timer | None = None
 
         self._message_widgets: dict[tuple[str, str, int], MessageWidget] = {}
+        self._media_groups: list[MediaGroup] = []
 
         self._media_ready: dict[str, Path] = {}
         self._media_images: dict[str, PILImage.Image] = {}
@@ -1475,7 +1655,10 @@ class MessengerApp(App[None]):
             self._media_cell_sizes.clear()
             for widget in self._message_widgets.values():
                 widget._media_cell_size = None
-                if widget._image_widget is not None:
+                if widget._image_widget is not None and not isinstance(
+                    widget.parent, MediaGroup
+                ):
+                    # Tiles are re-boxed by their group on the next apply.
                     widget._image_widget.styles.width = "auto"
                     widget._image_widget.styles.height = "auto"
         if width > 0:
@@ -1512,6 +1695,12 @@ class MessengerApp(App[None]):
         thread_id = self._selected_id
         if thread_id is None or self._rendered_thread_id != thread_id:
             return
+        parent = widget.parent
+        if isinstance(parent, MediaGroup):
+            # Tiles are laid out by their group; re-apply the whole group so
+            # box sizes stay consistent across its tiles.
+            self._reapply_group(parent)
+            return
         media_text, media_image, media_kind, cell_size = (
             self._media_display_for_widget(widget.message, widget.widget_key)
         )
@@ -1536,9 +1725,15 @@ class MessengerApp(App[None]):
             or self._rendered_thread_id != thread_id
         ):
             return
+        seen_groups: set[int] = set()
         for widget in list(self._message_widgets.values()):
             attachment_id = str(widget.message.attachment_id)
             if attachment_id and media_cache_key(thread_id, attachment_id) == cache_key:
+                parent = widget.parent
+                if isinstance(parent, MediaGroup):
+                    if id(parent) in seen_groups:
+                        continue
+                    seen_groups.add(id(parent))
                 self._update_media_widget(widget)
         self._schedule_media_cull()
 
@@ -1602,7 +1797,7 @@ class MessengerApp(App[None]):
             widget = self._message_widgets.get(widget_key)
             if widget is None:
                 continue
-            region = widget.virtual_region
+            region = self._view_region(widget)
             if region.height <= 0:
                 continue
             if region.y >= extended_bottom or region.bottom <= extended_top:
@@ -2390,8 +2585,10 @@ class MessengerApp(App[None]):
     def _select_latest_message(self) -> None:
         """when scrolled up, select the lowest visible message;
         otherwise select the newest."""
-        message_ids = self._selectable_message_ids()
-        if self._selected_id is None or not message_ids:
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        nav_units = self._nav_units(entries, units)
+        if self._selected_id is None or not nav_units:
             self._set_status(
                 "No messages with stable IDs are available to select.",
                 tone="busy", priority=1, force=True,
@@ -2408,39 +2605,45 @@ class MessengerApp(App[None]):
             scroll_y + view_height >= view.virtual_size.height - 2
         )
         if at_bottom:
-            target_id = message_ids[-1]
+            target_entry = nav_units[-1][0]
         else:
-            # Find the lowest visible message widget.
-            target_id = message_ids[-1]  # fallback
+            # Find the lowest visible unit.
+            target_entry = nav_units[-1][0]  # fallback
             best_y = -1
-            for mid in message_ids:
-                for (key_id, _aid, _occ), widget in self._message_widgets.items():
-                    if key_id != mid:
+            for unit in nav_units:
+                for entry_index in unit:
+                    widget = self._message_widgets.get(entries[entry_index][1])
+                    if widget is None:
                         continue
-                    widget_y = widget.virtual_region.y
+                    widget_y = self._view_region(widget).y
                     if scroll_y <= widget_y < scroll_y + view_height:
                         if widget_y > best_y:
                             best_y = widget_y
-                            target_id = mid
+                            target_entry = entry_index
                     break
         self._release_history_hold()
+        target = entries[target_entry]
         self._message_cursor_thread_id = self._selected_id
-        self._message_cursor_id = target_id
-        self._album_cursor[target_id] = 0
+        self._message_cursor_id = str(target[0].id)
+        self._album_cursor[str(target[0].id)] = target[2]
         view.focus()
         self._refresh_message_render(force=True)
-        self._scroll_to_message(target_id)
+        self._scroll_to_message(str(target[0].id))
         self._set_status(
             "Message selected. Up/Down move; r replies; e reacts; u unsends own; Esc keeps the draft.",
             priority=1, force=True,
         )
 
     def _scroll_to_message(self, message_id: str) -> None:
-        """Scroll the active album part (or first part) into view."""
-        self.query_one("#conversation", ConversationView).release_anchor()
-        active_idx = self._album_cursor.get(message_id, 0)
-        for (key_id, _aid, occ), widget in self._message_widgets.items():
-            if key_id == message_id and occ == active_idx:
+        """Scroll the selected tile (or first part) into view."""
+        view = self.query_one("#conversation", ConversationView)
+        view.release_anchor()
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        selected = self._selected_entry(entries, units)
+        if selected is not None:
+            widget = self._message_widgets.get(entries[selected[1]][1])
+            if widget is not None:
                 self.call_after_refresh(widget.scroll_visible, animate=False)
                 return
         # Fallback: first widget with this message id.
@@ -2450,47 +2653,69 @@ class MessengerApp(App[None]):
                 return
 
     def _move_message_selection(self, delta: int) -> None:
-        message_ids = self._selectable_message_ids()
-        current_id = self._message_cursor_id
-        if current_id not in message_ids:
+        """Move to the previous/next message or group, skipping other tiles.
+
+        Entering a group from above selects its first tile; from below its
+        last tile.
+        """
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        nav_units = self._nav_units(entries, units)
+        selected = self._selected_entry(entries, units)
+        if selected is None:
             return
-        current_index = message_ids.index(current_id)
-        new_index = current_index + delta
-        if new_index >= len(message_ids):
+        unit_index, entry_index = selected
+        # Find the nav index whose unit contains the selected entry.
+        current_nav = None
+        for nav_index, nav_unit in enumerate(nav_units):
+            if entry_index in nav_unit:
+                current_nav = nav_index
+                break
+        if current_nav is None:
+            return
+        new_nav = current_nav + delta
+        if new_nav >= len(nav_units):
             self._exit_message_selection()
             return
-        if new_index < 0:
+        if new_nav < 0:
             # Up at the oldest message triggers older-message loading.
             if self._key_history_throttle_ok():
                 self._trigger_history_load()
             return
+        target_unit = nav_units[new_nav]
+        # Moving down enters the target from above (first tile); moving up
+        # enters it from below (last tile).
+        target_entry = target_unit[0] if delta > 0 else target_unit[-1]
+        target = entries[target_entry]
         # Selecting a different message releases the history hold.
         self._release_history_hold()
-        self._message_cursor_id = message_ids[new_index]
-        # reset album cursor when moving to a different message.
-        self._album_cursor[self._message_cursor_id] = 0
+        self._message_cursor_id = str(target[0].id)
+        self._album_cursor[str(target[0].id)] = target[2]
         self._refresh_message_render(force=True)
         self._scroll_to_message(self._message_cursor_id)
 
     def _move_album_selection(self, delta: int) -> None:
-        """move between parts of the selected message's album."""
+        """Move between tiles of the selected group, stopping at the ends."""
         if self._message_cursor_id is None:
             return
-        mid = self._message_cursor_id
-        # Count parts of this message (album size).
-        parts = [m for m in self._current_messages if str(m.id) == mid]
-        if len(parts) <= 1:
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        selected = self._selected_entry(entries, units)
+        if selected is None:
             return
-        current = self._album_cursor.get(mid, 0)
-        new_idx = max(0, min(len(parts) - 1, current + delta))
-        if new_idx != current:
-            self._album_cursor[mid] = new_idx
-            self._refresh_message_render(force=True)
-            # Scroll the active part into view.
-            for (key_id, _aid, occ), widget in self._message_widgets.items():
-                if key_id == mid and occ == new_idx:
-                    self.call_after_refresh(widget.scroll_visible, animate=False)
-                    break
+        unit_index, entry_index = selected
+        unit = units[unit_index]
+        if len(unit) < 2:
+            return
+        position = unit.index(entry_index)
+        new_position = position + delta
+        if new_position < 0 or new_position >= len(unit):
+            return
+        target = entries[unit[new_position]]
+        self._message_cursor_id = str(target[0].id)
+        self._album_cursor[str(target[0].id)] = target[2]
+        self._refresh_message_render(force=True)
+        self._scroll_to_message(self._message_cursor_id)
 
     def _exit_message_selection(self) -> None:
         thread_id = self._selected_id
@@ -2500,9 +2725,11 @@ class MessengerApp(App[None]):
             self.query_one("#composer", Input).focus()
         self._set_status("Composer focused; draft preserved.", priority=1, force=True)
 
-    def _handle_message_click(self, widget_key: tuple[str, str, int]) -> None:
-        """clicking a message selects it; clicking an album part
-        also sets the active album index."""
+    def _handle_message_click(
+        self, widget_key: tuple[str, str, int], album_index: int | None = None
+    ) -> None:
+        """clicking a message selects it; clicking a tile also selects
+        that tile (its own message id for separate-message groups)."""
         if self._shutting_down or self._modal_depth:
             return
         if self._selected_id is None:
@@ -2515,7 +2742,9 @@ class MessengerApp(App[None]):
         self._message_cursor_thread_id = self._selected_id
         self._message_cursor_id = message_id
         # Set the active album part to the clicked one.
-        self._album_cursor[message_id] = occurrence
+        self._album_cursor[message_id] = (
+            album_index if album_index is not None else occurrence
+        )
         self.query_one("#conversation", ConversationView).focus()
         self._refresh_message_render(force=True)
 
@@ -2600,8 +2829,8 @@ class MessengerApp(App[None]):
             await self._open_selected_media()
 
     async def _open_selected_media(self) -> None:
-        """'o' opens the active album part (or first); uses the
-        safely decoded PIL image for photos."""
+        """'o' opens the selected tile (or message); photos open the popup,
+        videos play inline.  The popup steps through the group's photos."""
         captured = self._action_message("open")
         if captured is None:
             return
@@ -2618,11 +2847,21 @@ class MessengerApp(App[None]):
             self._set_status("Press F5 to save this file.", priority=1, force=True)
             return
 
-        # find the active album part's message.
-        active_idx = self._album_cursor.get(message_id, 0)
-        album_parts = [m for m in self._current_messages if str(m.id) == message_id]
-        if album_parts and active_idx < len(album_parts):
-            message = album_parts[active_idx]
+        # Resolve the selected tile: for groups this is the tile's own
+        # message, so every action hits exactly that photo.
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        selected = self._selected_entry(entries, units)
+        unit = units[selected[0]] if selected is not None else None
+        if selected is not None:
+            message = entries[selected[1]][0]
+            message_id = str(message.id)
+        else:
+            # Fallback: the active album part of the cursor message.
+            active_idx = self._album_cursor.get(message_id, 0)
+            album_parts = [m for m in self._current_messages if str(m.id) == message_id]
+            if album_parts and active_idx < len(album_parts):
+                message = album_parts[active_idx]
 
         cache_key = self._cache_key_for(message)
         self._media_manual_wanted.add(cache_key)
@@ -2700,20 +2939,98 @@ class MessengerApp(App[None]):
             self._media_viewer_key = cache_key
             if selected_widget is not None:
                 self._media_viewer_widget = selected_widget.widget_key
+            position_text = ""
+            on_step = None
+            if selected is not None and unit is not None and len(unit) >= 2:
+                photos: list[tuple[int, Message, str]] = []
+                for i in unit:
+                    item = entries[i][0]
+                    if not item.attachment_id or item.unsent:
+                        continue
+                    item_kind = item.attachment_kind or "file"
+                    if item_kind != "image":
+                        continue
+                    item_key = media_cache_key(thread_id, str(item.attachment_id))
+                    if self._media_detected.get(item_key, item_kind) != "image":
+                        continue  # skip GIFs and videos
+                    photos.append((i, item, item_key))
+                photo_pos = next(
+                    (p for p, (i, _m, _k) in enumerate(photos) if i == selected[1]),
+                    None,
+                )
+                if photo_pos is not None and len(photos) > 1:
+                    position_text = f"{photo_pos + 1}/{len(photos)}"
+                    on_step = self._make_viewer_step(
+                        thread_id, entries, photos, photo_pos
+                    )
             await self._push_modal(
-                PhotoViewer(viewer_img),
+                PhotoViewer(viewer_img, position_text=position_text, on_step=on_step),
                 thread_id,
                 lambda _r: self._photo_viewer_closed(thread_id, message_id),
             )
         elif detected in {"gif", "video"} or kind == "video":
-            await self._play_video(thread_id, message_id, path, detected == "gif")
+            await self._play_video(
+                thread_id, message_id, path, detected == "gif", message=message
+            )
         else:
             self._set_status("Press F5 to save this attachment.", priority=1, force=True)
 
+    def _make_viewer_step(
+        self,
+        thread_id: str,
+        entries: list[tuple[Message, tuple[str, str, int], int, int]],
+        photos: list[tuple[int, Message, str]],
+        start_pos: int,
+    ) -> Callable[[int], Awaitable[tuple[PILImage.Image, str] | None]]:
+        """Closure stepping the photo popup through a group's photos."""
+        state = {"pos": start_pos}
+
+        async def step(delta: int) -> tuple[PILImage.Image, str] | None:
+            new_pos = state["pos"] + delta
+            if new_pos < 0 or new_pos >= len(photos):
+                return None
+            if self._shutting_down or self._selected_id != thread_id:
+                return None
+            entry_index, _message, cache_key = photos[new_pos]
+            path = self._media_ready.get(cache_key)
+            if path is None:
+                return None
+            try:
+                from .media import VIEWER_IMAGE_MAX_PX
+
+                image = await run_off_ui(
+                    load_display_image,
+                    path,
+                    VIEWER_IMAGE_MAX_PX[0],
+                    VIEWER_IMAGE_MAX_PX[1],
+                )
+            except MediaError:
+                return None
+            state["pos"] = new_pos
+            self._media_viewer_key = cache_key
+            self._media_viewer_widget = entries[entry_index][1]
+            self._media_manual_wanted.add(cache_key)
+            widget = self._message_widgets.get(entries[entry_index][1])
+            if widget is not None:
+                self._media_manual_widgets.add(widget.widget_key)
+            return image, f"{new_pos + 1}/{len(photos)}"
+
+        return step
+
     async def _photo_viewer_closed(self, thread_id: str, message_id: str) -> None:
+        viewed_key = self._media_viewer_widget
         self._media_viewer_key = None
         self._media_viewer_widget = None
         self._schedule_media_cull()
+        if viewed_key is not None:
+            # Closing leaves the last viewed tile selected.
+            widget = self._message_widgets.get(viewed_key)
+            if widget is not None and str(widget.message.id):
+                self._message_cursor_thread_id = thread_id
+                self._message_cursor_id = str(widget.message.id)
+                self._album_cursor[str(widget.message.id)] = widget._album_index
+                message_id = str(widget.message.id)
+                self._refresh_message_render(force=True)
         self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
 
     def _message_widget_for(self, message: Message) -> MessageWidget | None:
@@ -2862,12 +3179,14 @@ class MessengerApp(App[None]):
         loop: bool,
         *,
         start_position: float = 0.0,
+        message: Message | None = None,
     ) -> None:
         """Play inline when ffmpeg exists, otherwise use full-screen mpv."""
-        message = next(
-            (m for m in self._current_messages if str(m.id) == str(message_id)),
-            None,
-        )
+        if message is None:
+            message = next(
+                (m for m in self._current_messages if str(m.id) == str(message_id)),
+                None,
+            )
         if message is None:
             return
         cache_key = media_cache_key(thread_id, str(message.attachment_id))
@@ -2915,10 +3234,17 @@ class MessengerApp(App[None]):
         if captured is None:
             return
         thread_id, message_id, message = captured
-        active_idx = self._album_cursor.get(message_id, 0)
-        parts = [m for m in self._current_messages if str(m.id) == message_id]
-        if parts and active_idx < len(parts):
-            message = parts[active_idx]
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        selected = self._selected_entry(entries, units)
+        if selected is not None:
+            message = entries[selected[1]][0]
+            message_id = str(message.id)
+        else:
+            active_idx = self._album_cursor.get(message_id, 0)
+            parts = [m for m in self._current_messages if str(m.id) == message_id]
+            if parts and active_idx < len(parts):
+                message = parts[active_idx]
         kind = message.attachment_kind or "file"
         cache_key = self._cache_key_for(message)
         detected = self._media_detected.get(cache_key, kind)
@@ -3190,6 +3516,7 @@ class MessengerApp(App[None]):
         self._stop_inline()
         view = self.query_one("#conversation", ConversationView)
         self._message_widgets.clear()
+        self._media_groups.clear()
         view.remove_children()
         return view
 
@@ -3257,6 +3584,7 @@ class MessengerApp(App[None]):
             )
 
         entries = self._compute_widget_keys(messages)
+        units = compute_media_groups(entries)
         desired_keys = [key for _, key, _, _ in entries]
         player = self._inline_player
         if player is not None and (
@@ -3271,20 +3599,75 @@ class MessengerApp(App[None]):
 
         if not same_thread:
             self._message_widgets.clear()
+            self._media_groups.clear()
             view.remove_children()
             if not messages:
                 view.mount(Static(Text("No messages yet. Say hello.", style="#86aeb2")))
-            for msg, key, album_idx, album_size in entries:
-                widget = self._build_message_widget(msg, cursor_id, key, album_idx, album_size)
-                self._message_widgets[key] = widget
-                view.mount(widget)
-        else:
-            desired_set = set(desired_keys)
-            current_set = set(self._message_widgets.keys())
 
-            for key in current_set - desired_set:
-                widget = self._message_widgets.pop(key)
-                widget.remove()
+        desired_mode: dict[tuple[str, str, int], str] = {}
+        unit_of_key: dict[tuple[str, str, int], int] = {}
+        for unit_index, unit in enumerate(units):
+            mode = "tile" if len(unit) >= 2 else "single"
+            for entry_index in unit:
+                key = entries[entry_index][1]
+                desired_mode[key] = mode
+                unit_of_key[key] = unit_index
+        group_units = [ui for ui, unit in enumerate(units) if len(unit) >= 2]
+
+        matched: dict[int, MediaGroup] = {}
+        if same_thread:
+            used: set[int] = set()
+            for unit_index in group_units:
+                keys = {entries[i][1] for i in units[unit_index]}
+                best: MediaGroup | None = None
+                best_overlap = 0
+                for group in self._media_groups:
+                    if id(group) in used:
+                        continue
+                    overlap = len(keys & set(group.tile_keys))
+                    if overlap > best_overlap:
+                        best, best_overlap = group, overlap
+                if best is not None:
+                    matched[unit_index] = best
+                    used.add(id(best))
+            # Drop groups that no longer match any desired group.
+            for group in list(self._media_groups):
+                if id(group) in used:
+                    continue
+                for key in group.tile_keys:
+                    widget = self._message_widgets.pop(key, None)
+                    if widget is not None:
+                        widget.remove()
+                group.tile_keys = []
+                group.tiles.clear()
+                group.remove()
+            self._media_groups = [g for g in self._media_groups if id(g) in used]
+
+            # Remove stale widgets and widgets in the wrong mode or parent.
+            for key, widget in list(self._message_widgets.items()):
+                mode = desired_mode.get(key)
+                if mode is None:
+                    self._message_widgets.pop(key, None)
+                    widget.remove()
+                    continue
+                parent_group = (
+                    widget.parent if isinstance(widget.parent, MediaGroup) else None
+                )
+                if mode == "single" and parent_group is not None:
+                    self._message_widgets.pop(key, None)
+                    if key in parent_group.tile_keys:
+                        parent_group.tile_keys.remove(key)
+                    parent_group.tiles.pop(key, None)
+                    widget.remove()
+                elif mode == "tile":
+                    group = matched.get(unit_of_key[key])
+                    if parent_group is not group:
+                        self._message_widgets.pop(key, None)
+                        if parent_group is not None:
+                            if key in parent_group.tile_keys:
+                                parent_group.tile_keys.remove(key)
+                            parent_group.tiles.pop(key, None)
+                        widget.remove()
 
             # Remove any non-message placeholder (e.g. "No messages yet.
             # Say hello.") now that real messages exist in this thread.
@@ -3293,33 +3676,28 @@ class MessengerApp(App[None]):
                     if isinstance(child, Static) and not isinstance(child, MessageWidget):
                         child.remove()
 
-            previous_widget: MessageWidget | None = None
-            for msg, key, album_idx, album_size in entries:
-                media_text, media_image, media_kind, cell_size = (
-                    self._media_display_for_widget(msg, key)
-                )
-                selected = bool(msg.id) and str(msg.id) == cursor_id
-                active_idx = self._album_cursor.get(str(msg.id), 0)
-                is_active = selected and album_idx == active_idx
-                existing = self._message_widgets.get(key)
-                if existing is not None:
-                    existing.update(
-                        msg, selected=selected,
-                        album_index=album_idx, album_size=album_size,
-                        media_text=media_text, media_image=media_image,
-                        media_kind=media_kind, media_cell_size=cell_size,
-                    )
-                    existing.set_album_active(is_active)
-                    previous_widget = existing
+        previous_top: Widget | None = None
+        pending_groups: list[tuple[MediaGroup, list[int]]] = []
+        for unit_index, unit in enumerate(units):
+            if len(unit) >= 2:
+                group = matched.get(unit_index)
+                if group is None:
+                    group = MediaGroup()
+                    self._media_groups.append(group)
+                top: Widget = group
+                pending_groups.append((group, unit))
+            else:
+                top = self._update_single(entries, unit[0], cursor_id)
+            if top.parent is not view:
+                if previous_top is not None and previous_top.parent is view:
+                    view.mount(top, after=previous_top)
                 else:
-                    widget = self._build_message_widget(msg, cursor_id, key, album_idx, album_size)
-                    widget.set_album_active(is_active)
-                    self._message_widgets[key] = widget
-                    if previous_widget is not None:
-                        view.mount(widget, after=previous_widget)
-                    else:
-                        view.mount(widget, before=0)
-                    previous_widget = widget
+                    view.mount(top, before=0)
+            previous_top = top
+        # Fill groups only after they are mounted: mounting first makes
+        # is_attached true synchronously, so applies never run stale.
+        for group, unit in pending_groups:
+            self._apply_group(group, thread_id, entries, unit, cursor_id, view)
 
         self._current_messages = list(messages)
         self._rendered_thread_id = thread_id
@@ -3342,6 +3720,122 @@ class MessengerApp(App[None]):
         else:
             self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
         self.call_after_refresh(self._schedule_media_cull)
+
+    def _update_single(
+        self,
+        entries: list[tuple[Message, tuple[str, str, int], int, int]],
+        entry_index: int,
+        cursor_id: str | None,
+    ) -> MessageWidget:
+        """Update or create the standalone widget for one entry."""
+        msg, key, album_idx, album_size = entries[entry_index]
+        media_text, media_image, media_kind, cell_size = (
+            self._media_display_for_widget(msg, key)
+        )
+        selected = bool(msg.id) and str(msg.id) == cursor_id
+        active_idx = self._album_cursor.get(str(msg.id), 0)
+        is_active = selected and album_idx == active_idx
+        existing = self._message_widgets.get(key)
+        if existing is not None and not isinstance(existing.parent, MediaGroup):
+            existing.update(
+                msg, selected=selected,
+                album_index=album_idx, album_size=album_size,
+                media_text=media_text, media_image=media_image,
+                media_kind=media_kind, media_cell_size=cell_size,
+            )
+            existing.set_album_active(is_active)
+            return existing
+        widget = self._build_message_widget(msg, cursor_id, key, album_idx, album_size)
+        widget.set_album_active(is_active)
+        self._message_widgets[key] = widget
+        return widget
+
+    def _make_tile(self, spec: TileSpec) -> MessageWidget:
+        return MessageWidget(
+            spec.message,
+            widget_key=spec.key,
+            selected=spec.selected,
+            album_index=spec.album_index,
+            album_size=spec.album_size,
+            media_text=spec.media_text,
+            media_image=spec.media_image,
+            media_kind=spec.media_kind,
+            media_cell_size=spec.box,
+            tile_mode=True,
+        )
+
+    def _apply_group(
+        self,
+        group: MediaGroup,
+        thread_id: str,
+        entries: list[tuple[Message, tuple[str, str, int], int, int]],
+        unit: list[int],
+        cursor_id: str | None,
+        view: ConversationView,
+    ) -> None:
+        """Recompute one group's tiles and apply them in place."""
+        available = max(
+            1, (view.content_region.width or view.size.width or self._width or 60) - 2
+        )
+        album_index = self._album_cursor.get(cursor_id, 0) if cursor_id else 0
+        specs: list[TileSpec] = []
+        for entry_index in unit:
+            msg, key, aidx, asize = entries[entry_index]
+            media_text, media_image, media_kind, remembered = (
+                self._media_display_for_widget(msg, key)
+            )
+            selected = (
+                bool(msg.id) and str(msg.id) == cursor_id and aidx == album_index
+            )
+            box = self._tile_box_size(media_image, remembered, available)
+            specs.append(
+                TileSpec(
+                    key=key,
+                    message=msg,
+                    album_index=aidx,
+                    album_size=asize,
+                    selected=selected,
+                    media_text=media_text,
+                    media_image=media_image,
+                    media_kind=media_kind,
+                    box=box,
+                )
+            )
+        first = entries[unit[0]][0]
+        quote = None
+        if first.reply_to is not None:
+            quote = f"Reply to {first.reply_to.sender}: {first.reply_to.text}"
+        group.apply(
+            specs,
+            header=self._group_header_text(first),
+            quote=quote,
+            counter=group_counter_text(specs),
+            widgets=self._message_widgets,
+            make_tile=self._make_tile,
+        )
+
+    def _reapply_group(self, group: MediaGroup) -> None:
+        """Re-apply a group after its media state changed (load, cull, resize)."""
+        thread_id = self._selected_id
+        if thread_id is None or self._rendered_thread_id != thread_id:
+            return
+        entries = self._compute_widget_keys(self._current_messages)
+        units = compute_media_groups(entries)
+        keys = set(group.tile_keys)
+        if not keys:
+            return
+        cursor_id = (
+            self._message_cursor_id
+            if self._message_cursor_thread_id == thread_id
+            else None
+        )
+        view = self.query_one("#conversation", ConversationView)
+        for unit in units:
+            if len(unit) < 2:
+                continue
+            if keys & {entries[i][1] for i in unit}:
+                self._apply_group(group, thread_id, entries, unit, cursor_id, view)
+                return
 
     def _build_message_widget(
         self,
@@ -3394,6 +3888,109 @@ class MessengerApp(App[None]):
             album_size = id_counts[mid]
             widget_key = (mid, aid, occ)
             result.append((m, widget_key, idx, album_size))
+        return result
+
+    # -- media group helpers ------------------------------------------------
+
+    def _view_region(self, widget) -> Region:
+        """Widget region in the conversation view's scroll content coordinates.
+
+        ``virtual_region`` is relative to the immediate parent; tiles live
+        inside a MediaGroup, so accumulate offsets up to the scroll view.
+        """
+        region = widget.virtual_region
+        node = widget.parent
+        while node is not None and not isinstance(node, ConversationView):
+            region = region.translate(node.virtual_region.offset)
+            node = node.parent
+        return region
+
+    def _tile_box_size(
+        self,
+        media_image: object | None,
+        remembered: tuple[int, int] | None,
+        available: int,
+    ) -> tuple[int, int]:
+        """Media box (columns, rows) for one tile.
+
+        Loaded pictures keep their aspect ratio at TILE_HEIGHT rows, capped
+        at the available width and never upscaled beyond real pixels.
+        Unloaded or culled items keep their remembered box, defaulting to
+        TILE_DEFAULT_WIDTH x TILE_HEIGHT.
+        """
+        max_width = max(1, available - 2 * TILE_PADDING)
+        if media_image is not None:
+            from textual_image._terminal import get_cell_size
+
+            cell = get_cell_size()
+            pw, ph = media_image.size
+            if pw <= 0 or ph <= 0:
+                return min(TILE_DEFAULT_WIDTH, max_width), TILE_HEIGHT
+            width = TILE_HEIGHT * cell.height * pw / ph / cell.width
+            height = float(TILE_HEIGHT)
+            scale = min(
+                1.0,
+                pw / max(1.0, width * cell.width),
+                ph / max(1.0, height * cell.height),
+            )
+            box_w = max(1, round(width * scale))
+            box_h = max(1, round(height * scale))
+            if box_w > max_width:
+                box_w = max_width
+                box_h = max(1, round(box_w * cell.width * ph / pw / cell.height))
+            return box_w, box_h
+        if remembered is not None:
+            rw, rh = remembered
+            return max(1, min(rw, max_width)), max(1, rh)
+        return min(TILE_DEFAULT_WIDTH, max_width), TILE_HEIGHT
+
+    def _group_header_text(self, message: Message) -> Text:
+        """One sender line for a group, with any real caption text once."""
+        line = Text()
+        sender = str(message.sender)
+        line.append(sender, style="bold #5eead4" if sender == "You" else "bold #f0abfc")
+        text = str(message.text)
+        kind = message.attachment_kind or "file"
+        if message.attachment_id and _is_generated_caption(text, kind):
+            text = ""
+        if text:
+            line.append("  ")
+            line.append(text)
+        return line
+
+    def _selected_entry(
+        self,
+        entries: list[tuple[Message, tuple[str, str, int], int, int]],
+        units: list[list[int]],
+    ) -> tuple[int, int] | None:
+        """(unit index, entry index) of the selected tile, if any."""
+        cursor = self._message_cursor_id
+        if cursor is None or self._message_cursor_thread_id != self._selected_id:
+            return None
+        album_index = self._album_cursor.get(cursor, 0)
+        fallback: tuple[int, int] | None = None
+        for unit_index, unit in enumerate(units):
+            for entry_index in unit:
+                message = entries[entry_index][0]
+                if str(message.id) != cursor:
+                    continue
+                if fallback is None:
+                    fallback = (unit_index, entry_index)
+                if entries[entry_index][2] == album_index:
+                    return unit_index, entry_index
+        return fallback
+
+    def _nav_units(
+        self,
+        entries: list[tuple[Message, tuple[str, str, int], int, int]],
+        units: list[list[int]],
+    ) -> list[list[int]]:
+        """Units that can take the selection (they contain a message id)."""
+        result = []
+        for unit in units:
+            selectable = [i for i in unit if str(entries[i][0].id)]
+            if selectable:
+                result.append(selectable)
         return result
 
     def _scroll_to_end(self, thread_id: str) -> None:
@@ -3718,7 +4315,7 @@ class MessengerApp(App[None]):
         best_y = 0
         best_offset = 0
         for key, widget in self._message_widgets.items():
-            region = widget.virtual_region
+            region = self._view_region(widget)
             if region.y + region.height <= scroll_y:
                 continue
             if best_key is None or region.y < best_y:
@@ -3749,7 +4346,7 @@ class MessengerApp(App[None]):
             # The held widget is gone; drop the hold rather than guess.
             self._history_hold.pop(thread_id, None)
             return
-        target_y = max(0, widget.virtual_region.y - row_offset)
+        target_y = max(0, self._view_region(widget).y - row_offset)
         current_y = view.scroll_offset.y
         if current_y != target_y:
             self._history_scroll_adjustment = True
@@ -4511,6 +5108,24 @@ class MessengerApp(App[None]):
                 tone="busy", priority=1, force=True,
             )
             return
+        # With a message selected, F5 saves exactly that message's (or
+        # tile's) attachment instead of opening the picker.
+        selected_message = self._message_for_cursor()
+        if (
+            selected_message is not None
+            and selected_message.attachment_id
+            and not selected_message.unsent
+        ):
+            entries = self._compute_widget_keys(self._current_messages)
+            units = compute_media_groups(entries)
+            selected = self._selected_entry(entries, units)
+            if selected is not None:
+                selected_message = entries[selected[1]][0]
+            if selected_message.attachment_id and not selected_message.unsent:
+                await self._open_save_destination(
+                    thread_id, str(selected_message.attachment_id)
+                )
+                return
         attachments = [m for m in self._current_messages if m.attachment_id]
         if not attachments:
             self._set_status("No attachments in the current messages.", priority=1, force=True)

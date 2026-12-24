@@ -31,8 +31,8 @@ func TestCacheIngestDeduplicatesOrdersAndUsesNames(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("got %d messages after duplicate ingest, want 2", len(messages))
 	}
-	if messages[0] != (message{Sender: "You", Text: "first", ID: "a", FromMe: true}) ||
-		messages[1] != (message{Sender: "Alice Example", Text: "second", ID: "b"}) {
+	if messages[0] != (message{Sender: "You", Text: "first", ID: "a", FromMe: true, TimestampMs: 10}) ||
+		messages[1] != (message{Sender: "Alice Example", Text: "second", ID: "b", TimestampMs: 20}) {
 		t.Fatalf("unexpected ordered messages: %#v", messages)
 	}
 	conversations := cache.conversations()
@@ -98,7 +98,7 @@ func TestCacheRoutesHybridEncryptedThreadAndDeduplicatesLocalEcho(t *testing.T) 
 	if len(messages) != 2 {
 		t.Fatalf("local echo was not deduplicated: %#v", messages)
 	}
-	if messages[1] != (message{Sender: "You", Text: "hello", ID: "real-id", FromMe: true}) {
+	if messages[1] != (message{Sender: "You", Text: "hello", ID: "real-id", FromMe: true, TimestampMs: 1001}) {
 		t.Fatalf("unexpected outgoing echo: %#v", messages[1])
 	}
 	cache.mu.RLock()
@@ -176,10 +176,10 @@ func TestCacheRegularAttachmentsPreserveMediaNamesAndLookupScope(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("got %d media entries, want 2: %#v", len(messages), messages)
 	}
-	if messages[0] != (message{Sender: "Alice", Text: "Shared an image: photo.png", AttachmentID: "att-image", AttachmentKind: "image", ID: "media"}) {
+	if messages[0] != (message{Sender: "Alice", Text: "Shared an image: photo.png", AttachmentID: "att-image", AttachmentKind: "image", ID: "media", TimestampMs: 10}) {
 		t.Fatalf("unexpected image entry: %#v", messages[0])
 	}
-	if messages[1] != (message{Sender: "Alice", Text: "Shared a file: notes.txt", AttachmentID: "att-file", AttachmentKind: "file", ID: "media"}) {
+	if messages[1] != (message{Sender: "Alice", Text: "Shared a file: notes.txt", AttachmentID: "att-file", AttachmentKind: "file", ID: "media", TimestampMs: 10}) {
 		t.Fatalf("unexpected file entry: %#v", messages[1])
 	}
 	attachment, ok := cache.regularAttachment(2, "att-image")
@@ -296,7 +296,7 @@ func TestCacheLinkAndRealEventCreateMissingEncryptedThreads(t *testing.T) {
 		t.Fatalf("unexpected event-only thread: %#v, %t, activity %d", eventThread, ok, eventActivity)
 	}
 	messages := cache.messages(77)
-	if len(messages) != 1 || messages[0] != (message{Sender: "Alice", Text: "hello", ID: "event-id"}) {
+	if len(messages) != 1 || messages[0] != (message{Sender: "Alice", Text: "hello", ID: "event-id", TimestampMs: 200}) {
 		t.Fatalf("event-only message missing: %#v", messages)
 	}
 	conversations := cache.conversations()

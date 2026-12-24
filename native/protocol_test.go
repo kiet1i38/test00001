@@ -218,3 +218,45 @@ func TestAttachDownloadRPCDelegateToPeer(t *testing.T) {
 		t.Fatalf("unexpected download calls: %#v", encrypted.downloadCalls)
 	}
 }
+
+func TestServeMessagesIncludeTimestampMs(t *testing.T) {
+	a := newRouterTestApp(t, &table.LSTable{
+		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: 2, Name: "Alice"}},
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey: 2, ThreadType: table.ONE_TO_ONE,
+		}},
+		LSInsertMessage: []*table.LSInsertMessage{
+			{ThreadKey: 2, MessageId: "m1", SenderId: 2, Text: "one", TimestampMs: 1700000000123},
+			{ThreadKey: 2, MessageId: "m2", SenderId: 2, Text: "two"},
+		},
+	})
+	a.lightspeed = &routerTestLightspeed{}
+	input := "{\"op\":\"messages\",\"id\":\"2\"}\n"
+	var output bytes.Buffer
+	if err := serve(context.Background(), a, strings.NewReader(input), &output); err != nil {
+		t.Fatalf("serve returned error: %v", err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &resp); err != nil {
+		t.Fatal(err)
+	}
+	items, ok := resp["messages"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("missing messages list: %s", output.String())
+	}
+	first := items[0].(map[string]any)
+	if got := first["timestamp_ms"]; got != float64(1700000000123) {
+		t.Fatalf("timestamp_ms = %v, want 1700000000123", got)
+	}
+	second := items[1].(map[string]any)
+	if got := second["timestamp_ms"]; got == nil {
+		t.Fatalf("ingested message lost its timestamp: %s", output.String())
+	}
+	encoded, err := json.Marshal(message{Sender: "Alice", Text: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "timestamp_ms") {
+		t.Fatalf("zero timestamp must be omitted, got %s", encoded)
+	}
+}

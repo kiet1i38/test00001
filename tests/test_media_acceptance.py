@@ -174,14 +174,14 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         await _until(pilot, lambda: bool(_images(app, "mt")))
         assert _images(app, "mt")
         view.release_anchor()
-        view.scroll_to(y=max(0, _widgets(app, "al")[0].virtual_region.y - 5), animate=False)
+        view.scroll_to(y=max(0, app._view_region(_widgets(app, "al")[0]).y - 5), animate=False)
         await _until(
             pilot,
             lambda: len(_images(app, "al")) == 2
             and "fail" in _text(app, "mb").lower(),
         )
         view.release_anchor()
-        view.scroll_to(y=max(0, _widgets(app, "mo")[0].virtual_region.y - 5), animate=False)
+        view.scroll_to(y=max(0, app._view_region(_widgets(app, "mo")[0]).y - 5), animate=False)
         await _until(pilot, lambda: bool(_images(app, "mo")))
         photo_region = _images(app, "mo")[0].region
         assert photo_region.height <= 16 and photo_region.width > 0
@@ -189,7 +189,7 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         assert photo_pixels.size[1] > photo_pixels.size[0]
         assert photo_pixels.size[1] >= 600
         view.release_anchor()
-        view.scroll_to(y=max(0, _widgets(app, "mv")[0].virtual_region.y - 5), animate=False)
+        view.scroll_to(y=max(0, app._view_region(_widgets(app, "mv")[0]).y - 5), animate=False)
         await _until(
             pilot,
             lambda: all(_images(app, i) for i in ("mo", "mv")),

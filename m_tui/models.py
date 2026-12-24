@@ -47,6 +47,7 @@ class Message:
     unsent: bool = False
     attachment_kind: str = ""
     attachment_size: int = 0
+    timestamp_ms: int = 0
 
 
 @dataclass

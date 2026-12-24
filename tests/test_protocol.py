@@ -576,3 +576,18 @@ def test_message_parser_rejects_malformed_attachment_fields(override) -> None:
     item = {"sender": "Alice", "text": "hello", **override}
     with pytest.raises(ProtocolError, match="desync"):
         backend._parse_message(item)
+
+
+def test_message_parser_reads_timestamp_ms() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {"sender": "Alice", "text": "hi", "timestamp_ms": 1700000000123}
+    )
+    assert message.timestamp_ms == 1700000000123
+    absent = backend._parse_message({"sender": "Alice", "text": "hi"})
+    assert absent.timestamp_ms == 0
+    for bad in ("1700000000123", -1, 1.5, True):
+        with pytest.raises(ProtocolError, match="desync"):
+            backend._parse_message(
+                {"sender": "Alice", "text": "hi", "timestamp_ms": bad}
+            )

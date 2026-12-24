@@ -447,6 +447,11 @@ class ProtocolBackend:
             return self._desync(
                 "message 'attachment_size' field must be a non-negative int"
             )
+        timestamp_ms = item.get("timestamp_ms", 0)
+        if type(timestamp_ms) is not int or timestamp_ms < 0:
+            return self._desync(
+                "message 'timestamp_ms' field must be a non-negative int"
+            )
 
         reply_to: ReplyTo | None = None
         if "reply_to" in item:
@@ -494,4 +499,5 @@ class ProtocolBackend:
             unsent=unsent,
             attachment_kind=attachment_kind,
             attachment_size=attachment_size,
+            timestamp_ms=timestamp_ms,
         )
