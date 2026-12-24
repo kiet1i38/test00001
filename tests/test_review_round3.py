@@ -116,13 +116,19 @@ def test_inline_image_pixel_size_derived_from_cells(tmp_path):
     # Current code: load_display_image(path) with default 200x32 PIXELS.
     # This produces a tiny, blurry image.
     img = load_display_image(path)
-    # After fix: the result should be at least ~1280x960 (the floor),
-    # derived from cell size × max cell box.
-    # 4000x3000 with orientation 1 → aspect 4:3.
-    # At 1280x960 floor: 1280x960. At cell-derived (80 cells × 10px = 800px,
-    # 16 rows × 20px = 320px): the floor of 1280x960 wins.
-    assert img.size[0] >= 1280, f"inline image too small: {img.size}"
-    assert img.size[1] >= 960, f"inline image too small: {img.size}"
+    # The inline box is derived from the cell size (80x16 cells x real cell
+    # pixels) plus headroom; the old 1280x960 floor is gone, so the decode
+    # stays near the size the chat really shows.  4000x3000 is aspect 4:3.
+    from textual_image._terminal import get_cell_size
+
+    from m_tui.media import INLINE_IMAGE_HEADROOM
+
+    cell = get_cell_size()
+    box_w = round(80 * cell.width * INLINE_IMAGE_HEADROOM)
+    box_h = round(16 * cell.height * INLINE_IMAGE_HEADROOM)
+    scale = min(box_w / 4000, box_h / 3000, 1.0)
+    expected = (round(4000 * scale), round(3000 * scale))
+    assert img.size == expected, f"inline image not cell-derived: {img.size} != {expected}"
 
 
 def test_inline_image_exif_orientation_applied(tmp_path):

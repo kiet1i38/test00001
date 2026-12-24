@@ -15,6 +15,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Offset, Region, Size
+from textual.reactive import Reactive
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, Label, ListItem, ListView, Static
@@ -23,6 +24,7 @@ from textual_image.widget import Image as _StockImageWidget
 from PIL import Image as PILImage
 
 from .actions import ConfirmUnsendDialog, EmojiPicker, PinDialog, TransferDialog
+from . import gc_tune
 from .attachment_rows import (
     audio_label,
     audio_row_text,
@@ -53,7 +55,10 @@ from .media import (
     extract_poster_frame,
     ffmpeg_available,
     format_duration,
+    inline_image_max_px,
+    INLINE_IMAGE_HEADROOM,
     load_display_image,
+    malloc_trim,
     media_cache_key,
     media_cache_path,
     mpv_available,
@@ -249,6 +254,16 @@ class MessageWidget(Vertical):
             self.set_class(selected, "-selected")
         if album_size > 1:
             self.set_class(True, "-album")
+
+    def on_mount(self) -> None:
+        handler = getattr(self.app, "_gc_note_widget_churn", None)
+        if handler is not None:
+            handler(1)
+
+    def on_unmount(self) -> None:
+        handler = getattr(self.app, "_gc_note_widget_churn", None)
+        if handler is not None:
+            handler(1)
 
     def compose(self) -> ComposeResult:
         if self._tile_mode:
@@ -788,7 +803,19 @@ class ConversationView(VerticalScroll):
             handler(old_value, new_value)
 
 
-class ComposerInput(Input):
+class FixedWidthInput(Input):
+    """Single-line input whose per-edit virtual_size update is layout-free.
+
+    Textual's Input assigns ``virtual_size`` on every edit and that reactive
+    requests a full screen layout.  A single-line field's width never depends
+    on its content, so the layout is pure waste; cursor scrolling inside the
+    field is driven by ``scroll_to_region`` and keeps working.
+    """
+
+    virtual_size = Reactive(Size(0, 0), layout=False)
+
+
+class ComposerInput(FixedWidthInput):
     """Single-line composer which enters message selection on Up."""
 
     async def _on_key(self, event: events.Key) -> None:
@@ -1009,6 +1036,7 @@ class MessengerApp(App[None]):
     SUB_TITLE = "Dark ink messenger"
     AUTO_REFRESH_SECONDS = 3.0
     NARROW_WIDTH = 76
+    MALLOC_TRIM_INTERVAL = 3.0
 
     CSS = """
     Screen { background: #071418; color: #d7e6e8; }
@@ -1206,6 +1234,14 @@ class MessengerApp(App[None]):
         self._width = 80
         self._status_priority = 0
         self._refresh_timer: Timer | None = None
+        self._first_refresh_running = False
+        self._gc_dirty_timer: Timer | None = None
+        self._decode_slots = asyncio.Semaphore(2)
+        self._last_malloc_trim = 0.0
+        self._malloc_trim_task: asyncio.Task | None = None
+        self._malloc_trim_timer: Timer | None = None
+        self._malloc_trim_pending = False
+        self._media_decode_box: dict[str, tuple[int, int]] = {}
 
         self._message_widgets: dict[tuple[str, str, int], MessageWidget] = {}
         self._media_groups: list[MediaGroup] = []
@@ -1293,7 +1329,7 @@ class MessengerApp(App[None]):
                     Static(Text("0"), id="inbox-count"),
                     id="inbox-meta",
                 ),
-                Input(placeholder="Search conversations", id="search"),
+                FixedWidthInput(placeholder="Search conversations", id="search"),
                 ListView(id="inbox"),
                 id="inbox-pane",
             ),
@@ -1321,17 +1357,102 @@ class MessengerApp(App[None]):
         self._render_welcome()
         self._apply_responsive()
         self.query_one("#inbox", ListView).focus()
-        await self._refresh_conversations(manual=True)
-        if not self._shutting_down:
+        gc_tune.install()
+        # Paint the UI at once; the first refresh runs in a worker so a slow
+        # backend start never delays the first paint.  Polling starts only
+        # after that first refresh has finished.
+        self._set_status("Connecting...", tone="busy", priority=1, force=True)
+        self._first_refresh_running = True
+        self.run_worker(
+            self._first_refresh(),
+            name="m-tui-first-refresh",
+            exclusive=False,
+            exit_on_error=False,
+        )
+
+    async def _first_refresh(self) -> None:
+        """First conversation refresh, off the mount path.
+
+        Starts the polling timer only after it finishes, so a poll can never
+        run in parallel with or before the first refresh.
+        """
+        try:
+            await self._refresh_conversations(manual=True, connecting=True)
+        finally:
+            self._first_refresh_running = False
+        if not self._shutting_down and self._refresh_timer is None:
             self._refresh_timer = self.set_interval(
                 self.AUTO_REFRESH_SECONDS, self._refresh_tick,
             )
+
+    async def on_event(self, event: events.Event) -> None:
+        # Every raw input event passes through here before being forwarded;
+        # note it so idle-time GC collections never interrupt typing,
+        # scrolling or clicks.
+        if isinstance(event, (events.InputEvent, events.Paste)):
+            gc_tune.note_input()
+        await super().on_event(event)
+
+    def _gc_busy(self) -> bool:
+        """True while a collection would interrupt active work."""
+        player = self._inline_player
+        audio = self._audio_player
+        return (
+            self._modal_depth > 0
+            or self._sending
+            or self._transferring
+            or self._refreshing
+            or self._loading_messages
+            or self._auto_refresh_running
+            or bool(self._history_loading)
+            or (player is not None and not player.stopped and not player.paused)
+            or (audio is not None and not audio.stopped and not audio.paused)
+        )
+
+    def _gc_mark_dirty(self) -> None:
+        """Mark the heap dirty and arm the one-shot idle collect timer."""
+        if self._shutting_down:
+            return
+        if gc_tune.mark_dirty():
+            self._gc_arm()
+
+    def _gc_note_widget_churn(self, n: int = 1) -> None:
+        """Count mounted/removed message widgets; arm the timer at 50+."""
+        if self._shutting_down:
+            return
+        if gc_tune.note_widget_churn(n):
+            self._gc_arm()
+
+    def _gc_arm(self) -> None:
+        """Arm a one-shot timer for the idle collect; never ticks forever."""
+        if self._gc_dirty_timer is None and not self._shutting_down:
+            self._gc_dirty_timer = self.set_timer(1.0, self._gc_on_dirty_timer)
+
+    def _gc_on_dirty_timer(self) -> None:
+        """One-shot idle collect; a busy or still-active app retries later."""
+        self._gc_dirty_timer = None
+        if self._shutting_down:
+            return
+        if gc_tune.maybe_collect(busy=self._gc_busy()):
+            return  # collected; the dirty flag is cleared
+        if gc_tune.is_dirty():
+            self._gc_arm()  # busy or not yet idle; retry later
 
     async def on_unmount(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
         self._ui_ready = False
+        gc_tune.restore()
+        if self._gc_dirty_timer is not None:
+            self._gc_dirty_timer.stop()
+            self._gc_dirty_timer = None
+        if self._malloc_trim_timer is not None:
+            self._malloc_trim_timer.stop()
+            self._malloc_trim_timer = None
+        if self._malloc_trim_task is not None:
+            self._malloc_trim_task.cancel()
+            self._malloc_trim_task = None
         self._stop_inline(restore=False)
         self._stop_audio(restore=False)
         self._conversation_generation += 1
@@ -2127,6 +2248,12 @@ class MessengerApp(App[None]):
                 else:
                     hint = f"\u25b6 {label}, press o to play"
                 poster_img = self._media_poster_images.get(cache_key) if show_image else None
+                if poster_img is not None and self._media_stored_too_small(cache_key):
+                    # The shown size grew past this decode; decode again.
+                    self._media_poster_images.pop(cache_key, None)
+                    self._media_decoded_bytes.pop(cache_key, None)
+                    self._media_decode_box.pop(cache_key, None)
+                    poster_img = None
                 if (
                     wanted
                     and self._media_poster_images.get(cache_key) is None
@@ -2140,6 +2267,12 @@ class MessengerApp(App[None]):
                     )
                 return hint, poster_img, "video"
             img = self._media_images.get(cache_key) if show_image else None
+            if img is not None and self._media_stored_too_small(cache_key):
+                # The shown size grew past this decode; decode again larger.
+                self._media_images.pop(cache_key, None)
+                self._media_decoded_bytes.pop(cache_key, None)
+                self._media_decode_box.pop(cache_key, None)
+                img = None
             if img is not None:
                 return None, img, "image"
             if (
@@ -2408,6 +2541,104 @@ class MessengerApp(App[None]):
         if thread_id is not None:
             for cache_key in victims:
                 self._refresh_media_item(thread_id, cache_key)
+        if victims:
+            self._schedule_malloc_trim()
+
+    def _schedule_malloc_trim(self) -> None:
+        """Return freed photo memory to the OS, off the UI thread.
+
+        Rate-limited to one trim per MALLOC_TRIM_INTERVAL seconds; evictions
+        that arrive inside the window set a pending flag and arm one trailing
+        trim, so the last eviction of a burst is never lost.  Silently
+        skipped on non-glibc platforms (see media.malloc_trim).
+        """
+        if self._shutting_down:
+            return
+        self._malloc_trim_pending = True
+        self._pump_malloc_trim()
+
+    def _pump_malloc_trim(self) -> None:
+        if self._shutting_down or not self._malloc_trim_pending:
+            return
+        task = self._malloc_trim_task
+        if task is not None and not task.done():
+            return  # a trim is in flight; its done callback re-pumps
+        wait = self.MALLOC_TRIM_INTERVAL - (time.monotonic() - self._last_malloc_trim)
+        if wait > 0:
+            if self._malloc_trim_timer is None:
+                self._malloc_trim_timer = self.set_timer(wait, self._on_malloc_trim_timer)
+            return
+        self._malloc_trim_pending = False
+        self._last_malloc_trim = time.monotonic()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        # Keep a reference: a bare create_task result can be collected.
+        task = loop.create_task(run_off_ui(malloc_trim))
+        self._malloc_trim_task = task
+        task.add_done_callback(lambda _t: self._pump_malloc_trim())
+
+    def _on_malloc_trim_timer(self) -> None:
+        self._malloc_trim_timer = None
+        self._pump_malloc_trim()
+
+    def _media_needed_px(self, cache_key: str) -> tuple[int, int] | None:
+        """Pixel box to decode this attachment at: the largest cell box it is
+        shown in, times the real cell pixel size, plus headroom.
+
+        Capped at the inline maximum.  Returns None when no cell box is
+        known yet (first layout pending); callers then use the inline
+        maximum, which is always >= any later needed box.
+        """
+        boxes = [
+            size for key, size in self._media_cell_sizes.items()
+            if key[0] == cache_key
+        ]
+        if not boxes:
+            return None
+        from textual_image._terminal import get_cell_size
+
+        cell = get_cell_size()
+        cells_w = max(b[0] for b in boxes)
+        cells_h = max(b[1] for b in boxes)
+        width = max(1, round(cells_w * max(1, cell.width) * INLINE_IMAGE_HEADROOM))
+        height = max(1, round(cells_h * max(1, cell.height) * INLINE_IMAGE_HEADROOM))
+        cap = inline_image_max_px()
+        return min(width, cap[0]), min(height, cap[1])
+
+    def _media_stored_too_small(self, cache_key: str) -> bool:
+        """True when the stored decode is smaller than its new shown size.
+
+        Fires when the terminal or the shown cell box grew after the decode;
+        the caller drops the stored image so it is decoded again.
+        """
+        box = self._media_decode_box.get(cache_key)
+        needed = self._media_needed_px(cache_key)
+        if box is None or needed is None:
+            return False
+        return needed[0] > box[0] or needed[1] > box[1]
+
+    async def _decode_display_image(
+        self, path: Path, cache_key: str
+    ) -> tuple[PILImage.Image, tuple[int, int]]:
+        """Decode one display image off-thread near its shown size.
+
+        At most two decodes run at once; the rest wait their turn (visible
+        photos are enqueued first by _recompute_media_wanted).  Returns the
+        image and the pixel box it was decoded for, so a later growth of
+        the shown size can trigger a re-decode.
+        """
+        target = self._media_needed_px(cache_key)
+        box = target if target is not None else inline_image_max_px()
+        async with self._decode_slots:
+            if target is not None:
+                img = await run_off_ui(
+                    load_display_image, path, target[0], target[1]
+                )
+            else:
+                img = await run_off_ui(load_display_image, path)
+        return img, box
 
     async def _do_load_media_image(
         self,
@@ -2451,16 +2682,20 @@ class MessengerApp(App[None]):
                     self._media_poster[cache_key] = poster_path
                 if poster_path is not None and poster_path.exists():
                     try:
-                        poster_img = await run_off_ui(load_display_image, poster_path)
+                        poster_img, box = await self._decode_display_image(
+                            poster_path, cache_key
+                        )
                         if current():
+                            self._media_decode_box[cache_key] = box
                             self._store_decoded_image(cache_key, poster_img, poster=True)
                             self._evict_decoded_images()
                     except Exception:
                         if current():
                             self._media_poster_failed.add(cache_key)
             else:
-                img = await run_off_ui(load_display_image, path)
+                img, box = await self._decode_display_image(path, cache_key)
                 if current():
+                    self._media_decode_box[cache_key] = box
                     self._store_decoded_image(cache_key, img, poster=False)
                     self._evict_decoded_images()
         except Exception as exc:
@@ -2826,6 +3061,7 @@ class MessengerApp(App[None]):
         self._media_active.discard(cache_key)
         self._media_manual_wanted.discard(cache_key)
         self._media_decoded_bytes.pop(cache_key, None)
+        self._media_decode_box.pop(cache_key, None)
         self._media_last_wanted.pop(cache_key, None)
         for item_key in list(self._media_cell_sizes):
             if item_key[0] == cache_key:
@@ -3316,6 +3552,7 @@ class MessengerApp(App[None]):
                     path,
                     VIEWER_IMAGE_MAX_PX[0],
                     VIEWER_IMAGE_MAX_PX[1],
+                    draft=False,
                 )
             except MediaError:
                 self._set_status(
@@ -3390,6 +3627,7 @@ class MessengerApp(App[None]):
                     path,
                     VIEWER_IMAGE_MAX_PX[0],
                     VIEWER_IMAGE_MAX_PX[1],
+                    draft=False,
                 )
             except MediaError:
                 return None
@@ -3409,6 +3647,8 @@ class MessengerApp(App[None]):
         self._media_viewer_key = None
         self._media_viewer_widget = None
         self._schedule_media_cull()
+        # Viewer closed: its full-size decode can be collected.
+        self._gc_mark_dirty()
         if viewed_key is not None:
             # Closing leaves the last viewed tile selected.
             widget = self._message_widgets.get(viewed_key)
@@ -3471,6 +3711,8 @@ class MessengerApp(App[None]):
         player.stop(restore=restore)
         self._update_shortcuts()
         self._schedule_media_cull()
+        # Playback closed: the player widget and its poster can be collected.
+        self._gc_mark_dirty()
 
     def _inline_stopped(self, player: InlineVideoController) -> None:
         if self._inline_player is player:
@@ -3513,6 +3755,7 @@ class MessengerApp(App[None]):
             self._refresh_media_item(player.thread_id, player.cache_key)
         self._update_shortcuts()
         self._schedule_media_cull()
+        self._gc_mark_dirty()
 
     def _sync_audio_timer(self) -> None:
         """Run the 4 Hz row timer only while audio is actually playing."""
@@ -4567,13 +4810,16 @@ class MessengerApp(App[None]):
         view.mount(Static(Text("Press Ctrl+r to retry or Esc to go back.", style="#86aeb2")))
         self._update_history_status()
 
-    async def _refresh_conversations(self, *, manual: bool = False) -> bool:
+    async def _refresh_conversations(self, *, manual: bool = False, connecting: bool = False) -> bool:
         if self._shutting_down or self._modal_depth:
             return False
         self._conversation_generation += 1
         generation = self._conversation_generation
         self._refreshing = True
-        self._set_status("Refreshing conversations...", tone="busy", priority=0, force=manual)
+        self._set_status(
+            "Connecting..." if connecting else "Refreshing conversations...",
+            tone="busy", priority=0, force=manual,
+        )
         conversations: list[Conversation] | None = None
         error: Exception | None = None
         try:
@@ -4832,6 +5078,9 @@ class MessengerApp(App[None]):
         the top should load older messages; only movement caused by a fresh
         user intent (wheel/key/scrollbar within ~1 s) counts.
         """
+        # Any scroll movement (including animated scrolls) counts as
+        # activity: idle-time GC collections must not interrupt it.
+        gc_tune.note_input()
         self._schedule_media_cull()
         delta = new_y - old_y
         if delta == 0:
@@ -5306,6 +5555,12 @@ class MessengerApp(App[None]):
         self._modal_generation += 1
         previous_id = self._selected_id
         self._reset_media_culling(previous_id)
+        # The closed chat's widgets and photos must become collectable:
+        # unfreeze the GC heap, mark it dirty for the next idle collect,
+        # and return freed memory to the OS.
+        gc_tune.on_chat_switch()
+        self._gc_mark_dirty()
+        self._schedule_malloc_trim()
         self._selected_id = str(thread_id)
         self._highlighted_id = str(thread_id)
         self._message_generation += 1
@@ -5448,6 +5703,7 @@ class MessengerApp(App[None]):
         if (
             self._shutting_down
             or self._auto_refresh_running
+            or self._first_refresh_running
             or self._modal_depth
             or self._sending
             or self._transferring
@@ -6007,6 +6263,12 @@ class MessengerApp(App[None]):
         self.query_one("#inbox", ListView).focus()
 
     async def action_refresh(self) -> None:
+        if self._first_refresh_running:
+            self._set_status(
+                "Still connecting; the first refresh is already running.",
+                tone="busy", priority=1, force=True,
+            )
+            return
         await self._refresh_all(manual=True)
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:

@@ -187,7 +187,15 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         assert photo_region.height <= 16 and photo_region.width > 0
         photo_pixels = _widgets(app, "mo")[0]._media_image
         assert photo_pixels.size[1] > photo_pixels.size[0]
-        assert photo_pixels.size[1] >= 600
+        # Decoded near the shown size (cells x real cell pixels + headroom),
+        # not at the old 1280x960 floor: at least the shown pixel height and
+        # at most the inline decode box.
+        from textual_image._terminal import get_cell_size
+
+        from m_tui.media import inline_image_max_px
+
+        shown_height_px = photo_region.height * get_cell_size().height
+        assert shown_height_px <= photo_pixels.size[1] <= inline_image_max_px()[1]
         view.release_anchor()
         view.scroll_to(y=max(0, app._view_region(_widgets(app, "mv")[0]).y - 5), animate=False)
         await _until(

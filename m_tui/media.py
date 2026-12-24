@@ -9,12 +9,15 @@ protocol whitelist.  Everything here runs off the UI thread.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -375,28 +378,119 @@ def get_display_pixel_size(
 
 
 # Pixel limits for inline images and the photo viewer.
-INLINE_IMAGE_MAX_PX = get_display_pixel_size(80, 16, floor_width=1280, floor_height=960)
+#
+# Inline photos are decoded near the size they are really shown at: the
+# 80x16 cell box times the real cell pixel size, plus headroom.  There is
+# deliberately no 1280x960 floor — a floor that large made every decode
+# hold megabytes the chat never displays.
+INLINE_IMAGE_HEADROOM = 1.25
+
+
+def inline_image_max_px() -> tuple[int, int]:
+    """Largest pixel box an inline photo can occupy, with headroom.
+
+    Derived from the terminal cell size at call time so a terminal whose
+    cells grew gets larger decodes on the next load.
+    """
+    width, height = get_display_pixel_size(80, 16, floor_width=1, floor_height=1)
+    return (
+        max(1, round(width * INLINE_IMAGE_HEADROOM)),
+        max(1, round(height * INLINE_IMAGE_HEADROOM)),
+    )
+
+
+INLINE_IMAGE_MAX_PX = inline_image_max_px()
 VIEWER_IMAGE_MAX_PX = get_display_pixel_size(200, 50, floor_width=2560, floor_height=1600)
 
 # Shared byte budget for decoded inline photos and video posters. Wanted
 # images are never evicted, so this can be exceeded by the visible work set.
 MAX_DECODED_IMAGE_BYTES = 96 * 1024 * 1024
 
+# At most two image decodes run at once, in any thread. More concurrent
+# decodes only thrash the CPU and hold full-size pixel buffers while the
+# visible photos wait their turn.
+MAX_CONCURRENT_DECODES = 2
+_DECODE_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_DECODES)
+
+# EXIF orientation tag -> transpose, shared by the safe loaders below.
+_TRANSPOSE_MAP = {
+    2: PILImage.Transpose.FLIP_LEFT_RIGHT,
+    3: PILImage.Transpose.ROTATE_180,
+    4: PILImage.Transpose.FLIP_TOP_BOTTOM,
+    5: PILImage.Transpose.TRANSPOSE,
+    6: PILImage.Transpose.ROTATE_270,
+    7: PILImage.Transpose.TRANSVERSE,
+    8: PILImage.Transpose.ROTATE_90,
+}
+
+
+def _read_orientation(raw: PILImage.Image) -> int:
+    try:
+        exif = raw.getexif()
+        return int(exif.get(0x0112, 1)) if exif else 1
+    except Exception:
+        return 1
+
 
 def load_display_image(
     path: Path,
     max_width: int | None = None,
     max_height: int | None = None,
+    *,
+    draft: bool = True,
 ) -> PILImage.Image:
     """Load an image safely and downscale to a sensible display size.
 
     Pixel limits are derived from the terminal cell size (not hardcoded
     pixels). Defaults to the inline image box. Raises MediaError on failure.
+
+    JPEGs are decoded with ``Image.draft()`` so pixel data is read near the
+    requested size instead of at full resolution; EXIF orientation is
+    applied afterwards (the draft box is swapped for quarter-turn
+    orientations, which exchange width and height).  ``draft=False`` (and
+    every non-JPEG format) keeps the pre-fix behavior: full decode first,
+    then downscale — that is what the full-quality photo popup uses.
     """
     if max_width is None or max_height is None:
-        max_width, max_height = INLINE_IMAGE_MAX_PX
-    img = load_image_safely(path)
-    img.thumbnail((max_width, max_height), PILImage.Resampling.LANCZOS)
+        max_width, max_height = inline_image_max_px()
+    box_w, box_h = max(1, int(max_width)), max(1, int(max_height))
+    with _DECODE_SLOTS, warnings.catch_warnings():
+        warnings.simplefilter("error", PILImage.DecompressionBombWarning)
+        try:
+            with PILImage.open(path) as raw:
+                # Check dimensions BEFORE load() to reject huge images early.
+                width, height = raw.size
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise MediaError(
+                        f"image is too large to decode: {width}x{height} pixels "
+                        f"exceeds the {MAX_IMAGE_PIXELS} pixel limit"
+                    )
+                orientation = _read_orientation(raw)
+                # Quarter turns (5-8) swap the displayed width and height, so
+                # the box for the raw, untransposed pixels is swapped too.
+                box = (box_h, box_w) if orientation >= 5 else (box_w, box_h)
+                if draft and raw.format == "JPEG":
+                    # Draft only reduces the decode scale; the mode is kept
+                    # unchanged (alpha- and CMYK-safe).  A second draft call
+                    # (thumbnail's internal one) is a no-op after this.
+                    raw.draft(None, box)
+                    raw.thumbnail(box, PILImage.Resampling.LANCZOS)
+                    img = raw.copy()
+                else:
+                    # Full decode first, then downscale.  Loading first also
+                    # makes thumbnail's internal draft a no-op.
+                    raw.load()
+                    img = raw.copy()
+                    img.thumbnail(box, PILImage.Resampling.LANCZOS)
+        except PILImage.DecompressionBombWarning as exc:
+            raise MediaError(f"image exceeds safe decode limits: {exc}") from exc
+        except MediaError:
+            raise
+        except Exception as exc:
+            raise MediaError(f"cannot decode image: {exc}") from exc
+    method = _TRANSPOSE_MAP.get(orientation)
+    if method is not None:
+        img = img.transpose(method)
     return img
 
 
@@ -462,6 +556,39 @@ def write_mpv_input_conf(directory: Path) -> Path:
     except OSError:
         pass
     return conf
+
+
+def _load_libc() -> object | None:
+    """glibc handle for malloc_trim, or None on other platforms/libcs."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        # gnu_get_libc_version exists only on glibc (not musl & co).
+        libc.gnu_get_libc_version
+        libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        libc.malloc_trim.restype = ctypes.c_int
+        return libc
+    except Exception:
+        return None
+
+
+_LIBC = _load_libc()
+
+
+def malloc_trim() -> None:
+    """Return freed heap pages to the OS on glibc; silently skipped elsewhere.
+
+    Python's allocator holds freed arenas, so evicted photo decodes do not
+    show up as lower RSS until the C library gives the pages back.  Call
+    off the UI thread, rate-limited by the caller.
+    """
+    if _LIBC is None:
+        return
+    try:
+        _LIBC.malloc_trim(0)
+    except Exception:
+        pass
 
 
 async def run_off_ui(func, *args, **kwargs):
