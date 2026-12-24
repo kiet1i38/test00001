@@ -51,15 +51,15 @@ Cookies are private credentials. They are saved atomically as `${XDG_CONFIG_HOME
 
 ### Optional encrypted-history restore (one time)
 
-To register this installation as an encrypted-history device, run:
+Scroll up in an encrypted chat for older history; if registration is needed, the app shows a PIN box. To register separately, run:
 
 ```sh
 uv run m-tui restore
 ```
 
-The native helper prompts for your private PIN directly in the terminal and uses Messenger secure storage to register the device. The `restore` command has no PIN argument or environment variable: never put the PIN in command-line arguments, environment variables, scripts, logs, or source code, and never share it with anyone. The terminal prompt is the only place to enter it.
+Both routes use Messenger secure storage. The `restore` command prompts for your private PIN in the terminal and accepts no PIN argument or environment variable. Never put the PIN in command-line arguments, environment variables, scripts, logs, or source code, and never share it.
 
-Restore is optional and normally needed only once. After it succeeds, start `uv run m-tui` normally. For each supported encrypted chat you open, m-tui fetches the latest 50 supported history items. Support is limited: this is not a complete message archive, and older, unsupported, or unavailable items may be missing.
+Restore is optional and normally needed once. Then start `uv run m-tui` normally. Opening a supported encrypted chat fetches up to the latest 50 supported items; scrolling up requests older pages. This is not a complete archive: older, unsupported, or unavailable items may be missing.
 
 ## Controls
 
@@ -71,11 +71,12 @@ Available keys:
 | Enter | Open a search result, send the composed message or reply, or leave message selection |
 | Up | From the composer, select the latest message; move up within the message selection. When the message area or nothing has focus, selects the newest message |
 | Down | Move down within the message selection; on the newest message, returns to the composer. When nothing is selected and the message area or nothing has focus, returns to the composer (draft kept) |
+| Left/Right | Move between tiles in a group or photos in the popup; seek the selected audio by 5 seconds |
 | `c` | Copy the selected message, or only the text selected with the mouse |
 | `r` | Reply to the selected message; the reply bar shows the captured target |
 | `e` | React to the selected message with the emoji picker; Backspace removes your existing reaction |
 | `u` | Unsend the selected own message after an explicit confirmation (Cancel is the default) |
-| `o` | Open a photo in a larger view, play/pause a video/GIF inline, or retry a failed media download |
+| `o` | Open a photo in a larger view, play/pause a video/GIF or audio inline, or retry a failed media download |
 | `f` | Open the selected video in full-screen mpv at the current inline position |
 | Esc | Stop inline playback first (keeping the message selected), then leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
 | Ctrl+r | Refresh |
@@ -83,7 +84,7 @@ Available keys:
 | F2 | Open the emoji picker and insert an emoji at the cursor |
 | F3 | Choose a JPEG or PNG image to send |
 | F4 | Choose a document or other file to send |
-| F5 | Save an attachment to a new local path |
+| F5 | Save an attachment to a new local path, suggesting its file name when known |
 
 Clicking a message selects it. Typing a printable character while the message area or nothing has focus (and no message is selected) focuses the composer and inserts that character; `/` still opens search.
 
@@ -95,22 +96,24 @@ Older messages load only on explicit user action, never automatically when a cha
 
 A status row above the message list shows `Loading older messages…` while a request runs, `Start of conversation` when no older messages remain, or a short error with `scroll up to retry`. An empty chat shows `Scroll up to load messages`. When older messages are prepended, the message that was at the top stays at the same screen row, and the current selection and composer draft are preserved.
 
-For encrypted chats, the first history request may ask for your 6-digit Messenger PIN. This is needed once on this computer to register the device for encrypted history. The PIN dialog masks the input, accepts digits only, and never logs, stores, or displays the PIN. One Enter sends exactly one restore attempt; the PIN is never resent automatically. If the PIN is wrong, the dialog shows the attempts remaining. If no attempts remain, the account must be fixed in Messenger before history can load here.
+For encrypted chats, the first older-history request may ask for your 6-digit Messenger PIN. This is needed once on this computer to register the device for encrypted history. The PIN dialog masks the input, accepts digits only, and never logs, stores, or displays the PIN. One Enter sends exactly one restore attempt; the PIN is never resent automatically. If the PIN is wrong, the dialog shows the attempts remaining. If no attempts remain, the account must be fixed in Messenger before history can load here.
 
 ### Inline media
 
-Photos and videos appear directly in the message list. Images are rendered with the best available terminal graphics protocol (kitty/TGP on Ghostty, sixel where supported, coloured half-blocks otherwise). Videos and animated GIFs show a poster frame with a `▶ video m:ss, press o to play` hint.
+Photos and videos appear directly in the message list. Photos sent together appear side by side in wrapping tiles: parts of one message always group; consecutive messages from one sender can group within 60 seconds with known timestamps and no real caption or reply. Images are rendered with the best available terminal graphics protocol (kitty/TGP on Ghostty, sixel where supported, coloured half-blocks otherwise). Videos and animated GIFs show a poster frame with a `▶ video m:ss, press o to play` hint.
 
 - `o` on a photo opens a larger modal view; Esc closes it and frees its terminal image.
 - `o` on a video plays inline in the poster's exact cell box, with sound when an audio track and mpv are available. The chat remains visible and usable. `o` again pauses/resumes; the first Esc stops and restores the poster without clearing selection. Playback ends back at the poster.
 - GIFs loop inline and silently until stopped. Only one inline video plays at a time; starting another stops the first. Active hints show position/duration and update twice per second without rebuilding the message.
-- Inline frames are decoded by ffmpeg at a target 15 fps into a bounded queue. Ghostty/kitty uses two alternating image ids, raw zlib-compressed RGB, and atomic transmit/switch/delete writes through Textual's driver. Other terminals use coloured half-blocks at about 8 fps. Drawing pauses while the video is scrolled out of view; audio continues.
+- A video, GIF or audio that scrolls fully off screen is stopped; partial overlap keeps playing.
+- Inline frames are decoded by ffmpeg at a target 15 fps into a bounded queue. Ghostty/kitty uses two alternating image ids, raw zlib-compressed RGB, and atomic transmit/switch/delete writes through Textual's driver. Other terminals use coloured half-blocks at about 8 fps.
 - `f` on a selected video opens the full-screen mpv view at the current position. Full-screen mpv uses `--vo=kitty` when kitty graphics are available and `--vo=tct` otherwise; `q` or Esc returns to the same chat position.
-- Media is downloaded automatically for the open chat (images and videos up to 16 MiB, newest first, one at a time), including your own sent messages. Audio and file attachments are never auto-downloaded; they show a `File: name, press F5 to save` line.
-- A failed download shows a retry hint; press `o` to retry. Failures never loop automatically.
+- Downloads and decodes run only near the viewport, visible first, then by distance. Images, videos and audio up to 16 MiB auto-download one at a time, including your own messages; documents never do. Idle audio rows show `▶ name  m:ss   o plays, F5 saves`, playing rows show a progress bar; document rows `▤ name   TYPE, size   F5 saves`.
+- Press `o` to retry failed downloads. `unknown attachment for this conversation` errors retry after a later refresh, up to 3 attempts; other errors never retry automatically.
+- Encrypted photo/video links expire after 30 days and refresh through the restored history device. If that fails, the app shows `photo or video link expired; restore history with your PIN to load it`, `no longer available on Messenger`, or `could not refresh the expired photo or video link; press o to retry`.
 - Refreshes, reactions, new messages, typing, scrolling, and sending do not restart the player. Modal dialogs pause it. Chat changes, unsend, resize, errors, and quit clean up decoder/audio children, IPC sockets, and terminal image ids; resize restarts at the same position and new cell size.
 
-Media is cached in `${XDG_CACHE_HOME:-~/.cache}/m-tui/media` (directory `0700`, files `0600`, atomic writes). File names are SHA-256 hashes of the thread and attachment IDs — never raw IDs or sender-supplied names. The cache is capped at 200 MiB with oldest files removed first. Cached media is deleted when its message is unsent.
+Media is cached in `${XDG_CACHE_HOME:-~/.cache}/m-tui/media` (directory `0700`, files `0600`, atomic writes). File names are SHA-256 hashes of the thread and attachment IDs — never raw IDs or sender-supplied names. The disk cache is capped at 200 MiB, oldest files first; decoded photos and posters share a 96 MiB budget, retaining wanted images above it. Cached media is deleted when its message is unsent.
 
 Media is treated as untrusted: types are detected from content (magic bytes), image decoding is capped at 40 MP with DecompressionBomb warnings treated as errors, and ffmpeg/ffprobe run with a timeout, `-nostdin`, and `-protocol_whitelist file,pipe`. Inline children use argument lists and absolute cache paths; audio mpv has a private `0700` IPC directory, and Linux children receive a parent-death signal through an exec wrapper rather than `preexec_fn`.
 
@@ -124,7 +127,9 @@ The native helper uses `go.mau.fi/mautrix-meta` `v0.2612.0`: `messagix` `LoadMes
 
 Login session data is saved locally. Encrypted device state is persisted in SQLite at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/whatsmeow.db`. The local message cache is a separate **plaintext SQLite** database at `${XDG_CONFIG_HOME:-~/.config}/m-tui/encrypted/<user-id>/messages.db`, beside the encrypted device state. Their directory is set to `0700`, and the databases plus any `-wal`/`-shm` files are set to `0600`.
 
-The message cache uses schema version 2 and migrates existing version 1 databases in place without dropping their rows. It persists contacts, thread metadata and aliases, participant nicknames, messages, reply targets, per-sender reactions, unsent tombstones, and encrypted media download references. It keeps the existing bounds of 200 messages per thread, 500 threads, 256 regular attachment references, 1,024 participant nicknames, and 128 encrypted media references, and prunes persisted rows to the applicable bounds. Regular attachment CDN URLs, cookies, and tokens are not written to `messages.db`; regular attachments whose URLs are unavailable after a restart render as generic attachment messages. With the app closed, deleting `messages.db` clears the local message cache without deleting the encrypted device state. Treat session, cookie, encrypted device, and message cache files as private, and never commit or share them.
+The message cache uses schema version 3, migrating versions 1 and 2 in place without dropping rows; older builds cannot open it. It persists contacts, thread metadata and aliases, participant nicknames, messages, reply targets, per-sender reactions, unsent tombstones, and encrypted media download references. It keeps the existing bounds of 200 messages per thread, 500 threads, 256 regular attachment references, 1,024 participant nicknames, and 128 encrypted media references, and prunes persisted rows to the applicable bounds. Regular attachment CDN URLs, cookies, and tokens are not written to `messages.db`; regular attachments whose URLs are unavailable after a restart render as generic attachment messages. With the app closed, deleting `messages.db` clears the local message cache without deleting the encrypted device state. Treat session, cookie, encrypted device, and message cache files as private, and never commit or share them.
+
+`M_TUI_DEBUG_LOG` names an optional file for timestamped encrypted-event diagnostics. The logger writes only fixed event kinds/reasons and a sanitized resign-refusal enum, never message text, IDs, JIDs, or emoji.
 
 ### Regional hosts and known group links
 
@@ -151,7 +156,7 @@ M_TUI_DIRECT_ID='<positive-decimal-direct-id>' uv run m-tui
 
 This is only needed the first time the link-opened chat is added. Later starts keep that chat in the inbox through the local cache without the environment variable. Using the variable again still performs the same identity and conflict validation.
 
-History combines fresh sync and live events with the local cache, so earlier messages can reopen after a restart; each thread is still refreshed once per session. Encrypted history is limited to the latest 50 supported items fetched per opened encrypted chat and may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send, reply, reaction, or unsend may fail or remain unconfirmed. The client never retries these actions automatically, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
+History combines fresh sync and live events with the local cache, so earlier messages can reopen after a restart; each thread is still refreshed once per session. Encrypted history may be incomplete when older messages are not returned or the encrypted transport is unavailable. Regional login through `web.facebook.com` and inbox startup have been verified. There is no guarantee of message delivery; a send, reply, reaction, or unsend may fail or remain unconfirmed. The client never retries these actions automatically, so check the conversation before retrying. This is unofficial software and may break or carry account and terms-of-service risk.
 
 ## Testing
 

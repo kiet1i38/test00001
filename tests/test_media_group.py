@@ -937,4 +937,3 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
         assert abs(ref.region.y - y0) <= 1, (
             f"read row moved from {y0} to {ref.region.y}"
         )
-
