@@ -162,7 +162,8 @@ async def test_explicit_open_search_and_literal_rendering() -> None:
         assert backend.message_calls == []
 
         item = app.query(ConversationItem).first()
-        assert static_text(item.query(Label).first()) == "[red]Beta[/red]"
+        assert item.title_text == "[red]Beta[/red]"
+        assert item.preview_text == "literal [blue]preview[/blue]"
         await pilot.press("enter")
         await settle(pilot)
         assert backend.message_calls == ["beta"]
@@ -356,7 +357,7 @@ async def test_no_header_and_no_encrypted_labels() -> None:
         assert "ENCRYPTED" not in chat_title
         # Inbox rows have no ENCRYPTED.
         for item in app.query(ConversationItem):
-            for label in item.query(Label):
-                assert "ENCRYPTED" not in static_text(label)
+            assert "ENCRYPTED" not in item.title_text
+            assert "ENCRYPTED" not in item.preview_text
         # Message log has no ENCRYPTED.
         assert "ENCRYPTED" not in log_text(app)

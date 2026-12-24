@@ -199,14 +199,57 @@ def _is_unknown_attachment_error(error: Exception) -> bool:
     return _UNKNOWN_ATTACHMENT_ERROR in str(error).casefold()
 
 
+class InboxListView(ListView):
+    """ListView whose positional index can be changed without emitting events."""
+
+    _highlight_suspensions = 0
+
+    def watch_index(self, old_index: int | None, new_index: int | None) -> None:
+        if self._highlight_suspensions:
+            return
+        super().watch_index(old_index, new_index)
+
+
 class ConversationItem(ListItem):
-    """An inbox row that keeps its thread id out of the DOM id."""
+    """One inbox row which draws its title and preview itself."""
 
     def __init__(self, conversation: Conversation) -> None:
-        title = Text(str(conversation.title), style="bold")
-        preview = Text(preview_text(str(conversation.preview)), style="#86aeb2")
-        super().__init__(Vertical(Label(title), Label(preview)))
         self.conversation_id = str(conversation.id)
+        self._title = str(conversation.title)
+        self._preview = preview_text(str(conversation.preview))
+        super().__init__(markup=False)
+
+    @property
+    def title_text(self) -> str:
+        return self._title
+
+    @property
+    def preview_text(self) -> str:
+        return self._preview
+
+    def update_conversation(self, conversation: Conversation) -> bool:
+        """Update changed text without replacing the row or requesting layout."""
+        conversation_id = str(conversation.id)
+        title = str(conversation.title)
+        preview = preview_text(str(conversation.preview))
+        if (
+            conversation_id == self.conversation_id
+            and title == self._title
+            and preview == self._preview
+        ):
+            return False
+        self.conversation_id = conversation_id
+        self._title = title
+        self._preview = preview
+        self.refresh(layout=False)
+        return True
+
+    def render(self) -> Text:
+        text = Text(end="", no_wrap=True, overflow="ellipsis")
+        text.append(self._title, style="bold")
+        text.append("\n")
+        text.append(self._preview, style="#86aeb2")
+        return text
 
 
 class MessageWidget(Vertical):
@@ -254,6 +297,22 @@ class MessageWidget(Vertical):
             self.set_class(selected, "-selected")
         if album_size > 1:
             self.set_class(True, "-album")
+
+    def _size_updated(
+        self,
+        size: Size,
+        virtual_size: Size,
+        container_size: Size,
+        layout: bool = True,
+    ) -> bool:
+        """Ignore reflows which leave this message's geometry unchanged."""
+        if (
+            size == self._size
+            and virtual_size == self.virtual_size
+            and container_size == self._container_size
+        ):
+            return False
+        return super()._size_updated(size, virtual_size, container_size, layout)
 
     def on_mount(self) -> None:
         handler = getattr(self.app, "_gc_note_widget_churn", None)
@@ -769,6 +828,12 @@ class ConversationView(VerticalScroll):
         through _render_messages.  The apply runs synchronously after
         super(): virtual_size and widget virtual_region are current here.
         """
+        if (
+            size == self._size
+            and virtual_size == self.virtual_size
+            and container_size == self._container_size
+        ):
+            return False
         changed = super()._size_updated(size, virtual_size, container_size, layout)
         if changed:
             handler = getattr(self.app, "_on_history_layout_changed", None)
@@ -1061,10 +1126,7 @@ class MessengerApp(App[None]):
     ConversationItem {
         height: auto; min-height: 3; margin: 0 0 1 0; padding: 0 1;
         background: #0d2026; color: #d7e6e8; border-left: tall #28545a;
-    }
-    ConversationItem Vertical { height: auto; }
-    ConversationItem Label {
-        height: 1; width: 1fr; overflow: hidden; text-overflow: ellipsis;
+        overflow: hidden; text-wrap: nowrap; text-overflow: ellipsis;
     }
     ConversationItem.-highlight { background: #123a3e; border-left: tall #5eead4; }
     #inbox:focus ConversationItem.-highlight { background: #17494d; color: #ffffff; }
@@ -1330,7 +1392,7 @@ class MessengerApp(App[None]):
                     id="inbox-meta",
                 ),
                 FixedWidthInput(placeholder="Search conversations", id="search"),
-                ListView(id="inbox"),
+                InboxListView(id="inbox"),
                 id="inbox-pane",
             ),
             Vertical(
@@ -1630,7 +1692,7 @@ class MessengerApp(App[None]):
                 f"Enter open | / search | Ctrl+r refresh | Ctrl+q quit\n"
                 f"{actions} (open a chat first)"
             )
-        self.query_one("#shortcuts", Static).update(Text(value))
+        self._update_static_text(self.query_one("#shortcuts", Static), Text(value))
 
     def _set_status(
         self,
@@ -1646,10 +1708,14 @@ class MessengerApp(App[None]):
             return
         self._status_priority = priority
         status = self.query_one("#status", Static)
-        status.update(Text(message))
-        status.set_class(tone == "busy", "busy")
-        status.set_class(tone == "ok", "ok")
-        status.set_class(tone == "error", "error")
+        self._update_static_text(status, Text(message))
+        for class_name, enabled in (
+            ("busy", tone == "busy"),
+            ("ok", tone == "ok"),
+            ("error", tone == "error"),
+        ):
+            if status.has_class(class_name) != enabled:
+                status.set_class(enabled, class_name)
 
     @staticmethod
     def _exception_text(exc: Exception) -> str:
@@ -1669,39 +1735,190 @@ class MessengerApp(App[None]):
             if query in " ".join((str(c.id), str(c.title), str(c.preview))).casefold()
         ]
 
+    @staticmethod
+    def _update_static_text(
+        widget: Static, text: Text, *, layout: bool = True, force: bool = False
+    ) -> None:
+        """Update a Static only when its plain text or styling actually changed."""
+        old = widget.content
+        if not force and isinstance(old, Text):
+            if (
+                old.plain == text.plain
+                and old.spans == text.spans
+                and old.style == text.style
+            ):
+                return
+        elif not force and str(old) == text.plain and not text.spans and not text.style:
+            return
+        widget.update(text, layout=layout)
+
+    def _inbox_anchor(self, inbox: ListView) -> tuple[str | None, int]:
+        """Return the top visible conversation and its row within the viewport."""
+        scroll_y = inbox.scroll_offset.y
+        if scroll_y <= 0:
+            return None, 0
+        for item in inbox.children:
+            if not isinstance(item, ConversationItem):
+                continue
+            region = item.virtual_region
+            if region.bottom > scroll_y:
+                return item.conversation_id, region.y - scroll_y
+        return None, 0
+
     async def _rebuild_inbox(self) -> None:
         if not self._ui_ready or self._shutting_down:
             return
-        inbox = self.query_one("#inbox", ListView)
+        inbox = self.query_one("#inbox", InboxListView)
         async with self._inbox_lock:
             if not self._ui_ready or self._shutting_down:
                 return
             filtered = self._filtered_conversations()
+            desired_ids = [str(conversation.id) for conversation in filtered]
+            old_items = list(inbox.children)
+            if all(isinstance(item, ConversationItem) for item in old_items):
+                old_rows = list(old_items)
+            else:
+                old_rows = []
+            old_ids = [item.conversation_id for item in old_rows]
             previous_id = self._selected_id or self._highlighted_id
+            expected_index = next(
+                (p for p, conversation_id in enumerate(desired_ids) if conversation_id == previous_id),
+                None,
+            )
+            if expected_index is None and filtered:
+                expected_index = 0
+            expected_highlight = (
+                desired_ids[expected_index] if expected_index is not None else None
+            )
+            highlight_ok = (
+                inbox.index == expected_index
+                and self._highlighted_id == expected_highlight
+                and [item.conversation_id for item in old_rows if item.highlighted]
+                == ([expected_highlight] if expected_highlight is not None else [])
+            )
+            if (
+                len(old_rows) == len(old_items) == len(filtered)
+                and old_ids == desired_ids
+                and highlight_ok
+                and all(
+                    item.title_text == str(conversation.title)
+                    and item.preview_text == preview_text(str(conversation.preview))
+                    for item, conversation in zip(old_rows, filtered)
+                )
+            ):
+                self._visible_conversations = filtered
+                self._update_static_text(
+                    self.query_one("#inbox-count", Static),
+                    Text(f"{len(filtered)}/{len(self._conversations)}"),
+                    layout=False,
+                )
+                return
+
             had_focus = inbox.has_focus
             scroll_offset = inbox.scroll_offset
-            await inbox.clear()
-            self._visible_conversations = filtered
-            items = [ConversationItem(c) for c in filtered]
-            if items:
-                await inbox.extend(items)
-            index = next(
-                (p for p, c in enumerate(filtered) if c.id == previous_id), None,
+            anchor_id, anchor_offset = self._inbox_anchor(inbox)
+            order_changed = old_ids != desired_ids or len(old_rows) != len(old_items)
+            old_by_id = {item.conversation_id: item for item in old_rows}
+            reusable = (
+                bool(old_rows)
+                and len(old_by_id) == len(old_rows)
+                and len(set(desired_ids)) == len(desired_ids)
+                and any(conversation_id in old_by_id for conversation_id in desired_ids)
             )
-            if index is None and filtered:
-                index = 0
-            inbox.index = index
-            self._highlighted_id = str(filtered[index].id) if index is not None else None
-            count = self.query_one("#inbox-count", Static)
-            count.update(Text(f"{len(filtered)}/{len(self._conversations)}"))
-            if had_focus:
-                inbox.focus()
-            self.call_after_refresh(self._restore_inbox_scroll, inbox, scroll_offset)
 
-    def _restore_inbox_scroll(self, inbox: ListView, offset: Offset) -> None:
+            inbox._highlight_suspensions += 1
+            try:
+                if not reusable:
+                    if old_items:
+                        await inbox.remove_children(old_items)
+                    current = [ConversationItem(conversation) for conversation in filtered]
+                    if current:
+                        await inbox.extend(current)
+                else:
+                    current = list(old_rows)
+                    for position, conversation in enumerate(filtered):
+                        conversation_id = str(conversation.id)
+                        if (
+                            position < len(current)
+                            and current[position].conversation_id == conversation_id
+                        ):
+                            item = current[position]
+                        else:
+                            item = old_by_id.get(conversation_id)
+                            if item is not None:
+                                old_position = current.index(item)
+                                inbox.move_child(item, before=current[position])
+                                current.pop(old_position)
+                                current.insert(position, item)
+                            else:
+                                item = ConversationItem(conversation)
+                                if position < len(current):
+                                    await inbox.mount(item, before=current[position])
+                                else:
+                                    await inbox.mount(item)
+                                current.insert(position, item)
+                        item.update_conversation(conversation)
+                    removals = current[len(filtered):]
+                    if removals:
+                        await inbox.remove_children(removals)
+                    current = current[:len(filtered)]
+
+                self._visible_conversations = filtered
+                index = expected_index
+                inbox.index = index
+                self._highlighted_id = (
+                    str(filtered[index].id) if index is not None else None
+                )
+                for position, item in enumerate(current):
+                    highlighted = position == index
+                    if item.highlighted != highlighted:
+                        item.highlighted = highlighted
+            finally:
+                inbox._highlight_suspensions -= 1
+
+            self._update_static_text(
+                self.query_one("#inbox-count", Static),
+                Text(f"{len(filtered)}/{len(self._conversations)}"),
+                layout=False,
+            )
+            if had_focus and self.focused is None:
+                inbox.focus()
+            if order_changed and (anchor_id is not None or scroll_offset.y > 0):
+                self.call_after_refresh(
+                    self._restore_inbox_scroll,
+                    inbox,
+                    scroll_offset,
+                    anchor_id,
+                    anchor_offset,
+                )
+
+    def _restore_inbox_scroll(
+        self,
+        inbox: ListView,
+        offset: Offset,
+        anchor_id: str | None = None,
+        anchor_offset: int = 0,
+    ) -> None:
         if self._shutting_down or not self._ui_ready:
             return
-        inbox.scroll_to(x=offset.x, y=offset.y, animate=False)
+        y = offset.y
+        if anchor_id is not None:
+            anchor = next(
+                (
+                    item
+                    for item in inbox.children
+                    if isinstance(item, ConversationItem)
+                    and item.conversation_id == anchor_id
+                ),
+                None,
+            )
+            if anchor is not None:
+                y = anchor.virtual_region.y - anchor_offset
+        y = min(max(0, y), max(0, inbox.max_scroll_y))
+        if y != inbox.scroll_offset.y or offset.x != inbox.scroll_offset.x:
+            inbox.scroll_to(
+                x=offset.x, y=y, animate=False, immediate=True, release_anchor=False
+            )
 
     def _save_draft(self) -> None:
         if not self._ui_ready or self._selected_id is None:
@@ -1726,11 +1943,13 @@ class MessengerApp(App[None]):
         target = self._reply_target
         if target is None:
             bar.set_class(False, "visible")
-            bar.update(Text(""))
+            self._update_static_text(bar, Text(""))
         else:
             _, _, reply_to = target
             bar.set_class(True, "visible")
-            bar.update(Text(f"Replying to {reply_to.sender}: {reply_to.text}"))
+            self._update_static_text(
+                bar, Text(f"Replying to {reply_to.sender}: {reply_to.text}")
+            )
         self._update_shortcuts()
 
     def _clear_reply_target(self) -> None:
@@ -4274,13 +4493,23 @@ class MessengerApp(App[None]):
             return
         thread_id = self._selected_id
         title = self._title_for(thread_id) if thread_id is not None else "No conversation open"
-        self.query_one("#chat-title", Static).update(Text(title, style="bold"))
+        self._update_static_text(
+            self.query_one("#chat-title", Static),
+            Text(title, style="bold"),
+            layout=False,
+        )
         composer = self.query_one("#composer", Input)
-        composer.placeholder = (
+        placeholder = (
             f"Message {title}" if thread_id is not None else "Select a conversation to reply"
         )
-        composer.disabled = self._sending or self._transferring or thread_id is None
-        self.screen.set_class(thread_id is not None, "chat-open")
+        if composer.placeholder != placeholder:
+            composer.placeholder = placeholder
+        disabled = self._sending or self._transferring or thread_id is None
+        if composer.disabled != disabled:
+            composer.disabled = disabled
+        chat_open = thread_id is not None
+        if self.screen.has_class("chat-open") != chat_open:
+            self.screen.set_class(chat_open, "chat-open")
         self._update_shortcuts()
 
     def _clear_conversation_view(self) -> ConversationView:
@@ -4343,6 +4572,16 @@ class MessengerApp(App[None]):
             # photos loading above change virtual_size without a render.
             if thread_id in self._history_hold:
                 self.call_after_refresh(self._apply_history_hold, thread_id)
+            return
+        if (
+            not force
+            and not selection_lost
+            and same_thread
+            and cursor_id == self._rendered_cursor_id
+            and self._append_plain_messages(
+                thread_id, messages, cursor_id, preserve_scroll=preserve_scroll
+            )
+        ):
             return
         view = self.query_one("#conversation", ConversationView)
         scroll_offset = view.scroll_offset if preserve_scroll and same_thread else None
@@ -4502,6 +4741,65 @@ class MessengerApp(App[None]):
         else:
             self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
         self.call_after_refresh(self._schedule_media_cull)
+
+    def _append_plain_messages(
+        self,
+        thread_id: str,
+        messages: list[Message],
+        cursor_id: str | None,
+        *,
+        preserve_scroll: bool,
+    ) -> bool:
+        """Mount only plain messages appended to an unchanged prefix."""
+        old_messages = self._current_messages
+        added = messages[len(old_messages):]
+        if (
+            self._rendered_thread_id != thread_id
+            or thread_id in self._history_hold
+            or not old_messages
+            or not added
+            or messages[:len(old_messages)] != old_messages
+        ):
+            return False
+        old_ids = {str(message.id) for message in old_messages}
+        added_ids = [str(message.id) for message in added]
+        if (
+            any(not message.id or message.attachment_id for message in added)
+            or len(set(added_ids)) != len(added_ids)
+            or old_ids.intersection(added_ids)
+        ):
+            return False
+
+        view = self.query_one("#conversation", ConversationView)
+        scroll_offset = view.scroll_offset if preserve_scroll else None
+        was_at_bottom = preserve_scroll and not self._selection_owns_scroll() and (
+            view.is_pinned or view.scroll_offset.y >= view.max_scroll_y
+        )
+        previous_top = view.children[-1] if view.children else None
+        for message in added:
+            key = (str(message.id), "", 0)
+            widget = self._build_message_widget(message, cursor_id, key)
+            self._message_widgets[key] = widget
+            if previous_top is not None:
+                view.mount(widget, after=previous_top)
+            else:
+                view.mount(widget, before=0)
+            previous_top = widget
+
+        self._current_messages = list(messages)
+        self._rendered_thread_id = thread_id
+        self._rendered_cursor_id = cursor_id
+        self._update_shortcuts()
+        self._update_history_status()
+        if scroll_offset is None or was_at_bottom:
+            self.call_after_refresh(self._scroll_to_end, thread_id)
+        elif thread_id in self._history_hold:
+            self.call_after_refresh(self._apply_history_hold, thread_id)
+        else:
+            self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
+        if any(message.attachment_id for message in messages):
+            self.call_after_refresh(self._schedule_media_cull)
+        return True
 
     def _update_single(
         self,
@@ -4816,10 +5114,11 @@ class MessengerApp(App[None]):
         self._conversation_generation += 1
         generation = self._conversation_generation
         self._refreshing = True
-        self._set_status(
-            "Connecting..." if connecting else "Refreshing conversations...",
-            tone="busy", priority=0, force=manual,
-        )
+        if connecting or manual:
+            self._set_status(
+                "Connecting..." if connecting else "Refreshing conversations...",
+                tone="busy", priority=0, force=manual,
+            )
         conversations: list[Conversation] | None = None
         error: Exception | None = None
         try:
@@ -4858,9 +5157,11 @@ class MessengerApp(App[None]):
         if changed:
             await self._rebuild_inbox()
             self._set_chat_chrome()
+        # A refresh that works again clears its own earlier error, nothing else.
+        recovered = str(self.query_one("#status", Static).content).startswith("Refresh failed")
         self._set_status(
             f"{len(self._conversations)} conversations. Enter opens a chat; / searches.",
-            tone="ok", priority=1 if manual else 0,
+            tone="ok", priority=1 if manual else 0, force=recovered,
         )
         return True
 
@@ -4947,6 +5248,28 @@ class MessengerApp(App[None]):
                 != audio.cache_key
             ):
                 self._stop_audio(restore=False)
+        cursor_id = (
+            self._message_cursor_id
+            if self._message_cursor_thread_id == thread_id
+            else None
+        )
+        selection_stable = (
+            cursor_id == self._rendered_cursor_id
+            and not (self._message_cursor_thread_id is not None and cursor_id is None)
+            and (
+                cursor_id is None
+                or any(message.id == cursor_id for message in new_messages)
+            )
+        )
+        if (
+            self._rendered_thread_id == thread_id
+            and new_messages == self._current_messages
+            and selection_stable
+        ):
+            if thread_id in self._history_hold:
+                self.call_after_refresh(self._apply_history_hold, thread_id)
+            self._retry_pending_media_after_refresh(thread_id, new_messages)
+            return
         for old in self._current_messages:
             if not old.attachment_id or not old.id:
                 continue
@@ -4987,31 +5310,41 @@ class MessengerApp(App[None]):
             return
         status = self.query_one("#history-status", Static)
         thread_id = self._selected_id
+        force = bool(self._history_hold)
         if thread_id is None or self._rendered_thread_id != thread_id:
-            status.update(Text(""))
+            self._update_static_text(status, Text(""), force=force)
             status.set_class(False, "-loading")
             status.set_class(False, "-error")
             return
         if thread_id in self._history_loading:
-            status.update(Text("Loading older messages…", style="#5eead4"))
+            self._update_static_text(
+                status, Text("Loading older messages…", style="#5eead4"), force=force
+            )
             status.set_class(True, "-loading")
             status.set_class(False, "-error")
             return
         status.set_class(False, "-loading")
         if thread_id in self._history_exhausted:
-            status.update(Text("Start of conversation", style="#86aeb2"))
+            self._update_static_text(
+                status, Text("Start of conversation", style="#86aeb2"), force=force
+            )
             status.set_class(False, "-error")
             return
         error = self._history_error.get(thread_id)
         if error is not None:
-            status.update(Text(f"{error} — scroll up to retry", style="#fecdd3"))
+            self._update_static_text(
+                status, Text(f"{error} — scroll up to retry", style="#fecdd3"),
+                force=force,
+            )
             status.set_class(True, "-error")
             return
         status.set_class(False, "-error")
         if not self._current_messages:
-            status.update(Text("Scroll up to load messages", style="#86aeb2"))
+            self._update_static_text(
+                status, Text("Scroll up to load messages", style="#86aeb2"), force=force
+            )
         else:
-            status.update(Text(""))
+            self._update_static_text(status, Text(""), force=force)
 
     def _can_load_history(self, thread_id: str) -> bool:
         """True when a history request may be started for this thread."""
@@ -5485,7 +5818,9 @@ class MessengerApp(App[None]):
         self._history_loading.add(thread_id)
         self._update_history_status()
         status = self.query_one("#history-status", Static)
-        status.update(Text("Finishing setup…", style="#5eead4"))
+        self._update_static_text(
+            status, Text("Finishing setup…", style="#5eead4")
+        )
         try:
             result: RestoreResult | None = None
             error: Exception | None = None
