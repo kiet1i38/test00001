@@ -343,8 +343,9 @@ def get_display_pixel_size(
 INLINE_IMAGE_MAX_PX = get_display_pixel_size(80, 16, floor_width=1280, floor_height=960)
 VIEWER_IMAGE_MAX_PX = get_display_pixel_size(200, 50, floor_width=2560, floor_height=1600)
 
-# Maximum number of decoded inline images kept in memory (LRU eviction).
-MAX_DECODED_IMAGES = 40
+# Shared byte budget for decoded inline photos and video posters. Wanted
+# images are never evicted, so this can be exceeded by the visible work set.
+MAX_DECODED_IMAGE_BYTES = 96 * 1024 * 1024
 
 
 def load_display_image(

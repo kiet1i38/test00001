@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -156,6 +158,17 @@ async def _open_media(app: MessengerApp, pilot, attachment_id: str, thread: str 
     await pilot.pause(0.1)
     await app._open_conversation(thread)
     key = media_cache_key(thread, attachment_id)
+    await _until(pilot, lambda: key in app._media_ready and key in app._media_poster_images)
+    await pilot.pause(0.15)
+
+
+async def _open_media_at_top(app: MessengerApp, pilot, attachment_id: str) -> None:
+    await pilot.pause(0.1)
+    await app._open_conversation("t1")
+    view = app.query_one("#conversation", ConversationView)
+    view.release_anchor()
+    view.scroll_to(y=0, animate=False)
+    key = media_cache_key("t1", attachment_id)
     await _until(pilot, lambda: key in app._media_ready and key in app._media_poster_images)
     await pilot.pause(0.15)
 
@@ -580,7 +593,7 @@ def test_kitty_double_buffer_100_frames_delete_balance_and_raw_rgb():
     widget = InlineVideoWidget(app, cell_size=Size(2, 2), pixel_size=(20, 40), kitty=True)
     max_allocated = 0
     for index in range(100):
-        frame = VideoFrame(index / 15, 2, 2, bytes([index % 256, 0, 0, 255] * 4))
+        frame = VideoFrame(index / 15, 2, 2, bytes([index % 256, 0, 0] * 4))
         widget.submit_frame(frame)
         list(widget._kitty_segments())
         callbacks, app.callbacks = app.callbacks, []
@@ -604,10 +617,42 @@ def test_kitty_double_buffer_100_frames_delete_balance_and_raw_rgb():
     assert len(transmitted_ids) == 100
     assert len(deleted_ids) == len(transmitted_ids)
     assert set(deleted_ids) == set(transmitted_ids)
+    payloads = 0
+    for match in re.finditer(
+        r"\x1b_G([^;\x1b]*);([A-Za-z0-9+/=]+)\x1b\\", output
+    ):
+        fields = dict(
+            field.split("=", 1) for field in match.group(1).split(",") if "=" in field
+        )
+        if fields.get("a") != "t":
+            continue
+        assert fields.get("s") == "2"
+        assert fields.get("v") == "2"
+        raw = zlib.decompress(base64.b64decode(match.group(2)))
+        assert len(raw) == int(fields["s"]) * int(fields["v"]) * 3
+        payloads += 1
+    assert payloads == 100
     assert "f=24" in output and "o=z" in output
     assert "f=100" not in output
     assert max_allocated <= 2
     assert widget.allocated_image_ids == frozenset()
+
+
+def test_placeholder_line_contains_only_placeholder_and_diacritic_groups():
+    from textual_image.renderable.tgp import _NUMBER_TO_DIACRITIC
+
+    widget = InlineVideoWidget(
+        _CaptureApp(), cell_size=Size(3, 2), pixel_size=(6, 4), kitty=True
+    )
+    line = widget._placeholder_line(0x12345678, 1)
+    diacritics = {chr(value) for value in _NUMBER_TO_DIACRITIC}
+    assert len(line) == 12
+    for offset in range(0, len(line), 4):
+        group = line[offset : offset + 4]
+        assert ord(group[0]) == 0x10EEEE
+        assert len(group[1:]) == 3
+        assert set(group[1:]) <= diacritics
+    widget.cleanup()
 
 
 def test_media_argument_safety_and_audio_flags(media_files):
@@ -626,7 +671,7 @@ def test_media_argument_safety_and_audio_flags(media_files):
     assert "--ao=null" in audio
 
 
-async def test_modal_pause_resume_and_scrolled_out_drawing(media_files):
+async def test_modal_pause_resume_and_scrolled_out_stop(media_files):
     path = media_files["main"]
     messages = [_message("v", "a", path)] + [
         Message("Ann", f"line {index}", id=f"line-{index}") for index in range(35)
@@ -634,7 +679,7 @@ async def test_modal_pause_resume_and_scrolled_out_drawing(media_files):
     backend = _Backend(messages, {"a": path})
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
-        await _open_media(app, pilot, "a")
+        await _open_media_at_top(app, pilot, "a")
         view = app.query_one("#conversation", ConversationView)
         _select(app, pilot, "v")
         view.release_anchor()
@@ -660,18 +705,69 @@ async def test_modal_pause_resume_and_scrolled_out_drawing(media_files):
         await _until(pilot, lambda: app._modal_depth == 0)
         assert not player.paused
 
+        message_widget = player.message_widget
+        height_before = message_widget.region.height
+        children = _children(player)
         view.scroll_to(y=view.max_scroll_y, animate=False)
-        await pilot.pause(0.25)
-        assert player.drawing_paused
-        displayed = player.widget.frames_displayed
-        position = player.position()
-        await pilot.pause(0.35)
-        assert player.widget.frames_displayed == displayed
-        assert player.position() > position
+        await _until(pilot, lambda: app._inline_player is None)
+        assert player.stopped
+        _assert_reaped(player, children)
+        assert message_widget._inline_widget is None
+        assert message_widget._image_widget is not None or message_widget._media_placeholder is not None
+        assert "press o to play" in (message_widget._media_text or "")
+        assert message_widget.region.height == height_before
+
+
+async def test_scrolled_out_stop_restores_poster_and_o_restarts(media_files):
+    path = media_files["main"]
+    messages = [_message("v", "a", path)] + [
+        Message("Ann", f"line {index}", id=f"line-{index}") for index in range(35)
+    ]
+    backend = _Backend(messages, {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media_at_top(app, pilot, "a")
+        view = app.query_one("#conversation", ConversationView)
+        _select(app, pilot, "v")
         view.scroll_to(y=0, animate=False)
-        await pilot.pause(0.35)
-        assert not player.drawing_paused
-        assert player.widget.frames_displayed > displayed
+        await pilot.pause(0.2)
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2)
+        message_widget = player.message_widget
+        height_before = message_widget.region.height
+
+        viewport = view.scrollable_content_region
+        distance = player.widget.region.bottom - viewport.y
+        view.scroll_to(y=view.scroll_y + max(0, distance - 1), animate=False)
+        await pilot.pause(0.3)
+        assert app._inline_player is player
+        assert not player.stopped
+
+        children = _children(player)
+        viewport = view.scrollable_content_region
+        distance = player.widget.region.bottom - viewport.y
+        view.scroll_to(y=view.scroll_y + max(0, distance), animate=False)
+        await _until(pilot, lambda: app._inline_player is None)
+        assert player.stopped
+        _assert_reaped(player, children)
+        assert message_widget._inline_widget is None
+        assert message_widget._image_widget is not None
+        assert message_widget._image_widget.is_mounted
+        assert "press o to play" in (message_widget._media_text or "")
+        assert message_widget.region.height == height_before
+
+        view.scroll_to(y=0, animate=False)
+        await pilot.pause(0.3)
+        assert app._inline_player is None
+        assert message_widget._image_widget is not None
+        await pilot.press("o")
+        await _until(
+            pilot,
+            lambda: app._inline_player is not None and app._inline_player is not player,
+        )
+        assert not app._inline_player.stopped
         app._stop_inline()
 
 

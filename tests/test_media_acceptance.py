@@ -145,7 +145,10 @@ def _images(app: MessengerApp, identifier: str) -> list:
     return [
         widget._image_widget
         for widget in _widgets(app, identifier)
-        if widget._image_widget is not None and widget._image_widget.is_mounted
+        if widget._image_widget is not None
+        and widget._image_widget.is_mounted
+        and widget._image_widget.region.width > 0
+        and widget._image_widget.region.height > 0
     ]
 
 
@@ -166,27 +169,42 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         view = app.query_one("#conversation", ConversationView)
         await pilot.pause(0.2)
         await app._open_conversation("t1")
+        view.release_anchor()
+        view.scroll_to(y=0, animate=False)
+        await _until(pilot, lambda: bool(_images(app, "mt")))
+        assert _images(app, "mt")
+        view.release_anchor()
+        view.scroll_to(y=max(0, _widgets(app, "al")[0].virtual_region.y - 5), animate=False)
         await _until(
             pilot,
-            lambda: all(_images(app, i) for i in ("mt", "al", "mg", "mo", "mv"))
-            and len(_images(app, "al")) == 2
+            lambda: len(_images(app, "al")) == 2
             and "fail" in _text(app, "mb").lower(),
         )
-        await pilot.pause(0.3)
-        assert all(_images(app, i) for i in ("mt", "al", "mg", "mo", "mv"))
-        assert backend.downloads[0] == "vid"
-        assert len(backend.downloads) == len(set(backend.downloads))
-        assert view.max_scroll_y - view.scroll_y <= 1
-        assert "Shared" not in _text(app, "mv") + _text(app, "al") + _text(app, "mg")
-        assert "my caption" in _text(app, "mo")
-        assert "0:12" in _text(app, "mv")
-        assert "GIF" in _text(app, "mg")
-        assert "❤\ufe0f" in _text(app, "mh")
+        view.release_anchor()
+        view.scroll_to(y=max(0, _widgets(app, "mo")[0].virtual_region.y - 5), animate=False)
+        await _until(pilot, lambda: bool(_images(app, "mo")))
         photo_region = _images(app, "mo")[0].region
         assert photo_region.height <= 16 and photo_region.width > 0
         photo_pixels = _widgets(app, "mo")[0]._media_image
         assert photo_pixels.size[1] > photo_pixels.size[0]
         assert photo_pixels.size[1] >= 600
+        view.release_anchor()
+        view.scroll_to(y=max(0, _widgets(app, "mv")[0].virtual_region.y - 5), animate=False)
+        await _until(
+            pilot,
+            lambda: all(_images(app, i) for i in ("mo", "mv")),
+        )
+        await pilot.pause(0.3)
+        assert "top" in backend.downloads
+        assert len(backend.downloads) == len(set(backend.downloads))
+        assert "Shared" not in _text(app, "mv") + _text(app, "al") + _text(app, "mg")
+        assert "my caption" in _text(app, "mo")
+        assert "0:12" in _text(app, "mv")
+        assert "GIF" in _text(app, "mg")
+        assert "❤\ufe0f" in _text(app, "mh")
+        view.scroll_to(y=view.max_scroll_y, animate=False)
+        await pilot.pause(0.3)
+        assert view.max_scroll_y - view.scroll_y <= 1
 
         composer = app.query_one("#composer", Input)
         composer.value = "draft"
@@ -264,6 +282,10 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
     async with app2.run_test(size=(120, 40)) as pilot:
         await pilot.pause(0.2)
         await app2._open_conversation("t1")
-        await _until(pilot, lambda: _images(app2, "mv") and _images(app2, "mt"))
+        await _until(pilot, lambda: bool(_images(app2, "mv")))
         assert "vid" not in backend2.downloads
+        view2 = app2.query_one("#conversation", ConversationView)
+        view2.release_anchor()
+        view2.scroll_to(y=0, animate=False)
+        await _until(pilot, lambda: bool(_images(app2, "mt")))
         assert "top" not in backend2.downloads

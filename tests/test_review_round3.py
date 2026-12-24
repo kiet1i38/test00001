@@ -196,8 +196,9 @@ def test_photo_viewer_loads_own_image_off_thread(tmp_path, monkeypatch):
 
 
 def test_inline_image_memory_bound(tmp_path, monkeypatch):
-    """Item 1: at most ~40 decoded inline images kept in memory."""
+    """Item 1: decoded inline images stay within the shared byte budget."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr("m_tui.app.MAX_DECODED_IMAGE_BYTES", 500_000)
     backend = DemoBackend()
     app = make_app(backend)
 
@@ -219,10 +220,8 @@ def test_inline_image_memory_bound(tmp_path, monkeypatch):
                 # Trigger decode via the proper path (which calls LRU eviction).
                 await app._do_load_media_image(cache_key, app._media_ready[cache_key])
 
-            # After the fix, there should be an eviction mechanism.
-            assert len(app._media_images) <= 40, (
-                f"memory bound not enforced: {len(app._media_images)} images"
-            )
+            assert len(app._media_images) < 50
+            assert sum(app._media_decoded_bytes.values()) <= 500_000
 
     asyncio.run(run_test())
 
@@ -750,12 +749,18 @@ async def test_scroll_anchor_when_image_above_loads(tmp_path, monkeypatch):
     )
 
     app = make_app(backend)
-    async with app.run_test(size=(80, 14)) as pilot:
+    async with app.run_test(size=(80, 24)) as pilot:
         await open_thread(app, pilot, "alice")
+        view = app.query_one("#conversation", ConversationView)
+        view.release_anchor()
+        image_widget = next(
+            widget for widget in app._message_widgets.values()
+            if widget.message.attachment_id == att_id
+        )
+        view.scroll_to(y=image_widget.virtual_region.y, animate=False)
         await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=10.0)
         await settle(pilot)
 
-        view = app.query_one("#conversation", ConversationView)
         # Scroll to the middle.
         view.scroll_to(y=10, animate=False)
         await settle(pilot)

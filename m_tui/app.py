@@ -26,6 +26,7 @@ from .actions import ConfirmUnsendDialog, EmojiPicker, PinDialog, TransferDialog
 from .inline_video import InlineVideoController, InlineVideoWidget
 from .media import (
     MAX_AUTO_DOWNLOAD_BYTES,
+    MAX_DECODED_IMAGE_BYTES,
     MediaError,
     build_mpv_args,
     delete_cached_media,
@@ -180,6 +181,7 @@ def _kind_label(kind: str, detected: str = "") -> str:
 
 
 _MAX_MEDIA_DOWNLOAD_ATTEMPTS = 3
+_MEDIA_WORK_WINDOW = 36
 _UNKNOWN_ATTACHMENT_ERROR = "unknown attachment for this conversation"
 
 
@@ -215,6 +217,7 @@ class MessageWidget(Vertical):
         media_text: str | None = None,
         media_image: object | None = None,
         media_kind: str = "",
+        media_cell_size: tuple[int, int] | None = None,
     ) -> None:
         super().__init__(classes="message-widget")
         self.message = message
@@ -227,9 +230,11 @@ class MessageWidget(Vertical):
         self._media_text = media_text
         self._media_image = media_image
         self._media_kind = media_kind
+        self._media_cell_size = media_cell_size
         self._image_widget: ImageWidget | None = None
         self._inline_widget: InlineVideoWidget | None = None
         self._hint_widget: Static | None = None
+        self._media_placeholder: Static | None = None
         self.set_class(selected, "-selected")
         if album_size > 1:
             self.set_class(True, "-album")
@@ -237,6 +242,8 @@ class MessageWidget(Vertical):
     def compose(self) -> ComposeResult:
         message = self.message
         self._hint_widget = None
+        self._image_widget = None
+        self._media_placeholder = None
         if message.reply_to is not None:
             yield Static(
                 Text(f"Reply to {message.reply_to.sender}: {message.reply_to.text}", style="#86aeb2"),
@@ -259,15 +266,24 @@ class MessageWidget(Vertical):
                 line.append(text)
         yield Static(line, classes="message-line", markup=False)
         if (
-            (self._media_image is not None or self._inline_widget is not None)
-            and self._media_kind in {"image", "gif", "video"}
-        ):
+            self._media_image is not None
+            or self._inline_widget is not None
+            or self._media_cell_size is not None
+        ) and self._media_kind in {"image", "gif", "video"}:
             if self._inline_widget is not None:
-                self._image_widget = None
                 yield self._inline_widget
-            else:
+            elif self._media_image is not None:
                 self._image_widget = ImageWidget(self._media_image, classes="message-media")
+                if self._media_cell_size is not None:
+                    self._image_widget.styles.width = self._media_cell_size[0]
+                    self._image_widget.styles.height = self._media_cell_size[1]
                 yield self._image_widget
+            else:
+                placeholder = Static("", classes="message-media media-cull-placeholder")
+                placeholder.styles.width = self._media_cell_size[0]
+                placeholder.styles.height = self._media_cell_size[1]
+                self._media_placeholder = placeholder
+                yield placeholder
             if self._media_kind in {"gif", "video"} and self._media_text:
                 self._hint_widget = Static(
                     Text(self._media_text, style="#86aeb2"),
@@ -306,6 +322,7 @@ class MessageWidget(Vertical):
         media_text: str | None = None,
         media_image: object | None = None,
         media_kind: str = "",
+        media_cell_size: tuple[int, int] | None = None,
     ) -> bool:
         """Update in place. Returns True if a recompose is needed.
 
@@ -319,6 +336,7 @@ class MessageWidget(Vertical):
             and media_text == self._media_text
             and media_image is self._media_image
             and media_kind == self._media_kind
+            and media_cell_size == self._media_cell_size
             and album_index == self._album_index
             and album_size == self._album_size
         ):
@@ -330,6 +348,7 @@ class MessageWidget(Vertical):
         old_message = self.message
         old_media_image = self._media_image
         old_media_kind = self._media_kind
+        old_media_cell_size = self._media_cell_size
         old_album_size = self._album_size
 
         self.message = message
@@ -339,6 +358,7 @@ class MessageWidget(Vertical):
         self._media_text = media_text
         self._media_image = media_image
         self._media_kind = media_kind
+        self._media_cell_size = media_cell_size
         self.set_class(selected, "-selected")
         self.set_class(album_size > 1, "-album")
 
@@ -350,6 +370,7 @@ class MessageWidget(Vertical):
                 (bool(old_message.reactions) != bool(message.reactions))
                 or ((old_message.reply_to is None) != (message.reply_to is None))
                 or (old_album_size != album_size)
+                or (old_media_cell_size != media_cell_size)
                 or ((old_message.unsent) != (message.unsent))
             )
             if not structure_changed:
@@ -510,6 +531,8 @@ class MessageWidget(Vertical):
             return
         self._inline_widget = None
         player.cleanup()
+        self._media_cell_size = (player.cell_width, player.cell_height)
+        self._media_placeholder = None
         if self._media_image is not None:
             poster = ImageWidget(self._media_image, classes="message-media")
             poster.styles.width = player.cell_width
@@ -517,7 +540,11 @@ class MessageWidget(Vertical):
             self._image_widget = poster
             self.mount(poster, before=player)
         else:
-            self._image_widget = None
+            placeholder = Static("", classes="message-media media-cull-placeholder")
+            placeholder.styles.width = player.cell_width
+            placeholder.styles.height = player.cell_height
+            self._media_placeholder = placeholder
+            self.mount(placeholder, before=player)
         player.remove()
         self.update_media_hint(poster_hint)
 
@@ -624,6 +651,14 @@ class ConversationView(VerticalScroll):
         handler = getattr(self.app, "_on_history_virtual_size_changed", None)
         if handler is not None:
             handler(delta)
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if round(old_value) == round(new_value):
+            return
+        handler = getattr(self.app, "_on_conversation_scroll", None)
+        if handler is not None:
+            handler()
 
 
 class ComposerInput(Input):
@@ -971,6 +1006,7 @@ class MessengerApp(App[None]):
         self._media_images: dict[str, PILImage.Image] = {}
         self._media_poster: dict[str, Path] = {}
         self._media_poster_images: dict[str, PILImage.Image] = {}
+        self._media_poster_failed: set[str] = set()
         self._media_duration: dict[str, float] = {}
         self._media_detected: dict[str, str] = {}
         self._media_loading: set[str] = set()
@@ -985,6 +1021,27 @@ class MessengerApp(App[None]):
         self._media_queue_thread: str | None = None
         self._media_worker_running = False
         self._media_worker_paused = False
+        self._media_wanted: set[str] = set()
+        self._media_wanted_widgets: set[tuple[str, str, int]] = set()
+        self._media_active: set[str] = set()
+        self._media_active_widgets: set[tuple[str, str, int]] = set()
+        self._media_manual_wanted: set[str] = set()
+        self._media_manual_widgets: set[tuple[str, str, int]] = set()
+        self._media_viewer_key: str | None = None
+        self._media_viewer_widget: tuple[str, str, int] | None = None
+        self._media_cull_timer: Timer | None = None
+        self._media_wanted_clock = 0
+        self._media_last_wanted: dict[str, int] = {}
+        self._media_decoded_bytes: dict[str, int] = {}
+        self._media_cell_sizes: dict[
+            tuple[str, str, str, int], tuple[int, int]
+        ] = {}
+        self._media_cell_width: int | None = None
+        self._media_displayed: set[tuple[str, str, str, int]] = set()
+        self._media_decode_workers: dict[str, object] = {}
+        self._media_decode_threads: dict[str, str] = {}
+        self._media_load_tokens: dict[str, int] = {}
+        self._media_load_token_counter = 0
         self._album_cursor: dict[str, int] = {}
         self._kitty_graphics = _kitty_graphics_supported()
         self._inline_player: InlineVideoController | None = None
@@ -1000,6 +1057,7 @@ class MessengerApp(App[None]):
         self._history_generation = 0
         # thread_id -> (widget_key, row_offset_within_viewport)
         self._history_hold: dict[str, tuple[tuple[str, str, int], int]] = {}
+        self._history_scroll_adjustment = False
         self._last_history_key_time = 0.0
 
     def compose(self) -> ComposeResult:
@@ -1059,6 +1117,12 @@ class MessengerApp(App[None]):
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
             self._refresh_timer = None
+        if self._media_cull_timer is not None:
+            self._media_cull_timer.stop()
+            self._media_cull_timer = None
+        for worker in self._media_decode_workers.values():
+            worker.cancel()
+        self._media_decode_workers.clear()
         async with self._backend_lock:
             if self._close_started:
                 return
@@ -1082,6 +1146,7 @@ class MessengerApp(App[None]):
                     player.position(),
                     generation,
                 )
+            self._schedule_media_cull()
 
     def _apply_responsive(self) -> None:
         self.screen.set_class(self._width < self.NARROW_WIDTH, "narrow")
@@ -1311,11 +1376,331 @@ class MessengerApp(App[None]):
     def _cache_key_for(self, message: Message) -> str:
         return media_cache_key(str(self._selected_id or ""), str(message.attachment_id))
 
-    def _media_display_for(self, message: Message) -> tuple[str | None, object | None, str]:
+    @staticmethod
+    def _media_item_key(
+        cache_key: str, widget_key: tuple[str, str, int]
+    ) -> tuple[str, str, str, int]:
+        """Identify one media region, including its album occurrence."""
+        return (cache_key, widget_key[0], widget_key[1], widget_key[2])
+
+    def _media_widget_wanted(
+        self, widget_key: tuple[str, str, int], cache_key: str
+    ) -> bool:
+        if widget_key in self._media_active_widgets:
+            return True
+        if widget_key in self._media_manual_widgets:
+            return True
+        if widget_key == self._media_viewer_widget:
+            return True
+        player = self._inline_player
+        return bool(
+            player is not None
+            and not player.stopped
+            and player.thread_id == self._selected_id
+            and player.cache_key == cache_key
+            and player.message_widget.widget_key == widget_key
+        )
+
+    def _media_key_wanted(self, cache_key: str) -> bool:
+        """True when this key may start work in the current layout pass."""
+        if cache_key in self._media_active or cache_key in self._media_manual_wanted:
+            return True
+        if cache_key == self._media_viewer_key:
+            return True
+        player = self._inline_player
+        return bool(
+            player is not None
+            and not player.stopped
+            and player.thread_id == self._selected_id
+            and player.cache_key == cache_key
+        )
+
+    def _media_protected_keys(self) -> set[str]:
+        keys = self._media_wanted | self._media_manual_wanted
+        if self._media_viewer_key is not None:
+            keys.add(self._media_viewer_key)
+        player = self._inline_player
+        if (
+            player is not None
+            and not player.stopped
+            and player.thread_id == self._selected_id
+        ):
+            keys.add(player.cache_key)
+        return keys
+
+    def _schedule_media_cull(self) -> None:
+        """Trailing-edge debounce; the final scroll position always wins."""
+        if not self._ui_ready or self._shutting_down:
+            return
+        if self._media_cull_timer is not None:
+            self._media_cull_timer.stop()
+        self._media_cull_timer = self.set_timer(0.1, self._media_cull_timer_fired)
+
+    def _media_cull_timer_fired(self) -> None:
+        self._media_cull_timer = None
+        self._recompute_media_wanted()
+
+    def _reset_media_culling(self, previous_thread: str | None) -> None:
+        if self._media_cull_timer is not None:
+            self._media_cull_timer.stop()
+            self._media_cull_timer = None
+        self._media_wanted.clear()
+        self._media_wanted_widgets.clear()
+        self._media_active.clear()
+        self._media_active_widgets.clear()
+        self._media_manual_wanted.clear()
+        self._media_manual_widgets.clear()
+        self._media_viewer_key = None
+        self._media_viewer_widget = None
+        if previous_thread is None:
+            return
+        for cache_key, thread_id in list(self._media_decode_threads.items()):
+            if thread_id != previous_thread:
+                continue
+            self._media_load_tokens.pop(cache_key, None)
+            self._media_image_loading.discard(cache_key)
+            self._media_decode_threads.pop(cache_key, None)
+            worker = self._media_decode_workers.pop(cache_key, None)
+            if worker is not None:
+                worker.cancel()
+
+    def _remember_media_cell_sizes(self) -> None:
+        thread_id = self._selected_id
+        if thread_id is None or self._rendered_thread_id != thread_id:
+            return
+        view = self.query_one("#conversation", ConversationView)
+        width = view.content_region.width or view.size.width
+        if width > 0 and self._media_cell_width not in {None, width}:
+            # Cell sizes from the old geometry must not pin the new layout.
+            self._media_cell_sizes.clear()
+            for widget in self._message_widgets.values():
+                widget._media_cell_size = None
+                if widget._image_widget is not None:
+                    widget._image_widget.styles.width = "auto"
+                    widget._image_widget.styles.height = "auto"
+        if width > 0:
+            self._media_cell_width = width
+        for widget_key, widget in self._message_widgets.items():
+            image = widget._image_widget
+            if not widget.message.attachment_id or image is None:
+                continue
+            size = image.content_region.size
+            if size.width <= 0 or size.height <= 0:
+                size = image.outer_size
+            if size.width <= 0 or size.height <= 0:
+                continue
+            cache_key = media_cache_key(thread_id, str(widget.message.attachment_id))
+            item_key = self._media_item_key(cache_key, widget_key)
+            cell_size = (size.width, size.height)
+            self._media_cell_sizes[item_key] = cell_size
+            self._media_displayed.add(item_key)
+            widget._media_cell_size = cell_size
+
+    def _media_display_for_widget(
+        self, message: Message, widget_key: tuple[str, str, int]
+    ) -> tuple[str | None, object | None, str, tuple[int, int] | None]:
+        media_text, media_image, media_kind = self._media_display_for(
+            message, widget_key=widget_key
+        )
+        cache_key = media_cache_key(
+            str(self._selected_id or ""), str(message.attachment_id)
+        )
+        item_key = self._media_item_key(cache_key, widget_key)
+        return media_text, media_image, media_kind, self._media_cell_sizes.get(item_key)
+
+    def _update_media_widget(self, widget: MessageWidget) -> None:
+        thread_id = self._selected_id
+        if thread_id is None or self._rendered_thread_id != thread_id:
+            return
+        media_text, media_image, media_kind, cell_size = (
+            self._media_display_for_widget(widget.message, widget.widget_key)
+        )
+        if media_image is None:
+            _cleanup_image_widget(widget._image_widget)
+        widget.update(
+            widget.message,
+            selected=widget._selected,
+            album_index=widget._album_index,
+            album_size=widget._album_size,
+            media_text=media_text,
+            media_image=media_image,
+            media_kind=media_kind,
+            media_cell_size=cell_size,
+        )
+
+    def _refresh_media_item(self, thread_id: str, cache_key: str) -> None:
+        """Repaint only rows for one attachment, never the whole message list."""
+        if (
+            self._shutting_down
+            or self._selected_id != thread_id
+            or self._rendered_thread_id != thread_id
+        ):
+            return
+        for widget in list(self._message_widgets.values()):
+            attachment_id = str(widget.message.attachment_id)
+            if attachment_id and media_cache_key(thread_id, attachment_id) == cache_key:
+                self._update_media_widget(widget)
+        self._schedule_media_cull()
+
+    def _recompute_media_wanted(self) -> None:
+        thread_id = self._selected_id
+        if (
+            not self._ui_ready
+            or self._shutting_down
+            or thread_id is None
+            or self._rendered_thread_id != thread_id
+        ):
+            return
+        view = self.query_one("#conversation", ConversationView)
+        viewport_height = (
+            view.scrollable_content_region.height
+            or view.content_region.height
+            or view.size.height
+        )
+        if viewport_height <= 0:
+            return
+        widgets = list(self._message_widgets.values())
+        if widgets and view.virtual_size.height <= 0:
+            # A freshly opened chat has no trustworthy geometry yet. Layout
+            # notifications will schedule another pass; do not enqueue all.
+            return
+        self._remember_media_cell_sizes()
+        scroll_y = view.scroll_offset.y
+        viewport_bottom = scroll_y + viewport_height
+
+        # Inline playback survives partial overlap and popup modals, but a
+        # completely off-screen player is stopped and restored to its poster.
+        player = self._inline_player
+        if player is not None and not player.stopped and not self._modal_depth:
+            region = player.widget.region
+            viewport = view.scrollable_content_region
+            partly_visible = (
+                region.width <= 0
+                or region.height <= 0
+                or (
+                    region.right > viewport.x
+                    and region.x < viewport.right
+                    and region.bottom > viewport.y
+                    and region.y < viewport.bottom
+                )
+            )
+            if not partly_visible:
+                self._stop_inline(restore=True, release_manual=True)
+
+        extended_top = scroll_y - 1.5 * viewport_height
+        extended_bottom = scroll_y + 2.5 * viewport_height
+        wanted_entries: list[
+            tuple[int, float, float, int, Message, str, tuple[str, str, int]]
+        ] = []
+        for index, (message, widget_key, _album_index, _album_size) in enumerate(
+            self._compute_widget_keys(self._current_messages)
+        ):
+            if not message.attachment_id or message.unsent:
+                continue
+            if (message.attachment_kind or "file") not in {"image", "video"}:
+                continue
+            widget = self._message_widgets.get(widget_key)
+            if widget is None:
+                continue
+            region = widget.virtual_region
+            if region.height <= 0:
+                continue
+            if region.y >= extended_bottom or region.bottom <= extended_top:
+                continue
+            if region.y < viewport_bottom and region.bottom > scroll_y:
+                distance = 0.0
+            elif region.bottom <= scroll_y:
+                distance = float(scroll_y - region.bottom)
+            else:
+                distance = float(region.y - viewport_bottom)
+            center_distance = abs(
+                region.y + region.height / 2 - (scroll_y + viewport_height / 2)
+            )
+            cache_key = media_cache_key(thread_id, str(message.attachment_id))
+            wanted_entries.append(
+                (
+                    0 if distance == 0 else 1,
+                    distance,
+                    center_distance,
+                    index,
+                    message,
+                    cache_key,
+                    widget_key,
+                )
+            )
+        wanted_entries.sort(key=lambda item: item[:4])
+        active_entries = wanted_entries[:_MEDIA_WORK_WINDOW]
+        old_active_widgets = set(self._media_active_widgets)
+        self._media_wanted = {item[5] for item in wanted_entries}
+        self._media_wanted_widgets = {item[6] for item in wanted_entries}
+        self._media_active = {item[5] for item in active_entries}
+        self._media_active_widgets = {item[6] for item in active_entries}
+        self._media_wanted_clock += 1
+        for cache_key in self._media_protected_keys():
+            self._media_last_wanted[cache_key] = self._media_wanted_clock
+
+        # Queued but not-started work leaves with the wanted set. Remaining
+        # entries are reprioritized visible-first, then by distance.
+        self._media_queue[:] = [
+            entry for entry in self._media_queue
+            if entry[0] == thread_id and self._media_key_wanted(entry[2])
+        ]
+        priority: dict[str, int] = {}
+        for index, item in enumerate(active_entries):
+            priority.setdefault(item[5], index)
+        self._media_queue.sort(key=lambda entry: priority.get(entry[2], len(priority)))
+
+        affected_widgets = (
+            old_active_widgets
+            | self._media_active_widgets
+            | self._media_manual_widgets
+        )
+        if self._media_viewer_widget is not None:
+            affected_widgets.add(self._media_viewer_widget)
+        view_height = view.content_region.height or viewport_height
+        was_at_bottom = view.is_pinned or (
+            scroll_y + view_height >= view.virtual_size.height - 2
+        )
+        if not was_at_bottom:
+            for widget_key in affected_widgets:
+                widget = self._message_widgets.get(widget_key)
+                if widget is not None and widget.virtual_region.bottom <= scroll_y:
+                    self._capture_history_hold(thread_id)
+                    break
+
+        # Start work in priority order before updating any rows. Mounting is
+        # still decided per widget region, independently for album items.
+        for (
+            _visible,
+            _distance,
+            _center,
+            _index,
+            message,
+            _cache_key,
+            widget_key,
+        ) in active_entries:
+            self._media_display_for(message, widget_key=widget_key)
+        self._media_queue.sort(key=lambda entry: priority.get(entry[2], len(priority)))
+        for widget_key, widget in list(self._message_widgets.items()):
+            if widget_key in affected_widgets:
+                self._update_media_widget(widget)
+        self._evict_decoded_images()
+        if was_at_bottom:
+            self.call_after_refresh(self._scroll_to_end, thread_id)
+        elif thread_id in self._history_hold:
+            self.call_after_refresh(self._apply_history_hold, thread_id)
+        self.call_after_refresh(self._remember_media_cell_sizes)
+
+    def _media_display_for(
+        self,
+        message: Message,
+        *,
+        widget_key: tuple[str, str, int] | None = None,
+    ) -> tuple[str | None, object | None, str]:
         """Return (hint_text, PIL_image_or_None, kind) for a message.
 
-        Checks the disk cache first: if a cache file exists, it is
-        used without any RPC. Image decode happens off-thread.
+        All loading side effects are gated by the current wanted set. Disk
+        cache hits never require an RPC, and image decode happens off-thread.
         """
         if not message.attachment_id or message.unsent:
             return None, None, ""
@@ -1326,6 +1711,10 @@ class MessengerApp(App[None]):
             player is not None
             and not player.stopped
             and player.matches(str(self._selected_id or ""), str(message.id), cache_key)
+            and (
+                widget_key is None
+                or player.message_widget.widget_key == widget_key
+            )
         ):
             return (
                 player.hint_text,
@@ -1336,24 +1725,28 @@ class MessengerApp(App[None]):
         if kind in {"audio", "file", ""}:
             name = message.text or "attachment"
             return f"File: {name}, press F5 to save", None, "file"
-
         if kind not in {"image", "video"}:
             return f"File: {message.text or 'attachment'}, press F5 to save", None, "file"
-
         if cache_key in self._media_retry_pending:
             label = "photo" if kind == "image" else "video"
             return f"Loading {label}...", None, kind
-
         if cache_key in self._media_failed:
             label = "Photo" if kind == "image" else "Video"
             reason = self._media_errors.get(cache_key, "")
             detail = f": {reason}" if reason else ""
             return f"{label} failed to load{detail}. Press o to retry.", None, kind
 
-        # check disk cache before anything else.
-        if cache_key not in self._media_ready:
+        wanted = self._media_key_wanted(cache_key)
+        show_image = (
+            wanted
+            if widget_key is None
+            else self._media_widget_wanted(widget_key, cache_key)
+        )
+        if cache_key not in self._media_ready and wanted:
             self._try_load_from_disk_cache(message, cache_key, kind)
-
+        if cache_key in self._media_revalidating:
+            label = "photo" if kind == "image" else "video"
+            return f"Loading {label}...", None, kind
         if cache_key in self._media_ready:
             detected = self._media_detected.get(cache_key, kind)
             is_video = detected in {"gif", "video"} or kind == "video"
@@ -1363,50 +1756,59 @@ class MessengerApp(App[None]):
                 if duration is not None and duration > 0:
                     hint = f"\u25b6 {label} {format_duration(duration)}, press o to play"
                 else:
-                    # Duration unknown — omit it instead of showing 0:00.
                     hint = f"\u25b6 {label}, press o to play"
-                poster_img = self._media_poster_images.get(cache_key)
-                if poster_img is not None:
-                    return hint, poster_img, "video"
-                if cache_key not in self._media_image_loading:
-                    self._load_poster_image_off_thread(cache_key)
-                return hint, None, "video"
-            # Image: return the loaded PIL image.
-            img = self._media_images.get(cache_key)
+                poster_img = self._media_poster_images.get(cache_key) if show_image else None
+                if (
+                    wanted
+                    and self._media_poster_images.get(cache_key) is None
+                    and cache_key not in self._media_poster_failed
+                    and cache_key not in self._media_image_loading
+                ):
+                    self._load_media_image_off_thread(
+                        cache_key,
+                        thread_id=str(self._selected_id or ""),
+                        attachment_id=str(message.attachment_id),
+                    )
+                return hint, poster_img, "video"
+            img = self._media_images.get(cache_key) if show_image else None
             if img is not None:
                 return None, img, "image"
-            if cache_key not in self._media_image_loading:
-                self._load_media_image_off_thread(cache_key)
+            if (
+                wanted
+                and self._media_images.get(cache_key) is None
+                and cache_key not in self._media_image_loading
+            ):
+                self._load_media_image_off_thread(
+                    cache_key,
+                    thread_id=str(self._selected_id or ""),
+                    attachment_id=str(message.attachment_id),
+                )
             return "Loading photo...", None, "image"
-
         if cache_key in self._media_loading:
             label = "photo" if kind == "image" else "video"
             return f"Loading {label}...", None, kind
-
         if self._eligible_for_auto_download(message):
-            self._enqueue_media_download(message)
+            if wanted:
+                self._enqueue_media_download(message)
             label = "photo" if kind == "image" else "video"
             return f"Loading {label}...", None, kind
-
         label = "Photo" if kind == "image" else "Video"
         return f"{label} not downloaded. Press o to fetch.", None, kind
 
     def _try_load_from_disk_cache(self, message: Message, cache_key: str, kind: str) -> None:
-        """reuse an existing cache file without any RPC."""
+        """Reuse an existing cache file without any RPC, only when wanted."""
         thread_id = self._selected_id
-        if thread_id is None:
+        if thread_id is None or not self._media_key_wanted(cache_key):
             return
         path = media_cache_path(thread_id, str(message.attachment_id))
         if not path.exists():
             return
-        # Touch mtime so the cap behaves as LRU.
         try:
             path.touch()
         except OSError:
             pass
         self._media_ready[cache_key] = path
         self._media_revalidating.add(cache_key)
-        # Detect type off-thread and load the display image.
         self.run_worker(
             self._revalidate_cached_media(thread_id, str(message.attachment_id), cache_key, path),
             name="m-tui-media-revalidate",
@@ -1420,125 +1822,230 @@ class MessengerApp(App[None]):
             data = await run_off_ui(lambda: path.read_bytes())
             detected = await run_off_ui(detect_media_kind, data)
             self._media_detected[cache_key] = detected
-            if detected in {"gif", "video"}:
-                if ffmpeg_available():
-                    try:
-                        duration = await run_off_ui(probe_video_duration, path)
-                        self._media_duration[cache_key] = duration
-                        poster = poster_cache_path(thread_id, attachment_id)
-                        if not poster.exists():
-                            await run_off_ui(extract_poster_frame, path, poster)
-                        self._media_poster[cache_key] = poster
-                        poster.touch()
-                    except MediaError:
-                        pass
-            self._load_media_image_off_thread(cache_key)
-            if thread_id == self._selected_id:
-                self._refresh_message_render(force=True)
+            if (
+                detected in {"gif", "video"}
+                and thread_id == self._selected_id
+                and self._media_key_wanted(cache_key)
+                and ffmpeg_available()
+            ):
+                try:
+                    duration = await run_off_ui(probe_video_duration, path)
+                    self._media_duration[cache_key] = duration
+                    poster = poster_cache_path(thread_id, attachment_id)
+                    if not poster.exists():
+                        await run_off_ui(extract_poster_frame, path, poster)
+                    self._media_poster[cache_key] = poster
+                    poster.touch()
+                except MediaError:
+                    pass
+            self._load_media_image_off_thread(
+                cache_key, thread_id=thread_id, attachment_id=attachment_id
+            )
+            self._refresh_media_item(thread_id, cache_key)
         except Exception:
             self._media_failed.add(cache_key)
             self._media_ready.pop(cache_key, None)
-            if thread_id == self._selected_id:
-                self._refresh_message_render(force=True)
+            self._refresh_media_item(thread_id, cache_key)
         finally:
             self._media_revalidating.discard(cache_key)
 
-    def _load_media_image_off_thread(self, cache_key: str) -> None:
-        """decode the display image off the UI thread."""
+    def _load_media_image_off_thread(
+        self,
+        cache_key: str,
+        *,
+        thread_id: str | None = None,
+        attachment_id: str | None = None,
+    ) -> None:
+        """Decode one wanted display image or poster off the UI thread."""
         path = self._media_ready.get(cache_key)
-        if path is None or cache_key in self._media_image_loading:
+        thread_id = thread_id or self._selected_id
+        if (
+            path is None
+            or thread_id is None
+            or thread_id != self._selected_id
+            or not self._media_key_wanted(cache_key)
+            or cache_key in self._media_image_loading
+            or self._shutting_down
+        ):
             return
         self._media_image_loading.add(cache_key)
-        self.run_worker(
-            self._do_load_media_image(cache_key, path),
+        self._media_decode_threads[cache_key] = thread_id
+        self._media_load_token_counter += 1
+        token = self._media_load_token_counter
+        self._media_load_tokens[cache_key] = token
+        worker = self.run_worker(
+            self._do_load_media_image(
+                cache_key,
+                path,
+                thread_id=thread_id,
+                attachment_id=attachment_id,
+                token=token,
+            ),
             name="m-tui-media-image",
             exclusive=False,
             exit_on_error=False,
         )
+        self._media_decode_workers[cache_key] = worker
 
-    async def _do_load_media_image(self, cache_key: str, path: Path) -> None:
-        """Decode the display image off-thread.
+    @staticmethod
+    def _decoded_image_size(image: PILImage.Image) -> int:
+        return image.width * image.height * len(image.getbands())
 
-        For videos/GIFs, only the poster frame is decoded — never the video
-        file itself (Pillow cannot decode MP4). A missing or failed poster
-        is NOT a failure: the play hint still shows and 'o' still works.
+    def _store_decoded_image(
+        self, cache_key: str, image: PILImage.Image, *, poster: bool
+    ) -> None:
+        if poster:
+            self._media_images.pop(cache_key, None)
+            self._media_poster_images[cache_key] = image
+            self._media_poster_failed.discard(cache_key)
+        else:
+            self._media_poster_images.pop(cache_key, None)
+            self._media_images[cache_key] = image
+        self._media_decoded_bytes[cache_key] = self._decoded_image_size(image)
+
+    def _evict_decoded_images_lru(self, keep_key: str | None = None) -> None:
+        """Compatibility name for the shared wanted-aware byte budget."""
+        self._evict_decoded_images()
+
+    def _evict_decoded_images(self) -> None:
+        """Evict non-wanted decodes, least recently wanted first.
+
+        Photos and posters share one 96 MiB budget. If wanted items alone
+        exceed it they are all retained rather than causing an evict/reload
+        loop. Disk files remain cached and are never removed here.
         """
+        keys = list(dict.fromkeys([*self._media_images, *self._media_poster_images]))
+        total = 0
+        for cache_key in keys:
+            image = self._media_images.get(cache_key) or self._media_poster_images.get(cache_key)
+            if image is None:
+                continue
+            size = self._media_decoded_bytes.get(cache_key)
+            if size is None:
+                size = self._decoded_image_size(image)
+                self._media_decoded_bytes[cache_key] = size
+            total += size
+        if total <= MAX_DECODED_IMAGE_BYTES:
+            return
+        protected = self._media_protected_keys()
+        candidates = sorted(
+            (key for key in keys if key not in protected),
+            key=lambda key: (self._media_last_wanted.get(key, 0), key),
+        )
+        victims: list[str] = []
+        for cache_key in candidates:
+            if total <= MAX_DECODED_IMAGE_BYTES:
+                break
+            size = self._media_decoded_bytes.get(cache_key, 0)
+            self._media_images.pop(cache_key, None)
+            self._media_poster_images.pop(cache_key, None)
+            self._media_decoded_bytes.pop(cache_key, None)
+            total -= size
+            victims.append(cache_key)
+        thread_id = self._selected_id
+        if thread_id is not None:
+            for cache_key in victims:
+                self._refresh_media_item(thread_id, cache_key)
+
+    async def _do_load_media_image(
+        self,
+        cache_key: str,
+        path: Path,
+        *,
+        thread_id: str | None = None,
+        attachment_id: str | None = None,
+        token: int | None = None,
+    ) -> None:
+        """Decode an image, or obtain and decode a video/GIF poster."""
+        thread_id = thread_id or self._selected_id
         detected = self._media_detected.get(cache_key, "image")
+
+        def current() -> bool:
+            return bool(
+                token is None
+                or (
+                    self._media_load_tokens.get(cache_key) == token
+                    and thread_id == self._selected_id
+                    and not self._shutting_down
+                )
+            )
+
         try:
             if detected in {"gif", "video"}:
-                # Video/GIF: load only the poster frame, never the video file.
+                if not current() or not self._media_key_wanted(cache_key):
+                    return
                 poster_path = self._media_poster.get(cache_key)
+                if poster_path is None and thread_id is not None and attachment_id is not None:
+                    if self._media_duration.get(cache_key) is None and ffmpeg_available():
+                        try:
+                            self._media_duration[cache_key] = await run_off_ui(
+                                probe_video_duration, path
+                            )
+                        except MediaError:
+                            pass
+                    poster_path = poster_cache_path(thread_id, attachment_id)
+                    if not poster_path.exists():
+                        await run_off_ui(extract_poster_frame, path, poster_path)
+                    self._media_poster[cache_key] = poster_path
                 if poster_path is not None and poster_path.exists():
                     try:
                         poster_img = await run_off_ui(load_display_image, poster_path)
-                        self._media_poster_images[cache_key] = poster_img
-                    except MediaError:
-                        # Poster failed — still playable via 'o', just no picture.
-                        pass
-                # Do NOT mark as failed — the video is still playable.
+                        if current():
+                            self._store_decoded_image(cache_key, poster_img, poster=True)
+                            self._evict_decoded_images()
+                    except Exception:
+                        if current():
+                            self._media_poster_failed.add(cache_key)
             else:
-                # Image: decode the image file directly.
                 img = await run_off_ui(load_display_image, path)
-                self._media_images[cache_key] = img
-                self._evict_decoded_images_lru(cache_key)
-        except MediaError:
-            # Only images can fail here; videos/GIFs never reach this branch.
-            if detected not in {"gif", "video"}:
-                self._media_failed.add(cache_key)
+                if current():
+                    self._store_decoded_image(cache_key, img, poster=False)
+                    self._evict_decoded_images()
+        except Exception as exc:
+            if current():
+                if detected in {"gif", "video"}:
+                    self._media_poster_failed.add(cache_key)
+                else:
+                    self._media_failed.add(cache_key)
+                    self._media_errors[cache_key] = self._exception_text(exc)
         finally:
-            self._media_image_loading.discard(cache_key)
-            if self._selected_id is not None:
-                self._refresh_message_render(force=True)
-
-    def _evict_decoded_images_lru(self, keep_key: str) -> None:
-        """Bound memory: keep at most MAX_DECODED_IMAGES decoded images.
-
-        Evicts the ones farthest from the current view (by message order).
-        """
-        from .media import MAX_DECODED_IMAGES
-
-        if len(self._media_images) <= MAX_DECODED_IMAGES:
-            return
-        # Build ordered list of cache keys by message position.
-        ordered_keys: list[str] = []
-        for msg in self._current_messages:
-            if msg.attachment_id:
-                ck = self._cache_key_for(msg)
-                if ck in self._media_images and ck not in ordered_keys:
-                    ordered_keys.append(ck)
-        # Add any remaining keys not in current messages.
-        for ck in self._media_images:
-            if ck not in ordered_keys:
-                ordered_keys.append(ck)
-        # Evict from the start (farthest from view = oldest messages).
-        while len(self._media_images) > MAX_DECODED_IMAGES and ordered_keys:
-            victim = ordered_keys.pop(0)
-            if victim != keep_key:
-                self._media_images.pop(victim, None)
+            if token is None or self._media_load_tokens.get(cache_key) == token:
+                self._media_load_tokens.pop(cache_key, None)
+                self._media_image_loading.discard(cache_key)
+                self._media_decode_threads.pop(cache_key, None)
+                self._media_decode_workers.pop(cache_key, None)
+                if thread_id is not None:
+                    self._refresh_media_item(thread_id, cache_key)
 
     def _load_poster_image_off_thread(self, cache_key: str) -> None:
-        """Load the poster image off-thread for videos."""
-        poster_path = self._media_poster.get(cache_key)
-        if poster_path is None or cache_key in self._media_image_loading:
-            return
-        self._media_image_loading.add(cache_key)
-        self.run_worker(
-            self._do_load_poster_image(cache_key, poster_path),
-            name="m-tui-poster-image",
-            exclusive=False,
-            exit_on_error=False,
+        """Compatibility wrapper; posters use the same decode path/budget."""
+        thread_id = self._media_decode_threads.get(cache_key) or self._selected_id
+        attachment_id = next(
+            (
+                str(message.attachment_id)
+                for message in self._current_messages
+                if message.attachment_id
+                and media_cache_key(str(thread_id or ""), str(message.attachment_id)) == cache_key
+            ),
+            None,
+        )
+        self._load_media_image_off_thread(
+            cache_key, thread_id=thread_id, attachment_id=attachment_id
         )
 
     async def _do_load_poster_image(self, cache_key: str, poster_path: Path) -> None:
+        """Direct poster decode retained for callers of the old helper."""
+        thread_id = self._selected_id
         try:
             img = await run_off_ui(load_display_image, poster_path)
-            self._media_poster_images[cache_key] = img
-        except MediaError:
-            pass
+            self._store_decoded_image(cache_key, img, poster=True)
+            self._evict_decoded_images()
+        except Exception:
+            self._media_poster_failed.add(cache_key)
         finally:
             self._media_image_loading.discard(cache_key)
-            if self._selected_id is not None:
-                self._refresh_message_render(force=True)
+            if thread_id is not None:
+                self._refresh_media_item(thread_id, cache_key)
 
     def _eligible_for_auto_download(self, message: Message) -> bool:
         if not message.attachment_id or message.unsent:
@@ -1556,6 +2063,8 @@ class MessengerApp(App[None]):
         if thread_id is None or not message.attachment_id:
             return
         cache_key = self._cache_key_for(message)
+        if not self._media_key_wanted(cache_key):
+            return
         if (
             cache_key in self._media_ready
             or cache_key in self._media_loading
@@ -1567,8 +2076,7 @@ class MessengerApp(App[None]):
             self._media_queue_thread = thread_id
         entry = (thread_id, str(message.attachment_id), cache_key)
         if entry not in self._media_queue:
-            # Newest first: insert at the front.
-            self._media_queue.insert(0, entry)
+            self._media_queue.append(entry)
         if not self._media_worker_running:
             self._media_worker_running = True
             self.run_worker(
@@ -1598,14 +2106,30 @@ class MessengerApp(App[None]):
                     break
                 if thread_id != self._selected_id:
                     continue
+                if not self._media_key_wanted(cache_key):
+                    continue
                 if cache_key in self._media_ready:
                     continue
+                message = next(
+                    (
+                        item for item in self._current_messages
+                        if str(item.attachment_id) == attachment_id and not item.unsent
+                    ),
+                    None,
+                )
+                if message is not None and media_cache_path(thread_id, attachment_id).exists():
+                    self._try_load_from_disk_cache(message, cache_key, "image")
+                    continue
                 self._media_loading.add(cache_key)
-                self._refresh_message_render(force=True)
+                self._refresh_media_item(thread_id, cache_key)
                 error: Exception | None = None
                 try:
                     async with self._backend_lock:
-                        if self._shutting_down or thread_id != self._selected_id:
+                        if (
+                            self._shutting_down
+                            or thread_id != self._selected_id
+                            or not self._media_key_wanted(cache_key)
+                        ):
                             continue
                         await self._ensure_started_locked()
                         self._media_download_attempts[cache_key] = (
@@ -1621,13 +2145,14 @@ class MessengerApp(App[None]):
                     await run_off_ui(lambda: tmp.unlink(missing_ok=True))
                     # Check the message wasn't unsent during the download.
                     # If it was, discard the result entirely.
-                    msg_still_valid = any(
-                        m.attachment_id == attachment_id and not m.unsent
-                        for m in self._current_messages
-                    )
-                    if not msg_still_valid and thread_id == self._selected_id:
-                        # Message was unsent or removed during download.
-                        continue
+                    if thread_id == self._selected_id:
+                        msg_still_valid = any(
+                            m.attachment_id == attachment_id and not m.unsent
+                            for m in self._current_messages
+                        )
+                        if not msg_still_valid:
+                            # Message was unsent or removed during download.
+                            continue
                     detected = await run_off_ui(detect_media_kind, data)
                     stored = await run_off_ui(store_in_cache, thread_id, attachment_id, data)
                     # Keep bytes in cache even if chat changed.
@@ -1637,20 +2162,29 @@ class MessengerApp(App[None]):
                     self._media_download_attempts.pop(cache_key, None)
                     self._media_retry_pending.pop(cache_key, None)
                     self._media_manual_retry.discard(cache_key)
-                    if detected in {"gif", "video"}:
-                        if ffmpeg_available():
-                            try:
-                                duration = await run_off_ui(probe_video_duration, stored)
-                                self._media_duration[cache_key] = duration
-                                poster = poster_cache_path(thread_id, attachment_id)
-                                await run_off_ui(extract_poster_frame, stored, poster)
-                                self._media_poster[cache_key] = poster
-                            except Exception:
-                                # Poster/duration are nice-to-have; a failure
-                                # here must never mark the download as failed.
-                                pass
-                    # Load the display image off-thread.
-                    self._load_media_image_off_thread(cache_key)
+                    if (
+                        detected in {"gif", "video"}
+                        and thread_id == self._selected_id
+                        and self._media_key_wanted(cache_key)
+                        and ffmpeg_available()
+                    ):
+                        try:
+                            duration = await run_off_ui(probe_video_duration, stored)
+                            self._media_duration[cache_key] = duration
+                            poster = poster_cache_path(thread_id, attachment_id)
+                            await run_off_ui(extract_poster_frame, stored, poster)
+                            self._media_poster[cache_key] = poster
+                        except Exception:
+                            # Poster/duration are nice-to-have; a failure
+                            # here must never mark the download as failed.
+                            pass
+                    # Load only current, wanted media; old-chat results stay
+                    # on disk without decoding or repainting the new chat.
+                    self._load_media_image_off_thread(
+                        cache_key,
+                        thread_id=thread_id,
+                        attachment_id=attachment_id,
+                    )
                 except Exception as exc:
                     error = exc
                 finally:
@@ -1684,7 +2218,7 @@ class MessengerApp(App[None]):
                             force=True,
                         )
                         self._media_manual_retry.discard(cache_key)
-                self._refresh_message_render(force=True)
+                self._refresh_media_item(thread_id, cache_key)
         finally:
             self._media_worker_running = False
             # Resume if entries remain and no modal is open.
@@ -1745,6 +2279,11 @@ class MessengerApp(App[None]):
         if thread_id is None or not message.attachment_id:
             return
         cache_key = self._cache_key_for(message)
+        self._media_manual_wanted.add(cache_key)
+        self._media_poster_failed.discard(cache_key)
+        widget = self._message_widget_for(message)
+        if widget is not None:
+            self._media_manual_widgets.add(widget.widget_key)
         if (
             cache_key in self._media_failed
             or cache_key in self._media_retry_pending
@@ -1754,8 +2293,14 @@ class MessengerApp(App[None]):
         self._media_errors.pop(cache_key, None)
         self._media_retry_pending.pop(cache_key, None)
         self._media_failed.discard(cache_key)
-        self._enqueue_media_download(message)
-        self._refresh_message_render(force=True)
+        if cache_key not in self._media_ready:
+            self._try_load_from_disk_cache(
+                message, cache_key, message.attachment_kind or "file"
+            )
+        if cache_key not in self._media_ready:
+            self._enqueue_media_download(message)
+        self._refresh_media_item(thread_id, cache_key)
+        self._schedule_media_cull()
 
     def _invalidate_media_for_unsent(self, thread_id: str, message: Message) -> None:
         """delete cached media using the PREVIOUS attachment ids."""
@@ -1774,6 +2319,7 @@ class MessengerApp(App[None]):
         self._media_images.pop(cache_key, None)
         self._media_poster.pop(cache_key, None)
         self._media_poster_images.pop(cache_key, None)
+        self._media_poster_failed.discard(cache_key)
         self._media_duration.pop(cache_key, None)
         self._media_detected.pop(cache_key, None)
         self._media_failed.discard(cache_key)
@@ -1783,6 +2329,35 @@ class MessengerApp(App[None]):
         self._media_manual_retry.discard(cache_key)
         self._media_loading.discard(cache_key)
         self._media_image_loading.discard(cache_key)
+        self._media_queue[:] = [
+            entry for entry in self._media_queue if entry[2] != cache_key
+        ]
+        self._media_wanted.discard(cache_key)
+        self._media_active.discard(cache_key)
+        self._media_manual_wanted.discard(cache_key)
+        self._media_decoded_bytes.pop(cache_key, None)
+        self._media_last_wanted.pop(cache_key, None)
+        for item_key in list(self._media_cell_sizes):
+            if item_key[0] == cache_key:
+                self._media_cell_sizes.pop(item_key, None)
+        self._media_displayed = {
+            item_key for item_key in self._media_displayed
+            if item_key[0] != cache_key
+        }
+        for widget_key in list(
+            self._media_wanted_widgets
+            | self._media_active_widgets
+            | self._media_manual_widgets
+        ):
+            if widget_key[:2] == (str(message.id), str(message.attachment_id)):
+                self._media_wanted_widgets.discard(widget_key)
+                self._media_active_widgets.discard(widget_key)
+                self._media_manual_widgets.discard(widget_key)
+        self._media_load_tokens.pop(cache_key, None)
+        worker = self._media_decode_workers.pop(cache_key, None)
+        if worker is not None:
+            worker.cancel()
+        self._media_decode_threads.pop(cache_key, None)
 
     # -- message rendering -------------------------------------------------
 
@@ -2050,6 +2625,11 @@ class MessengerApp(App[None]):
             message = album_parts[active_idx]
 
         cache_key = self._cache_key_for(message)
+        self._media_manual_wanted.add(cache_key)
+        self._media_poster_failed.discard(cache_key)
+        selected_widget = self._message_widget_for(message)
+        if selected_widget is not None:
+            self._media_manual_widgets.add(selected_widget.widget_key)
 
         if cache_key in self._media_failed:
             self._retry_media_download(message)
@@ -2117,6 +2697,9 @@ class MessengerApp(App[None]):
                     tone="error", priority=2, force=True,
                 )
                 return
+            self._media_viewer_key = cache_key
+            if selected_widget is not None:
+                self._media_viewer_widget = selected_widget.widget_key
             await self._push_modal(
                 PhotoViewer(viewer_img),
                 thread_id,
@@ -2128,6 +2711,9 @@ class MessengerApp(App[None]):
             self._set_status("Press F5 to save this attachment.", priority=1, force=True)
 
     async def _photo_viewer_closed(self, thread_id: str, message_id: str) -> None:
+        self._media_viewer_key = None
+        self._media_viewer_widget = None
+        self._schedule_media_cull()
         self.call_after_refresh(self._restore_action_focus, thread_id, message_id)
 
     def _message_widget_for(self, message: Message) -> MessageWidget | None:
@@ -2160,14 +2746,27 @@ class MessengerApp(App[None]):
             max(1, cell_size.height * max(1, cell.height)),
         )
 
-    def _stop_inline(self, *, restore: bool = True) -> None:
+    def _stop_inline(
+        self, *, restore: bool = True, release_manual: bool = False
+    ) -> None:
         self._inline_pending_resize = None
         player = self._inline_player
         if player is None:
             return
+        widget = player.message_widget
+        if release_manual:
+            self._media_manual_wanted.discard(player.cache_key)
+            self._media_manual_widgets.discard(widget.widget_key)
+        if restore and player.thread_id == self._selected_id:
+            cell_size = (player.widget.cell_width, player.widget.cell_height)
+            item_key = self._media_item_key(player.cache_key, widget.widget_key)
+            self._media_cell_sizes[item_key] = cell_size
+            self._media_displayed.add(item_key)
+            widget._media_cell_size = cell_size
         self._inline_player = None
         player.stop(restore=restore)
         self._update_shortcuts()
+        self._schedule_media_cull()
 
     def _inline_stopped(self, player: InlineVideoController) -> None:
         if self._inline_player is player:
@@ -2215,8 +2814,15 @@ class MessengerApp(App[None]):
             return
         self._stop_inline()
         cache_key = media_cache_key(thread_id, str(message.attachment_id))
-        poster_hint = self._media_display_for(message)[0] or "▶ video, press o to play"
+        poster_hint = self._media_display_for(
+            message, widget_key=widget.widget_key
+        )[0] or "▶ video, press o to play"
         cell_size = self._inline_cell_size(widget)
+        item_key = self._media_item_key(cache_key, widget.widget_key)
+        remembered_size = (cell_size.width, cell_size.height)
+        self._media_cell_sizes[item_key] = remembered_size
+        self._media_displayed.add(item_key)
+        widget._media_cell_size = remembered_size
         player = InlineVideoController(
             self,
             widget,
@@ -2689,7 +3295,9 @@ class MessengerApp(App[None]):
 
             previous_widget: MessageWidget | None = None
             for msg, key, album_idx, album_size in entries:
-                media_text, media_image, media_kind = self._media_display_for(msg)
+                media_text, media_image, media_kind, cell_size = (
+                    self._media_display_for_widget(msg, key)
+                )
                 selected = bool(msg.id) and str(msg.id) == cursor_id
                 active_idx = self._album_cursor.get(str(msg.id), 0)
                 is_active = selected and album_idx == active_idx
@@ -2699,7 +3307,7 @@ class MessengerApp(App[None]):
                         msg, selected=selected,
                         album_index=album_idx, album_size=album_size,
                         media_text=media_text, media_image=media_image,
-                        media_kind=media_kind,
+                        media_kind=media_kind, media_cell_size=cell_size,
                     )
                     existing.set_album_active(is_active)
                     previous_widget = existing
@@ -2733,6 +3341,7 @@ class MessengerApp(App[None]):
             self.call_after_refresh(self._apply_history_hold, thread_id)
         else:
             self.call_after_refresh(self._restore_message_scroll, thread_id, scroll_offset)
+        self.call_after_refresh(self._schedule_media_cull)
 
     def _build_message_widget(
         self,
@@ -2742,7 +3351,9 @@ class MessengerApp(App[None]):
         album_index: int = 0,
         album_size: int = 1,
     ) -> MessageWidget:
-        media_text, media_image, media_kind = self._media_display_for(message)
+        media_text, media_image, media_kind, cell_size = (
+            self._media_display_for_widget(message, widget_key)
+        )
         active_album_idx = self._album_cursor.get(str(message.id), 0)
         return MessageWidget(
             message,
@@ -2753,6 +3364,7 @@ class MessengerApp(App[None]):
             media_text=media_text,
             media_image=media_image,
             media_kind=media_kind,
+            media_cell_size=cell_size,
         )
 
     def _compute_widget_keys(
@@ -3046,6 +3658,11 @@ class MessengerApp(App[None]):
         if thread_id is not None:
             self._history_hold.pop(thread_id, None)
 
+    def _on_conversation_scroll(self) -> None:
+        if not self._history_scroll_adjustment:
+            self._release_history_hold()
+        self._schedule_media_cull()
+
     def _on_history_layout_changed(self) -> None:
         """Called by ConversationView._size_updated after super().
 
@@ -3053,6 +3670,7 @@ class MessengerApp(App[None]):
         after the layout pass.  The apply is deferred via
         call_after_refresh so it reads current positions.
         """
+        self._schedule_media_cull()
         thread_id = self._selected_id
         if thread_id is None or thread_id not in self._history_hold:
             return
@@ -3078,7 +3696,11 @@ class MessengerApp(App[None]):
             return
         new_y = max(0, view.scroll_y + delta)
         if new_y != view.scroll_y:
-            view.scroll_y = new_y
+            self._history_scroll_adjustment = True
+            try:
+                view.scroll_y = new_y
+            finally:
+                self._history_scroll_adjustment = False
 
     def _capture_history_hold(self, thread_id: str) -> None:
         """Capture the top-visible widget and its row, right before render.
@@ -3130,10 +3752,14 @@ class MessengerApp(App[None]):
         target_y = max(0, widget.virtual_region.y - row_offset)
         current_y = view.scroll_offset.y
         if current_y != target_y:
-            view.scroll_to(
-                y=target_y, animate=False, immediate=True,
-                release_anchor=False, force=True,
-            )
+            self._history_scroll_adjustment = True
+            try:
+                view.scroll_to(
+                    y=target_y, animate=False, immediate=True,
+                    release_anchor=False, force=True,
+                )
+            finally:
+                self._history_scroll_adjustment = False
             # The compositor map can lag a layout pass; keep re-applying
             # after each refresh while the scroll is still moving so the
             # hold converges once the map catches up.
@@ -3374,6 +4000,7 @@ class MessengerApp(App[None]):
         self._clear_message_selection()
         self._modal_generation += 1
         previous_id = self._selected_id
+        self._reset_media_culling(previous_id)
         self._selected_id = str(thread_id)
         self._highlighted_id = str(thread_id)
         self._message_generation += 1
@@ -3623,6 +4250,7 @@ class MessengerApp(App[None]):
             self._inline_resume_after_modal = False
             # Resume a paused media queue when the modal closes.
             self._resume_media_queue()
+            self._schedule_media_cull()
 
         await self.push_screen(screen, closed)
 
@@ -4013,6 +4641,7 @@ class MessengerApp(App[None]):
             self._clear_reply_target()
             self._clear_message_selection()
             self._modal_generation += 1
+            self._reset_media_culling(self._selected_id)
             self._selected_id = None
             self._message_generation += 1
             self._history_generation += 1
