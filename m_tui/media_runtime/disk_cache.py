@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,14 +23,15 @@ if TYPE_CHECKING:
     from m_tui.media_runtime.viewport import ViewportController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class DiskCacheController:
     conversation_state: ConversationState
-    decoder: DecoderController
+    decoder: DecoderController = field(init=False)
     downloads: DownloadsState
     media_state: MediaState
-    presentation: PresentationController
+    presentation: PresentationController = field(init=False)
     ui: TextualPorts
-    viewport: ViewportController
+    viewport: ViewportController = field(init=False)
 
     def _try_load_from_disk_cache(self, message: Message, cache_key: str, kind: str) -> None:
         """Reuse an existing cache file without any RPC, only when wanted."""

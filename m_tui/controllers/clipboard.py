@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual import events
@@ -41,14 +42,15 @@ def _join_pasted_lines(text: str) -> tuple[str, int]:
     return " ".join(kept), len(kept)
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ClipboardController:
-    attachments: AttachmentsController
-    composer: ComposerController
+    attachments: AttachmentsController = field(init=False)
+    composer: ComposerController = field(init=False)
     composer_state: ComposerState
     conversation_state: ConversationState
     lifecycle: LifecycleState
     resources: RuntimeResources
-    status: StatusController
+    status: StatusController = field(init=False)
     ui: TextualPorts
 
     def _poll_windows_ctrl_v(self) -> None:

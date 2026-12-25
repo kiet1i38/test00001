@@ -332,9 +332,9 @@ async def test_unknown_name_uses_cached_type(
     app = MessengerApp(_EmptyBackend(), demo=True, inline_audio_output="null")
     app._current_messages = [message]
     key = media_cache_key("thread", "attachment")
-    app._media_detected[key] = detected
-    app._media_ready[key] = path
-    assert await app._save_suggestion("thread", "attachment", message) == expected
+    app._media_state.media_detected[key] = detected
+    app._media_state.media_ready[key] = path
+    assert await app._controllers.attachments._save_suggestion("thread", "attachment", message) == expected
 
 
 async def test_backend_collision_reopens_numbered_dialog_without_overwrite(
@@ -351,7 +351,7 @@ async def test_backend_collision_reopens_numbered_dialog_without_overwrite(
     async with app.run_test(size=(100, 32)) as pilot:
         await app._open_conversation("design")
         async with asyncio.timeout(5):
-            while app._rendered_thread_id != "design":
+            while app._conversation_state.rendered_thread_id != "design":
                 await pilot.pause(0.02)
         message = next(
             item for item in app._current_messages if item.attachment_id
@@ -360,13 +360,13 @@ async def test_backend_collision_reopens_numbered_dialog_without_overwrite(
         key = media_cache_key("design", attachment_id)
         async with asyncio.timeout(10):
             while (
-                key not in app._media_ready
-                or app._media_loading
-                or app._media_worker_running
+                key not in app._media_state.media_ready
+                or app._downloads.media_loading
+                or app._downloads.media_worker_running
             ):
                 await pilot.pause(0.02)
 
-        await app._open_save_destination("design", attachment_id)
+        await app._controllers.attachments._open_save_destination("design", attachment_id)
         async with asyncio.timeout(3):
             while not isinstance(app.screen, TransferDialog):
                 await pilot.pause(0.02)
@@ -398,7 +398,7 @@ async def test_backend_collision_reopens_numbered_dialog_without_overwrite(
         await pilot.press("enter")
         numbered = downloads / "race (2).jpg"
         async with asyncio.timeout(5):
-            while not numbered.exists() or app._transferring:
+            while not numbered.exists() or app._composer_state.transferring:
                 await pilot.pause(0.02)
         assert numbered.read_bytes() == backend._threads["design"].attachments[
             attachment_id

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -49,15 +50,16 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class MessagesRenderer:
-    composer: ComposerController
+    composer: ComposerController = field(init=False)
     conversation_state: ConversationState
     history: HistoryController
     history_paint: HistoryPaintController
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    navigation: NavigationController
+    navigation: NavigationController = field(init=False)
     playback: PlaybackController
     presentation: PresentationController
     reply_thumbnails: ReplyThumbnailsController
@@ -181,55 +183,9 @@ class MessagesRenderer:
 
         if thread_id in self.history_state.history_hold:
             self.history_paint._mark_history_paint_pending(thread_id)
-        full_entries = compute_widget_keys(messages)
-        full_units = compute_media_groups(full_entries)
-        full_keys = [key for _, key, _, _ in full_entries]
-        previous_window = (
-            self.history_state.message_window if same_thread else WindowSlice(0, 0, ())
+        full_keys, window, entries, timings, units, desired_keys = self._plan_window(
+            messages, same_thread, view, window_trim, window_ensure, window_grow
         )
-        viewport_rows = (
-            view.scrollable_content_region.height
-            or view.content_region.height
-            or view.size.height
-            or 24
-        )
-        if window_trim:
-            window = trim_window(
-                full_keys,
-                full_units,
-                previous_window,
-                target=self.ui.MESSAGE_WINDOW_TRIM_TARGET(),
-                threshold=self.ui.MESSAGE_WINDOW_TRIM_THRESHOLD(),
-                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
-                viewport_rows=viewport_rows,
-            )
-        elif window_grow or window_ensure is not None:
-            window = grow_window(
-                full_keys,
-                full_units,
-                previous_window,
-                amount=window_grow,
-                ensure=window_ensure,
-                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
-                viewport_rows=viewport_rows,
-            )
-        else:
-            window = reconcile_window(
-                full_keys,
-                full_units,
-                previous_window,
-                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
-                viewport_rows=viewport_rows,
-            )
-        entries = full_entries[window.start : window.end]
-        context_start = max(0, window.start - 1)
-        slice_timings = message_timings(list(messages[context_start : window.end]))
-        timings = slice_timings[window.start - context_start :]
-        units = [
-            [entry_index - window.start for entry_index in unit]
-            for unit in units_for_window(full_units, window)
-        ]
-        desired_keys = [key for _, key, _, _ in entries]
         player = self.resources._inline_player
         if player is not None and (
             not same_thread
@@ -257,32 +213,9 @@ class MessagesRenderer:
             if not messages:
                 view.mount(Static(Text("No messages yet. Say hello.", style="#86aeb2")))
 
-        desired_mode: dict[tuple[str, str, int], str] = {}
-        unit_of_key: dict[tuple[str, str, int], int] = {}
-        for unit_index, unit in enumerate(units):
-            mode = "tile" if len(unit) >= 2 else "single"
-            for entry_index in unit:
-                key = entries[entry_index][1]
-                desired_mode[key] = mode
-                unit_of_key[key] = unit_index
-        group_units = [ui for ui, unit in enumerate(units) if len(unit) >= 2]
-
-        matched: dict[int, MediaGroup] = {}
+        desired_mode, unit_of_key, matched = self._plan_groups(entries, units, same_thread)
         if same_thread:
-            used: set[int] = set()
-            for unit_index in group_units:
-                keys = {entries[i][1] for i in units[unit_index]}
-                best: MediaGroup | None = None
-                best_overlap = 0
-                for group in self.resources._media_groups:
-                    if id(group) in used:
-                        continue
-                    overlap = len(keys & set(group.tile_keys))
-                    if overlap > best_overlap:
-                        best, best_overlap = group, overlap
-                if best is not None:
-                    matched[unit_index] = best
-                    used.add(id(best))
+            used = {id(group) for group in matched.values()}
             # Drop groups that no longer match any desired group.
             for group in list(self.resources._media_groups):
                 if id(group) in used:
@@ -384,6 +317,90 @@ class MessagesRenderer:
                 self.conversation_state.selected_id is not None and self.ui.focused() is None
             ):
                 self.ui.call_after_refresh(self.navigation._restore_composer_focus, thread_id)
+        self._restore_render_scroll(thread_id, scroll_offset, was_at_bottom)
+
+    def _plan_window(self, messages, same_thread, view, window_trim, window_ensure, window_grow):
+        full_entries = compute_widget_keys(messages)
+        full_units = compute_media_groups(full_entries)
+        full_keys = [key for _, key, _, _ in full_entries]
+        previous_window = (
+            self.history_state.message_window if same_thread else WindowSlice(0, 0, ())
+        )
+        viewport_rows = (
+            view.scrollable_content_region.height
+            or view.content_region.height
+            or view.size.height
+            or 24
+        )
+        if window_trim:
+            window = trim_window(
+                full_keys,
+                full_units,
+                previous_window,
+                target=self.ui.MESSAGE_WINDOW_TRIM_TARGET(),
+                threshold=self.ui.MESSAGE_WINDOW_TRIM_THRESHOLD(),
+                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
+                viewport_rows=viewport_rows,
+            )
+        elif window_grow or window_ensure is not None:
+            window = grow_window(
+                full_keys,
+                full_units,
+                previous_window,
+                amount=window_grow,
+                ensure=window_ensure,
+                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
+                viewport_rows=viewport_rows,
+            )
+        else:
+            window = reconcile_window(
+                full_keys,
+                full_units,
+                previous_window,
+                minimum=self.ui.MESSAGE_WINDOW_MINIMUM(),
+                viewport_rows=viewport_rows,
+            )
+        entries = full_entries[window.start : window.end]
+        context_start = max(0, window.start - 1)
+        slice_timings = message_timings(list(messages[context_start : window.end]))
+        timings = slice_timings[window.start - context_start :]
+        units = [
+            [entry_index - window.start for entry_index in unit]
+            for unit in units_for_window(full_units, window)
+        ]
+        desired_keys = [key for _, key, _, _ in entries]
+        return full_keys, window, entries, timings, units, desired_keys
+
+    def _plan_groups(self, entries, units, same_thread: bool):
+        desired_mode: dict[tuple[str, str, int], str] = {}
+        unit_of_key: dict[tuple[str, str, int], int] = {}
+        for unit_index, unit in enumerate(units):
+            mode = "tile" if len(unit) >= 2 else "single"
+            for entry_index in unit:
+                key = entries[entry_index][1]
+                desired_mode[key] = mode
+                unit_of_key[key] = unit_index
+        group_units = [ui for ui, unit in enumerate(units) if len(unit) >= 2]
+
+        matched: dict[int, MediaGroup] = {}
+        used: set[int] = set()
+        if same_thread:
+            for unit_index in group_units:
+                keys = {entries[i][1] for i in units[unit_index]}
+                best: MediaGroup | None = None
+                best_overlap = 0
+                for group in self.resources._media_groups:
+                    if id(group) in used:
+                        continue
+                    overlap = len(keys & set(group.tile_keys))
+                    if overlap > best_overlap:
+                        best, best_overlap = group, overlap
+                if best is not None:
+                    matched[unit_index] = best
+                    used.add(id(best))
+        return desired_mode, unit_of_key, matched
+
+    def _restore_render_scroll(self, thread_id: str, scroll_offset, was_at_bottom: bool) -> None:
         if scroll_offset is None:
             self.ui.call_after_refresh(self.scroll._scroll_to_end, thread_id)
         elif was_at_bottom:

@@ -136,8 +136,8 @@ async def _open_unknown(app: MessengerApp, pilot, widget_count: int) -> None:
     await app._open_conversation("t1")
     await _until(
         pilot,
-        lambda: app._rendered_thread_id == "t1"
-        and len(app._message_widgets) >= widget_count,
+        lambda: app._conversation_state.rendered_thread_id == "t1"
+        and len(app._resources._message_widgets) >= widget_count,
     )
     view = app.query_one("#conversation", ConversationView)
     view.release_anchor()
@@ -151,19 +151,19 @@ async def _seed_posters(
     """Mount real poster widgets while reserving the unknown-size box."""
     for message, path, metadata in entries:
         cache_key = media_cache_key("t1", str(message.attachment_id))
-        widget = app._message_widget_for(message)
+        widget = app._controllers.messages._message_widget_for(message)
         assert widget is not None
-        app._media_ready[cache_key] = path
-        app._media_detected[cache_key] = detected
-        app._media_duration[cache_key] = metadata.duration
-        app._media_poster_images[cache_key] = PILImage.new(
+        app._media_state.media_ready[cache_key] = path
+        app._media_state.media_detected[cache_key] = detected
+        app._media_state.media_duration[cache_key] = metadata.duration
+        app._media_state.media_poster_images[cache_key] = PILImage.new(
             "RGB", (metadata.width, metadata.height)
         )
-        app._media_manual_wanted.add(cache_key)
-        app._media_manual_widgets.add(widget.widget_key)
+        app._viewport_state.media_manual_wanted.add(cache_key)
+        app._viewport_state.media_manual_widgets.add(widget.widget_key)
         message.attachment_width, message.attachment_height = UNKNOWN_MEDIA_PIXEL_SIZE
     for message, _path, _metadata in entries:
-        app._refresh_media_item("t1", media_cache_key("t1", str(message.attachment_id)))
+        app._controllers.presentation._refresh_media_item("t1", media_cache_key("t1", str(message.attachment_id)))
     await pilot.pause(0.05)
     for message, _path, _metadata in entries:
         message.attachment_width = 0
@@ -202,7 +202,7 @@ def _assert_display_ratio(player, width: int, height: int) -> None:
 def _start(app: MessengerApp, message: Message, path: Path, metadata) -> None:
     # Looping one-second clips stay alive while start, stop, and replay are
     # asserted. No live service or user cache is involved.
-    app._start_inline_video("t1", message, path, metadata, True)
+    app._controllers.playback._start_inline_video("t1", message, path, metadata, True)
 
 
 @pytest.mark.parametrize("name", list(_EXPECTED_SIZES))
@@ -218,9 +218,9 @@ async def test_inline_player_uses_displayed_shape(name: str, shape_clips) -> Non
         assert (metadata.width, metadata.height) == _EXPECTED_SIZES[name]
         await _seed_posters(app, pilot, [(message, path, metadata)])
         cache_key = media_cache_key("t1", "a")
-        assert cache_key not in app._media_learned_sizes
-        widget = app._message_widget_for(message)
-        neighbour = app._message_widget_for(after)
+        assert cache_key not in app._media_state.media_learned_sizes
+        widget = app._controllers.messages._message_widget_for(message)
+        neighbour = app._controllers.messages._message_widget_for(after)
         assert widget is not None and widget._image_widget is not None
         assert neighbour is not None
         reserved = widget._media_cell_size
@@ -229,7 +229,7 @@ async def test_inline_player_uses_displayed_shape(name: str, shape_clips) -> Non
 
         expected = _single_box(app, (metadata.width, metadata.height))
         assert expected != reserved
-        item_key = app._media_item_key(cache_key, widget.widget_key)
+        item_key = app._controllers.media_layout._media_item_key(cache_key, widget.widget_key)
 
         _start(app, message, path, metadata)
         player = app._inline_player
@@ -237,12 +237,12 @@ async def test_inline_player_uses_displayed_shape(name: str, shape_clips) -> Non
         first_box = _player_box(player)
         assert first_box == expected
         _assert_display_ratio(player, metadata.width, metadata.height)
-        assert app._pending_media_boxes[item_key] == expected
+        assert app._viewport_state.pending_media_boxes[item_key] == expected
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
 
         app._stop_inline()
-        assert app._pending_media_boxes[item_key] == expected
+        assert app._viewport_state.pending_media_boxes[item_key] == expected
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
 
@@ -254,7 +254,7 @@ async def test_inline_player_uses_displayed_shape(name: str, shape_clips) -> Non
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
         app._stop_inline()
-        assert app._pending_media_boxes[item_key] == expected
+        assert app._viewport_state.pending_media_boxes[item_key] == expected
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
 
@@ -272,16 +272,16 @@ async def test_taller_displayed_box_is_fitted_to_reserved_rows(shape_clips) -> N
         await _open_unknown(app, pilot, 2)
         metadata = probe_video_metadata(path)
         await _seed_posters(app, pilot, [(message, path, metadata)])
-        widget = app._message_widget_for(message)
-        neighbour = app._message_widget_for(after)
+        widget = app._controllers.messages._message_widget_for(message)
+        neighbour = app._controllers.messages._message_widget_for(after)
         assert widget is not None and widget._image_widget is not None
         assert neighbour is not None
         cache_key = media_cache_key("t1", "a")
-        item_key = app._media_item_key(cache_key, widget.widget_key)
+        item_key = app._controllers.media_layout._media_item_key(cache_key, widget.widget_key)
         reserved = _single_box(app, (1280, 720))
         desired = _single_box(app, _EXPECTED_SIZES["portrait"])
         assert desired[1] > reserved[1]
-        app._media_cell_sizes[item_key] = reserved
+        app._viewport_state.media_cell_sizes[item_key] = reserved
         widget._media_cell_size = reserved
         slot = widget._image_widget or widget._media_placeholder
         assert slot is not None
@@ -297,13 +297,13 @@ async def test_taller_displayed_box_is_fitted_to_reserved_rows(shape_clips) -> N
         assert player is not None
         assert _player_box(player)[1] == reserved[1]
         _assert_display_ratio(player, metadata.width, metadata.height)
-        assert app._pending_media_boxes[item_key] == desired
+        assert app._viewport_state.pending_media_boxes[item_key] == desired
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
         first_box = _player_box(player)
 
         app._stop_inline()
-        assert app._pending_media_boxes[item_key] == desired
+        assert app._viewport_state.pending_media_boxes[item_key] == desired
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
         _start(app, message, path, metadata)
@@ -321,31 +321,31 @@ async def test_album_tile_uses_displayed_shape_and_keeps_following_row(shape_cli
     app = _app(_Backend([first, second, after], {"a1": portrait, "a2": square}))
     async with app.run_test(size=(100, 40)) as pilot:
         await _open_unknown(app, pilot, 3)
-        widget = app._message_widget_for(first)
-        neighbour = app._message_widget_for(after)
+        widget = app._controllers.messages._message_widget_for(first)
+        neighbour = app._controllers.messages._message_widget_for(after)
         assert widget is not None and widget._tile_mode
         assert neighbour is not None
         cache_key = media_cache_key("t1", "a1")
-        assert cache_key not in app._media_learned_sizes
+        assert cache_key not in app._media_state.media_learned_sizes
         assert widget._media_cell_size == _tile_box(app, UNKNOWN_MEDIA_PIXEL_SIZE)
         neighbour_y = app._view_region(neighbour).y
 
         metadata = probe_video_metadata(portrait)
         assert (metadata.width, metadata.height) == _EXPECTED_SIZES["portrait"]
         expected = _tile_box(app, (metadata.width, metadata.height))
-        item_key = app._media_item_key(cache_key, widget.widget_key)
+        item_key = app._controllers.media_layout._media_item_key(cache_key, widget.widget_key)
         _start(app, first, portrait, metadata)
         player = app._inline_player
         assert player is not None
         first_box = _player_box(player)
         assert first_box == expected
         _assert_display_ratio(player, metadata.width, metadata.height)
-        assert app._pending_media_boxes[item_key] == expected
+        assert app._viewport_state.pending_media_boxes[item_key] == expected
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
 
         app._stop_inline()
-        assert app._pending_media_boxes[item_key] == expected
+        assert app._viewport_state.pending_media_boxes[item_key] == expected
         await pilot.pause(0.05)
         assert app._view_region(neighbour).y == neighbour_y
         _start(app, first, portrait, metadata)
@@ -369,9 +369,9 @@ async def test_inline_gif_uses_displayed_shape_and_keeps_following_row(
         assert (metadata.width, metadata.height) == _GIF_SIZES[name]
         await _seed_posters(app, pilot, [(message, path, metadata)], detected="gif")
         cache_key = media_cache_key("t1", "a")
-        assert cache_key not in app._media_learned_sizes
-        widget = app._message_widget_for(message)
-        neighbour = app._message_widget_for(after)
+        assert cache_key not in app._media_state.media_learned_sizes
+        widget = app._controllers.messages._message_widget_for(message)
+        neighbour = app._controllers.messages._message_widget_for(after)
         assert widget is not None and widget._image_widget is not None
         assert neighbour is not None
         reserved = _single_box(app, UNKNOWN_MEDIA_PIXEL_SIZE)
@@ -428,9 +428,9 @@ async def test_album_mixed_tiles_use_displayed_shape_and_keep_following_row(
     app = _app(_Backend([first, second, after], {"a1": portrait, "a2": gif}))
     async with app.run_test(size=(100, 40)) as pilot:
         await _open_unknown(app, pilot, 3)
-        video_widget = app._message_widget_for(first)
-        gif_widget = app._message_widget_for(second)
-        neighbour = app._message_widget_for(after)
+        video_widget = app._controllers.messages._message_widget_for(first)
+        gif_widget = app._controllers.messages._message_widget_for(second)
+        neighbour = app._controllers.messages._message_widget_for(after)
         assert video_widget is not None and video_widget._tile_mode
         assert gif_widget is not None and gif_widget._tile_mode
         assert neighbour is not None

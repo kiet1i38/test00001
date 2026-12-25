@@ -309,7 +309,7 @@ async def test_document_shows_one_row_with_name(tmp_path) -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause(0.1)
         await app._open_conversation("t1")
-        await _until(pilot, lambda: app._rendered_thread_id == "t1")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "t1")
         await pilot.pause(0.3)
         text = _log_text(app)
         assert "\u25a4 report.pdf" in text
@@ -320,7 +320,7 @@ async def test_document_shows_one_row_with_name(tmp_path) -> None:
         assert text.count("report.pdf") == 1
         # Documents are never downloaded automatically.
         key = media_cache_key("t1", "att-d1")
-        assert key not in app._media_ready
+        assert key not in app._media_state.media_ready
 
 
 async def test_real_text_with_file_still_shows(tmp_path) -> None:
@@ -330,7 +330,7 @@ async def test_real_text_with_file_still_shows(tmp_path) -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause(0.1)
         await app._open_conversation("t1")
-        await _until(pilot, lambda: app._rendered_thread_id == "t1")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "t1")
         await pilot.pause(0.3)
         text = _log_text(app)
         assert "See page 3 of the report" in text
@@ -344,12 +344,12 @@ async def test_o_on_document_says_press_f5(tmp_path) -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause(0.1)
         await app._open_conversation("t1")
-        await _until(pilot, lambda: app._rendered_thread_id == "t1")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "t1")
         await pilot.pause(0.3)
         key = ("d1", "att-d1", 0)
         app._handle_message_click(key, 0)
         await pilot.pause(0.2)
-        await app._open_selected_media()
+        await app._controllers.viewer._open_selected_media()
         await pilot.pause(0.2)
         # The status line carries the hint.
         from textual.widgets import Static
@@ -375,13 +375,13 @@ async def test_f5_save_dialog_suggests_real_name(tmp_path, monkeypatch) -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause(0.1)
         await app._open_conversation("t1")
-        await _until(pilot, lambda: app._rendered_thread_id == "t1")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "t1")
         await pilot.pause(0.3)
         key = ("d1", "att-d1", 0)
         app._handle_message_click(key, 0)
         await pilot.pause(0.2)
         await app.action_save_attachment()
-        await _until(pilot, lambda: app._modal_depth > 0)
+        await _until(pilot, lambda: app._lifecycle.modal_depth > 0)
         from textual.widgets import Input
 
         path_input = app.screen.query_one("#path", Input)

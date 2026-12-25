@@ -189,7 +189,7 @@ async def _until(pilot, predicate, timeout: float = 15.0) -> None:
 async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await pilot.pause(0.1)
     await app._open_conversation(thread)
-    await _until(pilot, lambda: app._rendered_thread_id == thread)
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == thread)
 
 
 def _plain(static: Static) -> str:
@@ -215,7 +215,7 @@ def _color_close(a: tuple[int, int, int], b: tuple[int, int, int], tol: int = 30
 
 
 def _find_widget(app: MessengerApp, message_id: str) -> MessageWidget | None:
-    for key, widget in app._message_widgets.items():
+    for key, widget in app._resources._message_widgets.items():
         if key[0] == message_id and not widget._tile_mode:
             return widget
     return None
@@ -256,10 +256,10 @@ async def _wait_strip_image(pilot, widget: MessageWidget, timeout: float = 15.0)
 async def _settle(pilot, app: MessengerApp) -> None:
     await _until(
         pilot,
-        lambda: not app._media_queue
-        and not app._media_loading
-        and not app._media_image_loading
-        and not app._reply_thumb_loading,
+        lambda: not app._downloads.media_queue
+        and not app._downloads.media_loading
+        and not app._media_state.media_image_loading
+        and not app._thumbnails.reply_thumb_loading,
     )
     await pilot.pause(0.2)
 
@@ -659,7 +659,7 @@ async def test_failed_download_keeps_label_and_is_not_retried(tmp_path) -> None:
         cache_key = media_cache_key("t1", "a-target")
         await _until(
             pilot,
-            lambda: cache_key in app._reply_thumb_failed or cache_key in app._media_failed,
+            lambda: cache_key in app._thumbnails.reply_thumb_failed or cache_key in app._downloads.media_failed,
         )
         downloads_after_fail = len(backend.downloads)
         assert downloads_after_fail >= 1
@@ -668,7 +668,7 @@ async def test_failed_download_keeps_label_and_is_not_retried(tmp_path) -> None:
         box = widget._reply_thumb.items[0].box
         assert box[0] > 0 and box[1] > 0
         for _ in range(5):
-            app._recompute_media_wanted()
+            app._controllers.viewport._recompute_media_wanted()
             await pilot.pause(0.1)
         assert len(backend.downloads) == downloads_after_fail, (
             f"download retried: {len(backend.downloads)} != {downloads_after_fail}"
@@ -721,14 +721,14 @@ async def test_thumbnail_only_picture_not_decoded_at_row_size(tmp_path) -> None:
         widget = await _wait_widget(app, pilot, "m-reply")
         await _wait_strip_image(pilot, widget)
         cache_key = media_cache_key("t1", "a-target")
-        assert cache_key in app._reply_thumbs
+        assert cache_key in app._thumbnails.reply_thumbs
         target_widget = _find_widget(app, "m-target")
         view = app.query_one("#conversation", ConversationView)
         if target_widget is None or not target_widget.region.overlaps(
             view.scrollable_content_region
         ):
-            assert cache_key not in app._media_images
-            assert cache_key not in app._media_poster_images
+            assert cache_key not in app._media_state.media_images
+            assert cache_key not in app._media_state.media_poster_images
 
 
 # ----------------------------------------------------------------------
@@ -900,8 +900,8 @@ async def test_reply_that_is_photo_group_has_strip_in_group(tmp_path) -> None:
     app = _app(backend)
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
-        await _until(pilot, lambda: bool(app._media_groups))
-        group = app._media_groups[0]
+        await _until(pilot, lambda: bool(app._resources._media_groups))
+        group = app._resources._media_groups[0]
         assert group._reply_thumb is not None
         await _until(pilot, lambda: group._reply_thumb_strip is not None)
         strip = group._reply_thumb_strip
@@ -943,8 +943,8 @@ async def test_target_loaded_later_updates_quote_and_strip_in_place(tmp_path) ->
         backend.message_data["t1"] = [target, reply]
         backend.attachments[("t1", "a-target")] = target_path
         app._current_messages = [target, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
         await _until(pilot, lambda: widget._reply_thumb_strip is not None)
 
         assert _find_widget(app, "m-reply") is widget_obj
@@ -974,8 +974,8 @@ async def test_target_unsent_later_updates_in_place(tmp_path) -> None:
         target.attachment_id = ""
         target.attachment_kind = ""
         app._current_messages = [target, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
         await _until(pilot, lambda: widget._reply_thumb_strip is None)
 
         assert _find_widget(app, "m-reply") is widget_obj
@@ -1030,15 +1030,15 @@ async def test_compose_bar_after_r_on_album(tmp_path) -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
         # Album messages render as tiles inside a MediaGroup; wait for the group.
-        await _until(pilot, lambda: bool(app._media_groups))
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-album"
-        app._album_cursor["m-album"] = 0
+        await _until(pilot, lambda: bool(app._resources._media_groups))
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-album"
+        app._selection_state.album_cursor["m-album"] = 0
         view = app.query_one("#conversation", ConversationView)
         view.focus()
         await pilot.pause(0.2)
         await pilot.press("r")
-        await _until(pilot, lambda: app._reply_target is not None)
+        await _until(pilot, lambda: app._composer_state.reply_target is not None)
         bar = app.query_one("#reply-bar", Static)
         assert bar.has_class("visible")
         text = _plain(bar)
@@ -1053,8 +1053,8 @@ async def test_compose_bar_after_r_on_link_message(tmp_path) -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
         await _wait_widget(app, pilot, "m-link")
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-link"
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-link"
         app.query_one("#conversation", ConversationView).focus()
         await pilot.pause(0.1)
         await pilot.press("r")
@@ -1085,7 +1085,7 @@ async def test_jump_click_on_quote_text(tmp_path) -> None:
         quote = await _wait_quote(pilot, widget)
         await pilot.click(quote, offset=(2, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-target", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-target", f"cursor: {app._selection_state.message_cursor_id}"
 
 
 async def test_jump_click_on_picture_selects_album_index(tmp_path) -> None:
@@ -1111,9 +1111,9 @@ async def test_jump_click_on_picture_selects_album_index(tmp_path) -> None:
         # Click picture 2 (index 1) directly, without a prior jump.
         await pilot.click(strip.slots[1], offset=(1, 1))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album"
-        assert app._album_cursor.get("m-album") == 1, (
-            f"album cursor: {app._album_cursor.get('m-album')}"
+        assert app._selection_state.message_cursor_id == "m-album"
+        assert app._selection_state.album_cursor.get("m-album") == 1, (
+            f"album cursor: {app._selection_state.album_cursor.get('m-album')}"
         )
 
 
@@ -1138,8 +1138,8 @@ async def test_jump_click_on_first_picture_selects_index_zero(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(strip.slots[0], offset=(1, 1))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album"
-        assert app._album_cursor.get("m-album") == 0
+        assert app._selection_state.message_cursor_id == "m-album"
+        assert app._selection_state.album_cursor.get("m-album") == 0
 
 
 async def test_jump_click_on_more_label_selects_index_zero(tmp_path) -> None:
@@ -1164,8 +1164,8 @@ async def test_jump_click_on_more_label_selects_index_zero(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(strip._more, offset=(1, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album"
-        assert app._album_cursor.get("m-album") == 0
+        assert app._selection_state.message_cursor_id == "m-album"
+        assert app._selection_state.album_cursor.get("m-album") == 0
 
 
 async def test_jump_key_g(tmp_path) -> None:
@@ -1179,13 +1179,13 @@ async def test_jump_key_g(tmp_path) -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
         await _wait_widget(app, pilot, "m-reply")
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-reply"
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-reply"
         app.query_one("#conversation", ConversationView).focus()
         await pilot.pause(0.1)
         await pilot.press("g")
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-target", f"cursor after g: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-target", f"cursor after g: {app._selection_state.message_cursor_id}"
 
 
 async def test_jump_status_not_loaded_word_for_word(tmp_path) -> None:
@@ -1240,8 +1240,8 @@ async def test_jump_status_no_id_word_for_word(tmp_path) -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
         await _wait_widget(app, pilot, "m-reply")
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-reply"
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-reply"
         app.query_one("#conversation", ConversationView).focus()
         await pilot.pause(0.1)
         await pilot.press("g")
@@ -1305,7 +1305,7 @@ async def test_jump_target_outside_mounted_window(tmp_path) -> None:
         quote = await _wait_quote(pilot, widget)
         await pilot.click(quote, offset=(2, 0))
         await pilot.pause(0.5)
-        assert app._message_cursor_id == "m-target", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-target", f"cursor: {app._selection_state.message_cursor_id}"
 
 
 async def test_jump_works_for_text_target(tmp_path) -> None:
@@ -1322,7 +1322,7 @@ async def test_jump_works_for_text_target(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(quote, offset=(2, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-text", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-text", f"cursor: {app._selection_state.message_cursor_id}"
 
 
 async def test_jump_works_for_file_target(tmp_path) -> None:
@@ -1342,7 +1342,7 @@ async def test_jump_works_for_file_target(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(quote2, offset=(2, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-file", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-file", f"cursor: {app._selection_state.message_cursor_id}"
 
 
 # ----------------------------------------------------------------------
@@ -1367,8 +1367,8 @@ async def test_culling_scrolled_away_slot_has_no_image(tmp_path) -> None:
         strip = await _wait_strip(pilot, widget)
         # Wait for the image, then trigger a cull pass to push it to the slot.
         cache_key = media_cache_key("t1", "a-target")
-        await _until(pilot, lambda: cache_key in app._reply_thumbs)
-        app._recompute_media_wanted()
+        await _until(pilot, lambda: cache_key in app._thumbnails.reply_thumbs)
+        app._controllers.viewport._recompute_media_wanted()
         await pilot.pause(0.2)
         assert strip.slots[0]._image is not None
 
@@ -1377,7 +1377,7 @@ async def test_culling_scrolled_away_slot_has_no_image(tmp_path) -> None:
         view.release_anchor()
         view.scroll_to(y=0, animate=False)
         await pilot.pause(0.3)
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await pilot.pause(0.3)
 
         if not widget.region.overlaps(view.scrollable_content_region):
@@ -1412,7 +1412,7 @@ async def test_two_replies_same_photo_only_visible_has_image(tmp_path) -> None:
         # A finished picture must reach a visible slot by itself: wait for
         # the decode and for the image to land on the visible host's slot.
         cache_key = media_cache_key("t1", "a-target")
-        await _until(pilot, lambda: cache_key in app._reply_thumbs)
+        await _until(pilot, lambda: cache_key in app._thumbnails.reply_thumbs)
         if vis1 and not vis2:
             await _until(pilot, lambda: s1.slots[0]._image is not None)
             await pilot.pause(0.1)
@@ -1445,8 +1445,8 @@ async def test_reply_thumbs_lru_stays_within_max(tmp_path, monkeypatch) -> None:
         await _open(app, pilot)
         await _settle(pilot, app)
         await pilot.pause(0.5)
-        assert len(app._reply_thumbs) <= 3, (
-            f"_reply_thumbs has {len(app._reply_thumbs)} entries, max 3"
+        assert len(app._thumbnails.reply_thumbs) <= 3, (
+            f"_reply_thumbs has {len(app._thumbnails.reply_thumbs)} entries, max 3"
         )
 
 
@@ -1466,14 +1466,14 @@ async def test_chat_switch_clears_reply_thumb_state(tmp_path) -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot, "t1")
         await _settle(pilot, app)
-        assert app._reply_thumbs or app._reply_thumb_active or app._reply_thumb_boxes
+        assert app._thumbnails.reply_thumbs or app._thumbnails.reply_thumb_active or app._thumbnails.reply_thumb_boxes
         await _open(app, pilot, "t2")
         await pilot.pause(0.3)
-        assert not app._reply_thumbs, f"thumbs: {app._reply_thumbs}"
-        assert not app._reply_thumb_active, f"active: {app._reply_thumb_active}"
-        assert not app._reply_thumb_failed, f"failed: {app._reply_thumb_failed}"
-        assert not app._reply_thumb_loading, f"loading: {app._reply_thumb_loading}"
-        assert not app._reply_thumb_boxes, f"boxes: {app._reply_thumb_boxes}"
+        assert not app._thumbnails.reply_thumbs, f"thumbs: {app._thumbnails.reply_thumbs}"
+        assert not app._thumbnails.reply_thumb_active, f"active: {app._thumbnails.reply_thumb_active}"
+        assert not app._thumbnails.reply_thumb_failed, f"failed: {app._thumbnails.reply_thumb_failed}"
+        assert not app._thumbnails.reply_thumb_loading, f"loading: {app._thumbnails.reply_thumb_loading}"
+        assert not app._thumbnails.reply_thumb_boxes, f"boxes: {app._thumbnails.reply_thumb_boxes}"
 
 
 # ----------------------------------------------------------------------
@@ -1528,9 +1528,9 @@ async def test_album_file_plus_two_photos_mixed_kinds(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(strip.slots[0], offset=(1, 1))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album"
-        assert app._album_cursor.get("m-album") == 1, (
-            f"album cursor: {app._album_cursor.get('m-album')}"
+        assert app._selection_state.message_cursor_id == "m-album"
+        assert app._selection_state.album_cursor.get("m-album") == 1, (
+            f"album cursor: {app._selection_state.album_cursor.get('m-album')}"
         )
 
 
@@ -1621,7 +1621,7 @@ async def test_resize_narrow_drops_to_one_picture_and_widen_restores(
             monkeypatch.setattr(
                 app, "_media_available_width", lambda: pair_width - 1
             )
-            app._recompute_media_wanted()
+            app._controllers.viewport._recompute_media_wanted()
             await pilot.pause(0.2)
 
         # The strip must drop to one picture with "… +4".
@@ -1679,9 +1679,9 @@ async def test_inline_player_survives_target_unsend_and_reload(tmp_path) -> None
         widget = await _wait_widget(app, pilot, "m-reply")
         # Wait for the video poster, then start inline playback.
         cache_key = media_cache_key("t1", "a-reply")
-        await _until(pilot, lambda: cache_key in app._media_ready, timeout=15)
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-reply"
+        await _until(pilot, lambda: cache_key in app._media_state.media_ready, timeout=15)
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-reply"
         app.query_one("#conversation", ConversationView).focus()
         await pilot.pause(0.1)
         await pilot.press("o")
@@ -1699,8 +1699,8 @@ async def test_inline_player_survives_target_unsend_and_reload(tmp_path) -> None
         target.attachment_id = ""
         target.attachment_kind = ""
         app._current_messages = [target, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
         await _until(pilot, lambda: widget._reply_thumb_strip is None, timeout=5)
         assert app._inline_player is player, "inline player was replaced"
         assert not player.stopped, "inline player was stopped"
@@ -1714,8 +1714,8 @@ async def test_inline_player_survives_target_unsend_and_reload(tmp_path) -> None
         target.attachment_id = "a-target"
         target.attachment_kind = "image"
         app._current_messages = [target, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
         await _until(pilot, lambda: widget._reply_thumb_strip is not None, timeout=5)
         assert app._inline_player is player, "inline player was replaced"
         assert not player.stopped, "inline player was stopped"
@@ -1756,12 +1756,12 @@ async def test_media_group_reply_quote_and_strip_clicks(tmp_path) -> None:
     app = _app(backend)
     async with app.run_test(size=(100, 60)) as pilot:
         await _open(app, pilot)
-        await _until(pilot, lambda: len(app._media_groups) >= 2)
+        await _until(pilot, lambda: len(app._resources._media_groups) >= 2)
         # Find the reply group (its first tile has a reply_to), not the
         # target album group.
         group = next(
             g
-            for g in app._media_groups
+            for g in app._resources._media_groups
             if g.tile_keys
             and g.tiles[g.tile_keys[0]].message.reply_to is not None
         )
@@ -1782,25 +1782,25 @@ async def test_media_group_reply_quote_and_strip_clicks(tmp_path) -> None:
         await pilot.pause(0.1)
         await pilot.click(quote, offset=(2, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album", (
-            f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-album", (
+            f"cursor: {app._selection_state.message_cursor_id}"
         )
-        assert app._album_cursor.get("m-album") == 0
+        assert app._selection_state.album_cursor.get("m-album") == 0
 
         # Click the second picture: selects the original at album index 1.
         await pilot.click(strip.slots[1], offset=(1, 1))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-album"
-        assert app._album_cursor.get("m-album") == 1, (
-            f"album cursor: {app._album_cursor.get('m-album')}"
+        assert app._selection_state.message_cursor_id == "m-album"
+        assert app._selection_state.album_cursor.get("m-album") == 1, (
+            f"album cursor: {app._selection_state.album_cursor.get('m-album')}"
         )
 
         # Clicking a tile still selects the tile's own message.
         tile = group.tiles[group.tile_keys[0]]
         await pilot.click(tile, offset=(1, 1))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "m-reply-group", (
-            f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-reply-group", (
+            f"cursor: {app._selection_state.message_cursor_id}"
         )
 
 
@@ -1833,8 +1833,8 @@ async def test_shortcuts_g_original_only_for_reply_with_id(tmp_path) -> None:
         await _wait_widget(app, pilot, "m-plain")
 
         # Select the reply: second line has "g original".
-        app._message_cursor_thread_id = "t1"
-        app._message_cursor_id = "m-reply"
+        app._selection_state.message_cursor_thread_id = "t1"
+        app._selection_state.message_cursor_id = "m-reply"
         app.query_one("#conversation", ConversationView).focus()
         app._update_shortcuts()
         await pilot.pause(0.1)
@@ -1844,7 +1844,7 @@ async def test_shortcuts_g_original_only_for_reply_with_id(tmp_path) -> None:
         first_line_reply = lines_reply[0]
 
         # Select a plain message: no "g original", same first line.
-        app._message_cursor_id = "m-plain"
+        app._selection_state.message_cursor_id = "m-plain"
         app._update_shortcuts()
         await pilot.pause(0.1)
         lines_plain = _shortcuts_lines(app)
@@ -1877,24 +1877,24 @@ async def test_status_after_up_contains_g_hint_only_for_reply(tmp_path) -> None:
 
         # Up with nothing selected picks the newest message (m-plain, not a
         # reply): the status must not mention "g goes to the original".
-        app._message_cursor_id = None
+        app._selection_state.message_cursor_id = None
         await pilot.press("up")
         await pilot.pause(0.2)
         status = _status_text(app)
-        assert app._message_cursor_id == "m-plain", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-plain", f"cursor: {app._selection_state.message_cursor_id}"
         assert "g goes to the original" not in status, f"status: {status!r}"
 
         # Reorder so the reply is newest, then Up selects it: hint appears.
-        app._message_cursor_id = None
+        app._selection_state.message_cursor_id = None
         app._current_messages = [target, plain, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
         await pilot.pause(0.2)
         view.focus()
         await pilot.press("up")
         await pilot.pause(0.2)
         status = _status_text(app)
-        assert app._message_cursor_id == "m-reply", f"cursor: {app._message_cursor_id}"
+        assert app._selection_state.message_cursor_id == "m-reply", f"cursor: {app._selection_state.message_cursor_id}"
         assert "g goes to the original" in status, f"status: {status!r}"
 
 
@@ -1933,8 +1933,8 @@ async def test_reply_target_change_updates_strip_and_quote_same_widget(tmp_path)
         # Point the reply at the other photo and refresh.
         reply.reply_to = ReplyTo(sender="Ann", text="new", id="m-t2")
         app._current_messages = [t1, t2, reply]
-        app._index_reply_targets(app._current_messages)
-        app._refresh_message_render(force=True)
+        app._controllers.reply_thumbnails._index_reply_targets(app._current_messages)
+        app._controllers.messages._refresh_message_render(force=True)
 
         # Same row widget, new picture and new quote text.
         await _until(
@@ -1986,7 +1986,7 @@ async def test_offscreen_rows_have_no_image_after_open(tmp_path) -> None:
         # Give the app a moment to mount rows and start decodes, but do not
         # wait for all images: far off-screen rows must not get pictures.
         await pilot.pause(0.5)
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await pilot.pause(0.3)
         scroll_y = view.scroll_offset.y
         viewport_height = (
@@ -1997,7 +1997,7 @@ async def test_offscreen_rows_have_no_image_after_open(tmp_path) -> None:
         # Same extended window the app uses for wanting media.
         extended_top = scroll_y - 1.5 * viewport_height
         extended_bottom = scroll_y + 2.5 * viewport_height
-        for key, widget in app._message_widgets.items():
+        for key, widget in app._resources._message_widgets.items():
             if widget._tile_mode:
                 continue
             strip = widget._reply_thumb_strip
@@ -2085,8 +2085,8 @@ async def test_quote_rows_at_40_columns_plain_and_group(tmp_path) -> None:
         )
 
         # MediaGroup: long text target -> exactly 1 row.
-        await _until(pilot, lambda: len(app._media_groups) >= 2)
-        groups = {g.tile_keys[0][0]: g for g in app._media_groups if g.tile_keys}
+        await _until(pilot, lambda: len(app._resources._media_groups) >= 2)
+        groups = {g.tile_keys[0][0]: g for g in app._resources._media_groups if g.tile_keys}
         g_long = groups.get("m-g-long")
         assert g_long is not None, "no group for m-g-long"
         assert g_long._quote.display

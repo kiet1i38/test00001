@@ -91,9 +91,9 @@ async def _until(pilot, predicate, timeout: float = 5.0) -> None:
 async def _open(app: MessengerApp, pilot) -> MessageWidget:
     await pilot.pause(0.1)
     await app._open_conversation("thread")
-    await _until(pilot, lambda: app._rendered_thread_id == "thread")
-    await _until(pilot, lambda: bool(app._message_widgets))
-    return next(iter(app._message_widgets.values()))
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "thread")
+    await _until(pilot, lambda: bool(app._resources._message_widgets))
+    return next(iter(app._resources._message_widgets.values()))
 
 
 def test_size_cache_is_atomic_bounded_and_corruption_tolerant(tmp_path) -> None:
@@ -172,7 +172,7 @@ async def test_known_box_arrival_cull_failure_and_retry_have_zero_layouts(
         key = media_cache_key("thread", "attachment")
         await _until(
             pilot,
-            lambda: key in app._media_images
+            lambda: key in app._media_state.media_images
             and widget._image_widget is not None
             and widget._image_widget._renderable is not None,
         )
@@ -181,23 +181,23 @@ async def test_known_box_arrival_cull_failure_and_retry_have_zero_layouts(
         assert isinstance(widget._image_widget._renderable, PreparedSegmentRenderable)
         assert layouts == 0, layout_stacks
 
-        app._media_wanted.clear()
-        app._media_active.clear()
-        app._media_active_widgets.clear()
-        app._media_images.pop(key, None)
-        app._update_media_widget(widget)
+        app._viewport_state.media_wanted.clear()
+        app._viewport_state.media_active.clear()
+        app._viewport_state.media_active_widgets.clear()
+        app._media_state.media_images.pop(key, None)
+        app._controllers.presentation._update_media_widget(widget)
         assert widget._media_placeholder is not None
         assert widget._media_cell_size == expected
 
-        app._media_failed.add(key)
-        app._media_errors[key] = "synthetic failure"
-        app._update_media_widget(widget)
+        app._downloads.media_failed.add(key)
+        app._downloads.media_errors[key] = "synthetic failure"
+        app._controllers.presentation._update_media_widget(widget)
         assert "Press o to retry" in widget._media_placeholder.content.plain
         assert widget._media_cell_size == expected
 
-        app._media_failed.discard(key)
-        app._media_retry_pending[key] = ("thread", "attachment")
-        app._update_media_widget(widget)
+        app._downloads.media_failed.discard(key)
+        app._downloads.media_retry_pending[key] = ("thread", "attachment")
+        app._controllers.presentation._update_media_widget(widget)
         assert "Loading photo" in widget._media_placeholder.content.plain
         assert widget._media_cell_size == expected
         await pilot.pause(0.05)
@@ -227,7 +227,7 @@ async def test_album_arrival_has_zero_layouts(tmp_path, monkeypatch) -> None:
     async with app.run_test(size=(100, 40)) as pilot:
         await _open(app, pilot)
         await asyncio.wait_for(backend.download_started.wait(), timeout=2)
-        widgets = list(app._message_widgets.values())
+        widgets = list(app._resources._message_widgets.values())
         assert len(widgets) == 2
         heights = [widget.region.height for widget in widgets]
         layouts = 0
@@ -247,7 +247,7 @@ async def test_album_arrival_has_zero_layouts(tmp_path, monkeypatch) -> None:
 
         def arrived() -> bool:
             return all(
-                keys[widget.message.attachment_id] in app._media_images
+                keys[widget.message.attachment_id] in app._media_state.media_images
                 and widget._image_widget is not None
                 and widget._image_widget._renderable is not None
                 for widget in widgets
@@ -278,7 +278,7 @@ async def test_visible_correction_waits_for_idle_and_preserves_row(
     async with app.run_test(size=(100, 40)) as pilot:
         await _open(app, pilot)
         widget = next(
-            item for item in app._message_widgets.values() if item.message.attachment_id
+            item for item in app._resources._message_widgets.values() if item.message.attachment_id
         )
         view = app.query_one("#conversation", ConversationView)
         if not pinned:
@@ -292,7 +292,7 @@ async def test_visible_correction_waits_for_idle_and_preserves_row(
         row_before = widget.region.y
         bottom_before = widget.region.bottom
         key = media_cache_key("thread", "attachment")
-        await _until(pilot, lambda: key in app._media_images)
+        await _until(pilot, lambda: key in app._media_state.media_images)
         assert widget._media_cell_size == estimated
         expected = media_cell_box(size, app._media_available_width(), 16)
         assert expected != estimated
@@ -314,10 +314,10 @@ async def test_above_below_and_visible_correction_policy(tmp_path, monkeypatch) 
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
         key = media_cache_key("thread", "attachment")
-        item_key = app._media_item_key(key, widget.widget_key)
+        item_key = app._controllers.media_layout._media_item_key(key, widget.widget_key)
         old = (20, 16)
         new = (30, 2)
-        app._media_cell_sizes[item_key] = old
+        app._viewport_state.media_cell_sizes[item_key] = old
         real_region = app._view_region
         fake_region = Region(0, -20, 20, 16)
 
@@ -325,22 +325,22 @@ async def test_above_below_and_visible_correction_policy(tmp_path, monkeypatch) 
             return fake_region if candidate is widget else real_region(candidate)
 
         monkeypatch.setattr(app, "_view_region", region_while_above)
-        assert app._correct_media_box(item_key, old, new) == new
-        assert app._media_cell_sizes[item_key] == new
+        assert app._controllers.media_layout._correct_media_box(item_key, old, new) == new
+        assert app._viewport_state.media_cell_sizes[item_key] == new
 
-        app._media_cell_sizes[item_key] = old
+        app._viewport_state.media_cell_sizes[item_key] = old
         viewport = view.scrollable_content_region.height or view.content_region.height
         fake_region = Region(0, viewport + 10, 20, 16)
-        assert app._correct_media_box(item_key, old, new) == new
+        assert app._controllers.media_layout._correct_media_box(item_key, old, new) == new
 
-        app._media_cell_sizes[item_key] = old
+        app._viewport_state.media_cell_sizes[item_key] = old
         fake_region = Region(0, 0, 20, 16)
-        assert app._correct_media_box(item_key, old, new) == old
-        assert app._pending_media_boxes[item_key] == new
+        assert app._controllers.media_layout._correct_media_box(item_key, old, new) == old
+        assert app._viewport_state.pending_media_boxes[item_key] == new
         if app._media_box_timer is not None:
             app._media_box_timer.stop()
             app._media_box_timer = None
-        app._pending_media_boxes.clear()
+        app._viewport_state.pending_media_boxes.clear()
 
 
 async def test_tgp_preparation_is_off_thread_atomic_and_reused(
@@ -455,7 +455,7 @@ async def test_tgp_six_uploads_and_deletes_never_interleave(
                 return True
 
             app.call_after_refresh(
-                app._transmit_prepared_tgp,
+                app._controllers.terminal_images._transmit_prepared_tgp,
                 object(),
                 item,
                 (index,),
@@ -463,7 +463,7 @@ async def test_tgp_six_uploads_and_deletes_never_interleave(
                 current,
             )
             app.call_after_refresh(
-                app._write_terminal,
+                app._controllers.terminal_images._write_terminal,
                 app_module._safe_tgp_delete(7200 + index),
             )
         await pilot.pause(0.2)
@@ -550,31 +550,31 @@ async def test_shutdown_stops_callbacks_and_bounds_slow_size_flush(
     started = 0.0
     async with app.run_test(size=(100, 40)) as pilot:
         await _open(app, pilot)
-        app._media_cull_timer = app.set_timer(0.05, app._media_cull_timer_fired)
-        app._media_cull_max_timer = app.set_timer(0.05, app._media_cull_max_fired)
-        app._media_box_timer = app.set_timer(0.05, app._settle_media_boxes)
-        app._media_size_flush_timer = app.set_timer(60, app._media_size_flush_fired)
+        app._media_cull_timer = app.set_timer(0.05, app._controllers.viewport._media_cull_timer_fired)
+        app._media_cull_max_timer = app.set_timer(0.05, app._controllers.viewport._media_cull_max_fired)
+        app._media_box_timer = app.set_timer(0.05, app._controllers.media_layout._settle_media_boxes)
+        app._media_size_flush_timer = app.set_timer(60, app._controllers.size_cache._media_size_flush_fired)
         app._window_trim_timer = app.set_timer(
             0.05,
-            lambda: app._trim_message_window_if_idle(
-                "thread", app._window_trim_token
+            lambda: app._controllers.window_controller._trim_message_window_if_idle(
+                "thread", app._history_state.window_trim_token
             ),
         )
-        app._malloc_trim_timer = app.set_timer(0.05, app._on_malloc_trim_timer)
-        app._gc_dirty_timer = app.set_timer(0.05, app._gc_on_dirty_timer)
-        app._audio_timer = app.set_interval(0.05, app._audio_tick)
-        app._history_paint_pending.add("thread")
-        app._history_paint_timers["thread"] = app.set_timer(
-            0.05, lambda: app._expire_gated_history_paint("thread")
+        app._malloc_trim_timer = app.set_timer(0.05, app._controllers.memory._on_malloc_trim_timer)
+        app._gc_dirty_timer = app.set_timer(0.05, app._controllers.memory._gc_on_dirty_timer)
+        app._audio_timer = app.set_interval(0.05, app._controllers.playback._audio_tick)
+        app._history_state.history_paint_pending.add("thread")
+        app._resources._history_paint_timers["thread"] = app.set_timer(
+            0.05, lambda: app._controllers.history_paint._expire_gated_history_paint("thread")
         )
-        app.call_after_refresh(app._recompute_media_wanted)
-        app.call_after_refresh(app._continue_gated_history_paint, "thread")
-        app.call_after_refresh(app._apply_history_hold, "thread")
+        app.call_after_refresh(app._controllers.viewport._recompute_media_wanted)
+        app.call_after_refresh(app._controllers.history_paint._continue_gated_history_paint, "thread")
+        app.call_after_refresh(app._controllers.history._apply_history_hold, "thread")
 
         async def worker_continuation() -> None:
             await asyncio.sleep(0.05)
-            app._recompute_media_wanted()
-            app._continue_gated_history_paint("thread")
+            app._controllers.viewport._recompute_media_wanted()
+            app._controllers.history_paint._continue_gated_history_paint("thread")
 
         app.run_worker(
             worker_continuation(), name="synthetic-shutdown-continuation"
@@ -586,7 +586,7 @@ async def test_shutdown_stops_callbacks_and_bounds_slow_size_flush(
     assert elapsed < 1.0, elapsed
     assert errors == []
     assert not app._timers
-    assert not app._history_paint_pending
+    assert not app._history_state.history_paint_pending
     for name in (
         "_refresh_timer",
         "_gc_dirty_timer",
@@ -602,17 +602,17 @@ async def test_shutdown_stops_callbacks_and_bounds_slow_size_flush(
 
     # Direct invocation proves the guards also cover a view removed before the
     # app's own unmount handler, not only callbacks cancelled by the registry.
-    app._media_cull_timer_fired()
-    app._media_cull_max_fired()
-    app._settle_media_boxes()
-    app._continue_gated_history_paint("thread")
-    app._expire_gated_history_paint("thread")
-    app._recompute_media_wanted()
-    app._apply_history_hold("thread")
-    app._remember_media_cell_sizes()
-    app._audio_tick()
-    app._on_malloc_trim_timer()
-    app._gc_on_dirty_timer()
-    app._refresh_tick()
+    app._controllers.viewport._media_cull_timer_fired()
+    app._controllers.viewport._media_cull_max_fired()
+    app._controllers.media_layout._settle_media_boxes()
+    app._controllers.history_paint._continue_gated_history_paint("thread")
+    app._controllers.history_paint._expire_gated_history_paint("thread")
+    app._controllers.viewport._recompute_media_wanted()
+    app._controllers.history._apply_history_hold("thread")
+    app._controllers.viewport._remember_media_cell_sizes()
+    app._controllers.playback._audio_tick()
+    app._controllers.memory._on_malloc_trim_timer()
+    app._controllers.memory._gc_on_dirty_timer()
+    app._controllers.refresh._refresh_tick()
     assert app._history_paint_consistent("thread")
     assert errors == []

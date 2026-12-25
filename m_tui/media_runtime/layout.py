@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.media import media_cache_key
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from m_tui.rendering.messages import MessagesRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class LayoutController:
     conversation_state: ConversationState
     history: HistoryController
@@ -34,7 +36,7 @@ class LayoutController:
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     presentation: PresentationController
     resources: RuntimeResources
     scroll: ScrollController

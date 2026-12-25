@@ -243,6 +243,12 @@ class MessengerApp(App[None]):
         yield Static(Text(""), id="shortcuts")
 
     async def on_mount(self) -> None:
+        self.watch(
+            self.query_one("#composer", Input),
+            "value",
+            self._controllers.composer._save_draft,
+            init=False,
+        )
         self._lifecycle.ui_ready = True
         self._lifecycle.width = self.size.width
         self._controllers.conversation._render_welcome()
@@ -567,21 +573,13 @@ class MessengerApp(App[None]):
             return
         if event.input.id != "composer":
             return
+        # Changed can arrive after a chat switch. Only the synchronous watcher saves edits.
         if (
-            self._composer_state.pending_composer_values
-            and event.value == self._composer_state.pending_composer_values[0]
+            self._screen_stack
+            and not self._lifecycle.shutting_down
+            and event.value == event.input.value
         ):
-            self._composer_state.pending_composer_values.pop(0)
             self._controllers.composer._refresh_meta_ai_hint()
-            return
-        composer = self.query_one("#composer", Input)
-        if event.value != composer.value or self._conversation_state.selected_id is None:
-            return
-        if event.value:
-            self._composer_state.drafts[self._conversation_state.selected_id] = event.value
-        else:
-            self._composer_state.drafts.pop(self._conversation_state.selected_id, None)
-        self._controllers.composer._refresh_meta_ai_hint()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search":
@@ -616,7 +614,9 @@ class MessengerApp(App[None]):
             thread_id = self._conversation_state.selected_id
             self.query_one("#composer", Input).disabled = True
             self.run_worker(
-                self._controllers.composer._send_submission(thread_id),
+                self._controllers.composer._send_submission(
+                    thread_id, self._conversation_state.open_token
+                ),
                 name="m-tui-send-submission",
                 exclusive=False,
                 exit_on_error=False,
@@ -659,202 +659,78 @@ class MessengerApp(App[None]):
         await self._controllers.refresh.action_refresh()
 
     # Existing widget callbacks and test-facing attributes share their owners.
-    _drafts = binding("_composer_state", "drafts")
-    _reply_drafts = binding("_composer_state", "reply_drafts")
-    _reply_target = binding("_composer_state", "reply_target")
-    _sending = binding("_composer_state", "sending")
-    _transferring = binding("_composer_state", "transferring")
-    _win_ctrl_v_down = binding("_composer_state", "win_ctrl_v_down")
-    _open_save_destination = binding("_controllers.attachments", "_open_save_destination")
-    _save_suggestion = binding("_controllers.attachments", "_save_suggestion")
-    _stage_paths_for_thread = binding("_controllers.attachments", "_stage_paths_for_thread")
     _sync_staging_strip = binding("_controllers.attachments", "_sync_staging_strip")
     _handle_ctrl_v = binding("_controllers.clipboard", "_handle_ctrl_v")
     _handle_paste_event = binding("_controllers.clipboard", "_handle_paste_event")
     _poll_windows_ctrl_v = binding("_controllers.clipboard", "_poll_windows_ctrl_v")
-    _clear_reply_target = binding("_controllers.composer", "_clear_reply_target")
     _handle_composer_empty_backspace = binding(
         "_controllers.composer", "_handle_composer_empty_backspace"
     )
     _handle_composer_enter_key = binding("_controllers.composer", "_handle_composer_enter_key")
     _handle_composer_tab = binding("_controllers.composer", "_handle_composer_tab")
     _save_draft = binding("_controllers.composer", "_save_draft")
-    _update_reply_bar = binding("_controllers.composer", "_update_reply_bar")
     _load_messages = binding("_controllers.conversation", "_load_messages")
     _open_conversation = binding("_controllers.conversation", "_open_conversation")
-    _do_load_media_image = binding("_controllers.decoder", "_do_load_media_image")
-    _apply_history_hold = binding("_controllers.history", "_apply_history_hold")
-    _capture_history_hold = binding("_controllers.history", "_capture_history_hold")
     _maybe_load_history_near_top = binding("_controllers.history", "_maybe_load_history_near_top")
     _on_history_layout_changed = binding("_controllers.history", "_on_history_layout_changed")
     _on_history_virtual_size_changed = binding(
         "_controllers.history", "_on_history_virtual_size_changed"
     )
-    _trigger_history_load = binding("_controllers.history", "_trigger_history_load")
-    _continue_gated_history_paint = binding(
-        "_controllers.history_paint", "_continue_gated_history_paint"
-    )
-    _expire_gated_history_paint = binding(
-        "_controllers.history_paint", "_expire_gated_history_paint"
-    )
     _history_paint_consistent = binding("_controllers.history_paint", "_history_paint_consistent")
     _history_paint_hold_unreachable = binding(
         "_controllers.history_paint", "_history_paint_hold_unreachable"
-    )
-    _mark_history_paint_pending = binding(
-        "_controllers.history_paint", "_mark_history_paint_pending"
     )
     _release_history_paints = binding("_controllers.history_paint", "_release_history_paints")
     _handle_search_move = binding("_controllers.inbox", "_handle_search_move")
     _rebuild_inbox = binding("_controllers.inbox", "_rebuild_inbox")
     _view_region = binding("_controllers.layout", "_view_region")
-    _correct_media_box = binding("_controllers.media_layout", "_correct_media_box")
     _media_available_width = binding("_controllers.media_layout", "_media_available_width")
-    _media_item_key = binding("_controllers.media_layout", "_media_item_key")
-    _settle_media_boxes = binding("_controllers.media_layout", "_settle_media_boxes")
     _gc_note_widget_churn = binding("_controllers.memory", "_gc_note_widget_churn")
-    _gc_on_dirty_timer = binding("_controllers.memory", "_gc_on_dirty_timer")
-    _on_malloc_trim_timer = binding("_controllers.memory", "_on_malloc_trim_timer")
-    _schedule_malloc_trim = binding("_controllers.memory", "_schedule_malloc_trim")
-    _begin_reply = binding("_controllers.message_actions", "_begin_reply")
-    _begin_unsend = binding("_controllers.message_actions", "_begin_unsend")
-    _perform_message_action = binding("_controllers.message_actions", "_perform_message_action")
     _push_modal = binding("_controllers.message_actions", "_push_modal")
     _restore_action_focus = binding("_controllers.message_actions", "_restore_action_focus")
-    _message_widget_for = binding("_controllers.messages", "_message_widget_for")
-    _refresh_message_render = binding("_controllers.messages", "_refresh_message_render")
-    _render_messages = binding("_controllers.messages", "_render_messages")
     _stop_win_gdi_player = binding("_controllers.native_player", "_stop_win_gdi_player")
     _clear_selection_on_user_composer_focus = binding(
         "_controllers.navigation", "_clear_selection_on_user_composer_focus"
     )
     _handle_message_click = binding("_controllers.navigation", "_handle_message_click")
     _handle_message_log_key = binding("_controllers.navigation", "_handle_message_log_key")
-    _restore_composer_focus = binding("_controllers.navigation", "_restore_composer_focus")
     _jump_to_latest = binding("_controllers.new_messages", "_jump_to_latest")
-    _pending_new_message_count = binding("_controllers.new_messages", "_pending_new_message_count")
-    _audio_tick = binding("_controllers.playback", "_audio_tick")
     _handle_seek_pause = binding("_controllers.playback", "_handle_seek_pause")
     _handle_seek_requested = binding("_controllers.playback", "_handle_seek_requested")
     _play_video = binding("_controllers.playback", "_play_video")
     _play_video_fullscreen = binding("_controllers.playback", "_play_video_fullscreen")
     _refresh_inline_seek_bar = binding("_controllers.playback", "_refresh_inline_seek_bar")
-    _start_inline_video = binding("_controllers.playback", "_start_inline_video")
     _stop_inline = binding("_controllers.playback", "_stop_inline")
     _sync_message_seek_bar = binding("_controllers.playback", "_sync_message_seek_bar")
-    _media_display_for = binding("_controllers.presentation", "_media_display_for")
-    _refresh_media_item = binding("_controllers.presentation", "_refresh_media_item")
-    _update_media_widget = binding("_controllers.presentation", "_update_media_widget")
     _eligible_for_auto_download = binding("_controllers.queue", "_eligible_for_auto_download")
-    _run_media_queue = binding("_controllers.queue", "_run_media_queue")
-    _refresh_all = binding("_controllers.refresh", "_refresh_all")
-    _refresh_conversations = binding("_controllers.refresh", "_refresh_conversations")
-    _refresh_tick = binding("_controllers.refresh", "_refresh_tick")
-    _index_reply_targets = binding("_controllers.reply_thumbnails", "_index_reply_targets")
     _mark_user_scroll_intent = binding("_controllers.scroll", "_mark_user_scroll_intent")
     _on_conversation_scroll = binding("_controllers.scroll", "_on_conversation_scroll")
-    _scroll_to_end = binding("_controllers.scroll", "_scroll_to_end")
-    _scroll_to_message = binding("_controllers.scroll", "_scroll_to_message")
     _capture_selection_scroll_anchor = binding(
         "_controllers.selection", "_capture_selection_scroll_anchor"
     )
-    _clear_message_selection = binding("_controllers.selection", "_clear_message_selection")
     _clear_selection_after_user_scroll = binding(
         "_controllers.selection", "_clear_selection_after_user_scroll"
     )
     _handle_composer_up = binding("_controllers.selection", "_handle_composer_up")
-    _jump_to_reply_target = binding("_controllers.selection", "_jump_to_reply_target")
-    _message_for_cursor = binding("_controllers.selection", "_message_for_cursor")
-    _move_album_selection = binding("_controllers.selection", "_move_album_selection")
-    _move_message_selection = binding("_controllers.selection", "_move_message_selection")
     _select_latest_message = binding("_controllers.selection", "_select_latest_message")
-    _selectable_message_ids = binding("_controllers.selection", "_selectable_message_ids")
-    _selected_entry = binding("_controllers.selection", "_selected_entry")
-    _send_attachment = binding("_controllers.send", "_send_attachment")
-    _send_current = binding("_controllers.send", "_send_current")
     _ensure_started_locked = binding("_session", "_ensure_started_locked")
-    _cache_key_for = binding("_controllers.size_cache", "_cache_key_for")
     _flush_media_size_cache = binding("_controllers.size_cache", "_flush_media_size_cache")
-    _media_size_flush_fired = binding("_controllers.size_cache", "_media_size_flush_fired")
     _set_status = binding("_controllers.status", "_set_status")
     _update_shortcuts = binding("_controllers.status", "_update_shortcuts")
     _enter_sixel_fast_scroll = binding("_controllers.terminal_images", "_enter_sixel_fast_scroll")
     _finish_image_preparation = binding("_controllers.terminal_images", "_finish_image_preparation")
     _prepare_image_widget = binding("_controllers.terminal_images", "_prepare_image_widget")
-    _transmit_prepared_tgp = binding("_controllers.terminal_images", "_transmit_prepared_tgp")
-    _write_terminal = binding("_controllers.terminal_images", "_write_terminal")
-    _media_viewer_closed = binding("_controllers.viewer", "_media_viewer_closed")
-    _open_selected_media = binding("_controllers.viewer", "_open_selected_media")
-    _media_cull_max_fired = binding("_controllers.viewport", "_media_cull_max_fired")
-    _media_cull_timer_fired = binding("_controllers.viewport", "_media_cull_timer_fired")
-    _recompute_media_wanted = binding("_controllers.viewport", "_recompute_media_wanted")
-    _remember_media_cell_sizes = binding("_controllers.viewport", "_remember_media_cell_sizes")
     _schedule_media_cull = binding("_controllers.viewport", "_schedule_media_cull")
-    _cancel_window_trim = binding("_controllers.window_controller", "_cancel_window_trim")
-    _schedule_window_extension = binding(
-        "_controllers.window_controller", "_schedule_window_extension"
-    )
-    _schedule_window_trim = binding("_controllers.window_controller", "_schedule_window_trim")
-    _trim_message_window_if_idle = binding(
-        "_controllers.window_controller", "_trim_message_window_if_idle"
-    )
-    _conversations = binding("_conversation_state", "conversations")
     _current_messages = binding("_conversation_state", "current_messages")
-    _highlighted_id = binding("_conversation_state", "highlighted_id")
-    _loading_messages = binding("_conversation_state", "loading_messages")
-    _new_message_ids = binding("_conversation_state", "new_message_ids")
-    _rendered_thread_id = binding("_conversation_state", "rendered_thread_id")
     _selected_id = binding("_conversation_state", "selected_id")
-    _visible_conversations = binding("_conversation_state", "visible_conversations")
-    _media_errors = binding("_downloads", "media_errors")
-    _media_failed = binding("_downloads", "media_failed")
-    _media_loading = binding("_downloads", "media_loading")
-    _media_queue = binding("_downloads", "media_queue")
-    _media_retry_pending = binding("_downloads", "media_retry_pending")
-    _media_worker_paused = binding("_downloads", "media_worker_paused")
-    _media_worker_running = binding("_downloads", "media_worker_running")
-    _history_exhausted = binding("_history_state", "history_exhausted")
-    _history_hold = binding("_history_state", "history_hold")
-    _history_loading = binding("_history_state", "history_loading")
-    _history_paint_pending = binding("_history_state", "history_paint_pending")
-    _history_paint_scheduled = binding("_history_state", "history_paint_scheduled")
-    _history_paint_started = binding("_history_state", "history_paint_started")
-    _history_paint_withheld = binding("_history_state", "history_paint_withheld")
-    _history_pin_deferred = binding("_history_state", "history_pin_deferred")
-    _last_user_input_time = binding("_history_state", "last_user_input_time")
-    _message_window = binding("_history_state", "message_window")
-    _user_scroll_intent_at = binding("_history_state", "user_scroll_intent_at")
-    _window_trim_token = binding("_history_state", "window_trim_token")
-    _app_focused = binding("_lifecycle", "app_focused")
-    _close_started = binding("_lifecycle", "close_started")
     _last_malloc_trim = binding("_lifecycle", "last_malloc_trim")
-    _malloc_trim_pending = binding("_lifecycle", "malloc_trim_pending")
-    _modal_depth = binding("_lifecycle", "modal_depth")
     _shutting_down = binding("_lifecycle", "shutting_down")
-    _started = binding("_lifecycle", "started")
-    _ui_ready = binding("_lifecycle", "ui_ready")
     _width = binding("_lifecycle", "width")
-    _media_decode_box = binding("_media_state", "media_decode_box")
-    _media_decoded_bytes = binding("_media_state", "media_decoded_bytes")
-    _media_detected = binding("_media_state", "media_detected")
-    _media_duration = binding("_media_state", "media_duration")
-    _media_image_loading = binding("_media_state", "media_image_loading")
-    _media_images = binding("_media_state", "media_images")
-    _media_learned_sizes = binding("_media_state", "media_learned_sizes")
-    _media_poster_images = binding("_media_state", "media_poster_images")
-    _media_ready = binding("_media_state", "media_ready")
-    _media_revalidating = binding("_media_state", "media_revalidating")
     _kitty_graphics = binding("_playback_state", "kitty_graphics")
-    _media_viewer_widget = binding("_playback_state", "media_viewer_widget")
     _sixel_fast_scroll = binding("_playback_state", "sixel_fast_scroll")
-    _audio_player = binding("_resources", "_audio_player")
     _audio_timer = binding("_resources", "_audio_timer")
     _backend_lock = binding("_resources", "_backend_lock")
-    _clipboard_environ = binding("_resources", "_clipboard_environ")
-    _clipboard_runner = binding("_resources", "_clipboard_runner")
-    _clipboard_which = binding("_resources", "_clipboard_which")
     _gc_dirty_timer = binding("_resources", "_gc_dirty_timer")
-    _history_paint_timers = binding("_resources", "_history_paint_timers")
     _inline_audio_output = binding("_resources", "_inline_audio_output")
     _inline_player = binding("_resources", "_inline_player")
     _malloc_trim_task = binding("_resources", "_malloc_trim_task")
@@ -862,9 +738,7 @@ class MessengerApp(App[None]):
     _media_box_timer = binding("_resources", "_media_box_timer")
     _media_cull_max_timer = binding("_resources", "_media_cull_max_timer")
     _media_cull_timer = binding("_resources", "_media_cull_timer")
-    _media_groups = binding("_resources", "_media_groups")
     _media_size_flush_timer = binding("_resources", "_media_size_flush_timer")
-    _message_widgets = binding("_resources", "_message_widgets")
     _refresh_timer = binding("_resources", "_refresh_timer")
     _staging = binding("_resources", "_staging")
     _win_gdi_player = binding("_resources", "_win_gdi_player")
@@ -872,21 +746,6 @@ class MessengerApp(App[None]):
     backend = binding("_session", "backend")
     close_error = binding("_resources", "close_error")
     demo = binding("_resources", "demo")
-    _album_cursor = binding("_selection_state", "album_cursor")
-    _message_cursor_id = binding("_selection_state", "message_cursor_id")
-    _message_cursor_thread_id = binding("_selection_state", "message_cursor_thread_id")
-    _reply_thumb_active = binding("_thumbnails", "reply_thumb_active")
-    _reply_thumb_boxes = binding("_thumbnails", "reply_thumb_boxes")
-    _reply_thumb_failed = binding("_thumbnails", "reply_thumb_failed")
-    _reply_thumb_loading = binding("_thumbnails", "reply_thumb_loading")
-    _reply_thumbs = binding("_thumbnails", "reply_thumbs")
-    _media_active = binding("_viewport_state", "media_active")
-    _media_active_widgets = binding("_viewport_state", "media_active_widgets")
-    _media_cell_sizes = binding("_viewport_state", "media_cell_sizes")
-    _media_manual_wanted = binding("_viewport_state", "media_manual_wanted")
-    _media_manual_widgets = binding("_viewport_state", "media_manual_widgets")
-    _media_wanted = binding("_viewport_state", "media_wanted")
-    _pending_media_boxes = binding("_viewport_state", "pending_media_boxes")
 
 
 __all__ = ["MessengerApp", "ConversationView", "MessageWidget"]

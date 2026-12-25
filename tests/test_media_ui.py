@@ -94,7 +94,7 @@ async def open_thread(app: MessengerApp, pilot, thread_id: str) -> None:
             app.query_one("#inbox").index = list(app.query("ConversationItem")).index(item)
             break
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
@@ -119,7 +119,7 @@ async def test_image_message_shows_loading_then_picture(cache_env) -> None:
         # Should show loading or the actual image, not '[attachment: ...]'
         assert "[attachment:" not in text
         # Wait for the media download to complete.
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=5.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=5.0)
         await settle(pilot)
         # After download, the photo message should have an ImageWidget.
         media_widgets = [
@@ -150,7 +150,7 @@ async def test_file_attachment_shows_text_line(cache_env) -> None:
             path = f.name
         try:
             await backend.send_attachment("design", path, image=False)
-            await app._refresh_all(manual=True)
+            await app._controllers.refresh._refresh_all(manual=True)
             await settle(pilot)
             text = log_text(app)
             # One compact file row with the real name; no doubled caption.
@@ -164,8 +164,8 @@ async def test_file_attachment_shows_text_line(cache_env) -> None:
             ]
             for msg in file_msgs:
                 key = media_cache_key("design", msg.attachment_id)
-                assert key not in app._media_ready
-                assert key not in app._media_loading
+                assert key not in app._media_state.media_ready
+                assert key not in app._downloads.media_loading
         finally:
             os.unlink(path)
 
@@ -188,10 +188,10 @@ async def test_unsent_message_removes_cached_media(cache_env) -> None:
         assert media_msgs, "expected a media message from another user"
         target = media_msgs[0]
         cache_key = media_cache_key("design", target.attachment_id)
-        await wait_until(pilot, lambda: cache_key in app._media_ready, timeout=5.0)
+        await wait_until(pilot, lambda: cache_key in app._media_state.media_ready, timeout=5.0)
         await settle(pilot)
-        assert cache_key in app._media_ready
-        cached_path = app._media_ready[cache_key]
+        assert cache_key in app._media_state.media_ready
+        cached_path = app._media_state.media_ready[cache_key]
         assert cached_path.exists()
 
         # Simulate the message becoming unsent by removing its attachment.
@@ -206,11 +206,11 @@ async def test_unsent_message_removes_cached_media(cache_env) -> None:
         # Also remove from the attachments dict.
         thread.attachments.pop(target.attachment_id, None)
 
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
 
         # Cached media should be gone.
-        assert cache_key not in app._media_ready
+        assert cache_key not in app._media_state.media_ready
         assert not cached_path.exists()
 
 
@@ -239,7 +239,7 @@ async def test_download_queue_is_sequential(cache_env) -> None:
 
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 2, timeout=5.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 2, timeout=5.0)
         await settle(pilot)
         assert max_concurrent == 1, f"expected sequential, got {max_concurrent}"
 
@@ -270,7 +270,7 @@ async def test_download_queue_does_not_block_send(cache_env) -> None:
         composer = app.query_one("#composer", Input)
         composer.value = "hello while downloading"
         await settle(pilot)
-        send_task = asyncio.create_task(app._send_current())
+        send_task = asyncio.create_task(app._controllers.send._send_current())
         # Let the send task start and block on the backend lock.
         await asyncio.sleep(0.1)
         download_release.set()
@@ -304,9 +304,9 @@ async def test_late_results_for_other_chats_are_discarded(cache_env) -> None:
         download_release.set()
         app.action_back()
         await app._open_conversation("alice")
-        await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+        await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
         await settle(pilot, count=10)
-        assert app._rendered_thread_id == "alice"
+        assert app._conversation_state.rendered_thread_id == "alice"
         assert app._selected_id == "alice"
 
 
@@ -322,14 +322,14 @@ async def test_failed_download_shows_retry_hint(cache_env) -> None:
 
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
-        await wait_until(pilot, lambda: len(app._media_failed) >= 1, timeout=5.0)
+        await wait_until(pilot, lambda: len(app._downloads.media_failed) >= 1, timeout=5.0)
         await settle(pilot)
         text = log_text(app)
         assert "failed to load" in text or "Press o to retry" in text
         # Should NOT loop: only one failure per attachment.
-        failure_count = len(app._media_failed)
+        failure_count = len(app._downloads.media_failed)
         await settle(pilot, count=10)
-        assert len(app._media_failed) == failure_count
+        assert len(app._downloads.media_failed) == failure_count
 
 
 async def test_unknown_attachment_recovers_on_second_attempt_after_refresh(cache_env) -> None:
@@ -349,16 +349,16 @@ async def test_unknown_attachment_recovers_on_second_attempt_after_refresh(cache
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
         key = media_cache_key("design", message.attachment_id)
-        await wait_until(pilot, lambda: key in app._media_retry_pending, timeout=5.0)
+        await wait_until(pilot, lambda: key in app._downloads.media_retry_pending, timeout=5.0)
         assert attempts == 1
-        assert key not in app._media_failed
+        assert key not in app._downloads.media_failed
         assert "Loading video..." in log_text(app)
 
-        await app._refresh_all(manual=True)
-        await wait_until(pilot, lambda: key in app._media_ready, timeout=5.0)
+        await app._controllers.refresh._refresh_all(manual=True)
+        await wait_until(pilot, lambda: key in app._media_state.media_ready, timeout=5.0)
         assert attempts == 2
-        assert key not in app._media_retry_pending
-        assert key not in app._media_failed
+        assert key not in app._downloads.media_retry_pending
+        assert key not in app._downloads.media_failed
 
 
 async def test_unknown_attachment_stops_at_three_attempts_and_manual_retry_shows_error(cache_env) -> None:
@@ -377,26 +377,26 @@ async def test_unknown_attachment_stops_at_three_attempts_and_manual_retry_shows
         key = media_cache_key("design", message.attachment_id)
         await wait_until(
             pilot,
-            lambda: attempts == 1 and key in app._media_retry_pending,
+            lambda: attempts == 1 and key in app._downloads.media_retry_pending,
             timeout=5.0,
         )
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await wait_until(
             pilot,
-            lambda: attempts == 2 and key in app._media_retry_pending,
+            lambda: attempts == 2 and key in app._downloads.media_retry_pending,
             timeout=5.0,
         )
         assert "Loading video..." in log_text(app)
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await wait_until(
             pilot,
-            lambda: attempts == 3 and key in app._media_failed,
+            lambda: attempts == 3 and key in app._downloads.media_failed,
             timeout=5.0,
         )
-        assert key not in app._media_retry_pending
+        assert key not in app._downloads.media_retry_pending
         assert "unknown attachment for this conversation" in log_text(app)
 
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot, count=10)
         assert attempts == 3
 
@@ -406,15 +406,15 @@ async def test_unknown_attachment_stops_at_three_attempts_and_manual_retry_shows
             raise RuntimeError("helper retry failed")
 
         backend.download = manual_failure
-        app._message_cursor_thread_id = "design"
-        app._message_cursor_id = message.id
+        app._selection_state.message_cursor_thread_id = "design"
+        app._selection_state.message_cursor_id = message.id
         app.query_one("#conversation", ConversationView).focus()
-        app._refresh_message_render(force=True)
+        app._controllers.messages._refresh_message_render(force=True)
         await settle(pilot)
         await pilot.press("o")
         await wait_until(
             pilot,
-            lambda: attempts == 4 and key in app._media_failed,
+            lambda: attempts == 4 and key in app._downloads.media_failed,
             timeout=5.0,
         )
         assert "helper retry failed" in static_text(app, "#status")
@@ -434,10 +434,10 @@ async def test_other_download_errors_are_not_auto_retried_after_refresh(cache_en
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
         key = media_cache_key("design", message.attachment_id)
-        await wait_until(pilot, lambda: key in app._media_failed, timeout=5.0)
+        await wait_until(pilot, lambda: key in app._downloads.media_failed, timeout=5.0)
         assert attempts == 1
-        assert key not in app._media_retry_pending
-        await app._refresh_all(manual=True)
+        assert key not in app._downloads.media_retry_pending
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot, count=10)
         assert attempts == 1
 
@@ -452,7 +452,7 @@ async def test_o_on_photo_opens_viewer(cache_env) -> None:
 
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=5.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=5.0)
         await settle(pilot)
 
         # Select the photo message (first media message).
@@ -463,11 +463,11 @@ async def test_o_on_photo_opens_viewer(cache_env) -> None:
         assert media_msgs
         target = media_msgs[0]
         target_key = media_cache_key("design", target.attachment_id)
-        await wait_until(pilot, lambda: target_key in app._media_ready, timeout=5.0)
-        app._message_cursor_thread_id = "design"
-        app._message_cursor_id = target.id
+        await wait_until(pilot, lambda: target_key in app._media_state.media_ready, timeout=5.0)
+        app._selection_state.message_cursor_thread_id = "design"
+        app._selection_state.message_cursor_id = target.id
         app.query_one("#conversation", ConversationView).focus()
-        app._refresh_message_render()
+        app._controllers.messages._refresh_message_render()
         await settle(pilot)
 
         await pilot.press("o")
@@ -492,7 +492,7 @@ async def test_f_on_video_calls_mpv_with_correct_args(cache_env) -> None:
     ), mock.patch.object(app, "suspend", fake_suspend):
         async with app.run_test(size=(100, 32)) as pilot:
             await open_thread(app, pilot, "design")
-            await wait_until(pilot, lambda: len(app._media_ready) >= 2, timeout=5.0)
+            await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 2, timeout=5.0)
             await settle(pilot)
 
             video_msgs = [
@@ -501,10 +501,10 @@ async def test_f_on_video_calls_mpv_with_correct_args(cache_env) -> None:
             ]
             assert video_msgs
             target = video_msgs[0]
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = target.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = target.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render()
+            app._controllers.messages._refresh_message_render()
             await settle(pilot)
 
             await pilot.press("f")
@@ -537,7 +537,7 @@ async def test_o_on_video_without_ffmpeg_or_mpv_shows_message(cache_env) -> None
     ):
         async with app.run_test(size=(100, 32)) as pilot:
             await open_thread(app, pilot, "design")
-            await wait_until(pilot, lambda: len(app._media_ready) >= 2, timeout=5.0)
+            await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 2, timeout=5.0)
             await settle(pilot)
 
             video_msgs = [
@@ -545,10 +545,10 @@ async def test_o_on_video_without_ffmpeg_or_mpv_shows_message(cache_env) -> None
                 if m.attachment_id and m.attachment_kind == "video"
             ]
             target = video_msgs[0]
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = target.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = target.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render()
+            app._controllers.messages._refresh_message_render()
             await settle(pilot)
 
             await pilot.press("o")
@@ -570,13 +570,13 @@ async def test_unchanged_refresh_does_not_remount_widgets(cache_env) -> None:
         await open_thread(app, pilot, "alice")
         await settle(pilot)
         widget_ids_before = {
-            mid: id(w) for mid, w in app._message_widgets.items()
+            mid: id(w) for mid, w in app._resources._message_widgets.items()
         }
         # Trigger a refresh with no changes.
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
         widget_ids_after = {
-            mid: id(w) for mid, w in app._message_widgets.items()
+            mid: id(w) for mid, w in app._resources._message_widgets.items()
         }
         assert widget_ids_before == widget_ids_after
 
@@ -600,7 +600,7 @@ async def test_500_messages_render_acceptably(cache_env) -> None:
         await open_thread(app, pilot, "alice")
         elapsed = time.monotonic() - start
         assert len(app._current_messages) == 505  # 5 seed + 500 sent
-        assert len(app._message_widgets) == app.MESSAGE_WINDOW_MINIMUM
-        assert app._message_window.end == len(app._current_messages)
+        assert len(app._resources._message_widgets) == app.MESSAGE_WINDOW_MINIMUM
+        assert app._history_state.message_window.end == len(app._current_messages)
         # Should render in reasonable time (< 5 seconds).
         assert elapsed < 5.0, f"rendering took {elapsed:.2f}s"

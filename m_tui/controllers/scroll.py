@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual.geometry import Offset, Region
@@ -25,18 +26,19 @@ if TYPE_CHECKING:
     from m_tui.rendering.messages import MessagesRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ScrollController:
     conversation_state: ConversationState
     history: HistoryController
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    messages: MessagesRenderer
-    new_messages: NewMessagesController
+    messages: MessagesRenderer = field(init=False)
+    new_messages: NewMessagesController = field(init=False)
     resources: RuntimeResources
     selection: SelectionController
     ui: TextualPorts
-    viewport: ViewportController
+    viewport: ViewportController = field(init=False)
     window_controller: WindowController
 
     def _scroll_to_message(self, message_id: str) -> None:

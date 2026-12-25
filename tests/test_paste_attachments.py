@@ -246,11 +246,11 @@ def make_app(
     """
     app = MessengerApp(backend, demo=True)
     app.AUTO_REFRESH_SECONDS = refresh
-    app._clipboard_runner = clipboard_runner
-    app._clipboard_environ = (
+    app._resources._clipboard_runner = clipboard_runner
+    app._resources._clipboard_environ = (
         clipboard_environ if clipboard_environ is not None else {}
     )
-    app._clipboard_which = (
+    app._resources._clipboard_which = (
         clipboard_which if clipboard_which is not None else _no_clipboard_which
     )
     return app
@@ -284,8 +284,8 @@ def staged_items(app: MessengerApp, thread_id: str | None = None):
 
 async def open_chat(app: MessengerApp, pilot, thread_id: str = "alice") -> None:
     """Open a chat by thread id from the inbox."""
-    await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
-    ids = [str(c.id) for c in app._visible_conversations]
+    await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
+    ids = [str(c.id) for c in app._conversation_state.visible_conversations]
     target_index = ids.index(thread_id)
     inbox = app.query_one("#inbox")
     inbox.focus()
@@ -300,17 +300,17 @@ async def open_chat(app: MessengerApp, pilot, thread_id: str = "alice") -> None:
         await settle(pilot, 2)
         current = inbox.index or 0
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
 async def open_alice(app: MessengerApp, pilot) -> None:
     """Open the first conversation (alice) - the common case."""
-    await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+    await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
     app.query_one("#inbox").focus()
     await settle(pilot)
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     await settle(pilot)
 
 
@@ -542,9 +542,9 @@ async def test_ctrl_v_directory_and_missing_via_uri_list(tmp_path: Path) -> None
             ),
         }
         runner, _ = _make_runner(responses)
-        app._clipboard_runner = runner
-        app._clipboard_environ = WAYLAND_ENV
-        app._clipboard_which = _wayland_which
+        app._resources._clipboard_runner = runner
+        app._resources._clipboard_environ = WAYLAND_ENV
+        app._resources._clipboard_which = _wayland_which
 
         composer = app.query_one("#composer", Input)
         composer.focus()
@@ -785,7 +785,7 @@ async def test_ctrl_v_text_only_inserts_and_preserves_draft(tmp_path: Path) -> N
 
         assert composer.value == "hello pasted words"
         assert len(staged_items(app)) == 0
-        assert app._drafts.get("alice") == "hello pasted words"
+        assert app._composer_state.drafts.get("alice") == "hello pasted words"
 
 
 async def test_ctrl_v_unavailable_clipboard_falls_back_to_app_clipboard(
@@ -1035,12 +1035,12 @@ async def test_escape_clears_staged_preserves_draft_and_reply(tmp_path: Path) ->
         view.focus()
         await settle(pilot)
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         await settle(pilot)
         await pilot.press("r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
         await settle(pilot)
-        reply_target_before = app._reply_target
+        reply_target_before = app._composer_state.reply_target
 
         # Stage files first, THEN set the draft.
         await _stage_files(app, pilot, files)
@@ -1059,7 +1059,7 @@ async def test_escape_clears_staged_preserves_draft_and_reply(tmp_path: Path) ->
         assert len(staged_items(app)) == 0
         assert not staging_strip(app).has_class("visible")
         assert composer.value == "my draft text"
-        assert app._reply_target == reply_target_before
+        assert app._composer_state.reply_target == reply_target_before
         assert "cleared" in static_text(app, "#status").casefold()
         assert all(f.exists() for f in files)
 
@@ -1137,7 +1137,7 @@ async def test_send_order_attachments_then_text(tmp_path: Path) -> None:
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.events) == 4
@@ -1170,7 +1170,7 @@ async def test_send_attachments_only_no_text(tmp_path: Path) -> None:
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.events) == 2
@@ -1197,12 +1197,12 @@ async def test_send_reply_with_staged_attachments(tmp_path: Path) -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         await settle(pilot)
         await pilot.press("r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
         await settle(pilot)
-        target_msg_id = app._reply_target[1]
+        target_msg_id = app._composer_state.reply_target[1]
 
         await _stage_files(app, pilot, [f1, f2])
         composer = app.query_one("#composer", Input)
@@ -1211,7 +1211,7 @@ async def test_send_reply_with_staged_attachments(tmp_path: Path) -> None:
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.events) == 3
@@ -1219,7 +1219,7 @@ async def test_send_reply_with_staged_attachments(tmp_path: Path) -> None:
         assert backend.events[1] == ("send_attachment", "alice", str(f2), False)
         assert backend.events[2] == ("reply", "alice", target_msg_id, "reply body")
 
-        assert app._reply_target is None
+        assert app._composer_state.reply_target is None
         assert composer.value == ""
         assert len(staged_items(app)) == 0
 
@@ -1249,7 +1249,7 @@ async def test_confirmed_failure_mid_send_stops_keeps_remaining(tmp_path: Path) 
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.attachment_calls) == 2
@@ -1289,7 +1289,7 @@ async def test_confirmed_failure_with_protocol_error(tmp_path: Path) -> None:
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.attachment_calls) == 2
@@ -1323,7 +1323,7 @@ async def test_unconfirmed_failure_mid_send_removes_item_warns(tmp_path: Path) -
         await settle(pilot)
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.attachment_calls) == 2
@@ -1380,7 +1380,7 @@ async def test_unconfirmed_failure_deletes_temp_file(tmp_path: Path) -> None:
         assert temp_path.exists()
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(staged_items(app)) == 0
@@ -1418,7 +1418,7 @@ async def test_chat_switch_isolates_staging(tmp_path: Path) -> None:
         composer.value = "hello bob"
         await settle(pilot)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.events) == 1
@@ -1456,27 +1456,27 @@ async def test_double_enter_does_not_duplicate_sends(tmp_path: Path) -> None:
         await settle(pilot)
 
         # First send starts and blocks on item 1.
-        send_task = asyncio.create_task(app._send_current())
+        send_task = asyncio.create_task(app._controllers.send._send_current())
         await asyncio.wait_for(backend.send_started.wait(), timeout=3.0)
         await settle(pilot)
-        assert app._sending or app._transferring
+        assert app._composer_state.sending or app._composer_state.transferring
         assert len(backend.attachment_calls) == 1
 
         # Second send attempt while blocked: must be rejected.
-        await app._send_current()
+        await app._controllers.send._send_current()
         status = static_text(app, "#status")
         assert "already in progress" in status
         assert len(backend.attachment_calls) == 1
 
         # Third attempt also rejected.
-        await app._send_current()
+        await app._controllers.send._send_current()
         assert len(backend.attachment_calls) == 1
 
         # Release the block; the first send completes all items.
         backend.send_release.set()
         await asyncio.wait_for(send_task, timeout=5.0)
         await wait_until(
-            pilot, lambda: not app._sending and not app._transferring
+            pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring
         )
         await settle(pilot)
 
@@ -1518,7 +1518,7 @@ async def test_temp_file_deleted_after_successful_send(tmp_path: Path) -> None:
         assert temp_path.exists()
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert not temp_path.exists()
@@ -1606,7 +1606,7 @@ async def test_real_files_never_deleted_on_send_remove_clear_quit(
 
         await _stage_files(app, pilot, real_files[:2])
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
         assert all(f.exists() for f in real_files)
 
@@ -1856,7 +1856,7 @@ async def test_narrow_terminal_multiple_items(tmp_path: Path) -> None:
         assert composer.value == "narrow draft"
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
         assert len(backend.events) == 5
 
@@ -1945,7 +1945,7 @@ async def test_webp_staged_as_document_with_thumbnail(tmp_path: Path) -> None:
         composer.focus()
         await settle(pilot)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert backend.events[0] == ("send_attachment", "alice", str(webp), False)

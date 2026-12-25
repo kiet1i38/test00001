@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,11 +42,11 @@ if TYPE_CHECKING:
     from m_tui.controllers.navigation import NavigationController
     from m_tui.controllers.scroll import ScrollController
     from m_tui.controllers.selection import SelectionController
-    from m_tui.controllers.send import SendController
     from m_tui.services.session import SessionController
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class AttachmentsController:
     composer_state: ComposerState
     conversation: ConversationController
@@ -56,7 +58,7 @@ class AttachmentsController:
     resources: RuntimeResources
     scroll: ScrollController
     selection: SelectionController
-    send: SendController
+    upload: Callable[[str, str, bool], Awaitable[None]]
     session: SessionController
     status: StatusController
     ui: TextualPorts
@@ -271,7 +273,7 @@ class AttachmentsController:
             self.status._set_status(f"{label} send cancelled; draft kept.", priority=2, force=True)
             self.ui.call_after_refresh(self.navigation._restore_composer_focus, thread_id)
             return
-        await self.send._send_attachment(thread_id, path, image=kind == "image")
+        await self.upload(thread_id, path, kind == "image")
 
     async def action_save_attachment(self) -> None:
         thread_id = self.message_actions._action_thread("F5 save")

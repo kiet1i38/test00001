@@ -52,7 +52,7 @@ def assert_highlight(app: MessengerApp, conversation_id: str | None) -> None:
     expected = [] if conversation_id is None else [conversation_id]
     assert [item.conversation_id for item in rows if item.highlighted] == expected
     assert [item.conversation_id for item in rows if item.has_class("-highlight")] == expected
-    assert app._highlighted_id == conversation_id
+    assert app._conversation_state.highlighted_id == conversation_id
     assert list(inbox._nodes) == rows
     if conversation_id is None:
         assert inbox.index is None
@@ -64,7 +64,7 @@ def assert_highlight(app: MessengerApp, conversation_id: str | None) -> None:
 async def apply_conversations(
     app: MessengerApp, pilot, conversations: list[Conversation]
 ) -> None:
-    app._conversations = list(conversations)
+    app._conversation_state.conversations = list(conversations)
     expected = [
         (conversation.id, conversation.title, conversation.preview)
         for conversation in conversations
@@ -82,8 +82,8 @@ async def apply_conversations(
 
 async def open_first(app: MessengerApp, pilot) -> None:
     await app._open_conversation("c00")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "c00")
-    await wait_until(pilot, lambda: not app._loading_messages)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "c00")
+    await wait_until(pilot, lambda: not app._conversation_state.loading_messages)
 
 
 async def wait_for_idle(app: MessengerApp, pilot) -> None:
@@ -127,7 +127,7 @@ async def test_highlight_follows_conversation_through_updates_and_search() -> No
         await wait_until(pilot, lambda: len(app.query(ConversationItem)) == 7)
         inbox = app.query_one("#inbox", InboxListView)
         inbox.index = 2
-        await wait_until(pilot, lambda: app._highlighted_id == "c02")
+        await wait_until(pilot, lambda: app._conversation_state.highlighted_id == "c02")
 
         moved = backend.conversation_data[4]
         desired = [moved, *backend.conversation_data[:4], *backend.conversation_data[5:]]
@@ -192,7 +192,7 @@ async def test_enter_and_mouse_after_reorder_open_the_highlighted_conversation()
         await wait_until(pilot, lambda: len(app.query(ConversationItem)) == 5)
         inbox = app.query_one("#inbox", InboxListView)
         inbox.index = 1
-        await wait_until(pilot, lambda: app._highlighted_id == "c01")
+        await wait_until(pilot, lambda: app._conversation_state.highlighted_id == "c01")
         desired = [backend.conversation_data[3], *backend.conversation_data[:3], backend.conversation_data[4]]
         await apply_conversations(app, pilot, desired)
         assert_highlight(app, "c01")
@@ -279,7 +279,7 @@ async def test_unchanged_poll_has_no_layout_or_static_updates(monkeypatch) -> No
         conversation_calls = backend.conversation_calls
         message_calls = len(backend.message_calls)
 
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         await wait_until(
             pilot,
             lambda: backend.conversation_calls == conversation_calls + 1
@@ -296,7 +296,7 @@ async def test_inbox_reorder_does_not_layout_or_restyle_message_widgets(monkeypa
         await wait_until(pilot, lambda: len(app.query(ConversationItem)) == 8)
         await open_first(app, pilot)
         await wait_for_idle(app, pilot)
-        original_widgets = dict(app._message_widgets)
+        original_widgets = dict(app._resources._message_widgets)
         layouts: list[object] = []
         style_updates: list[object] = []
         original_size_updated = Vertical._size_updated
@@ -320,7 +320,7 @@ async def test_inbox_reorder_does_not_layout_or_restyle_message_widgets(monkeypa
 
         assert layouts == []
         assert style_updates == []
-        assert app._message_widgets == original_widgets
+        assert app._resources._message_widgets == original_widgets
 
 
 async def test_plain_append_mounts_only_the_new_message_widget(monkeypatch) -> None:
@@ -329,7 +329,7 @@ async def test_plain_append_mounts_only_the_new_message_widget(monkeypatch) -> N
         await wait_until(pilot, lambda: len(app.query(ConversationItem)) == 3)
         await open_first(app, pilot)
         await wait_for_idle(app, pilot)
-        original_widgets = dict(app._message_widgets)
+        original_widgets = dict(app._resources._message_widgets)
         updates: list[object] = []
         original_update = MessageWidget.update
 
@@ -340,11 +340,11 @@ async def test_plain_append_mounts_only_the_new_message_widget(monkeypatch) -> N
         monkeypatch.setattr(MessageWidget, "update", count_update)
         backend.message_data["c00"].append(Message("sender", "new message", id="new-message"))
         await app._load_messages("c00", preserve_scroll=True)
-        await wait_until(pilot, lambda: len(app._message_widgets) == 4)
+        await wait_until(pilot, lambda: len(app._resources._message_widgets) == 4)
 
         assert updates == []
-        assert all(app._message_widgets[key] is widget for key, widget in original_widgets.items())
-        assert app._message_widgets[("new-message", "", 0)].message.text == "new message"
+        assert all(app._resources._message_widgets[key] is widget for key, widget in original_widgets.items())
+        assert app._resources._message_widgets[("new-message", "", 0)].message.text == "new message"
 
 
 async def test_literal_wide_text_and_resize_keep_one_row_widget() -> None:
@@ -378,7 +378,7 @@ async def test_seeded_random_lists_match_fresh_rows_and_highlight() -> None:
         await wait_until(pilot, lambda: len(app.query(ConversationItem)) == 10)
         for step in range(200):
             previous_rows = {item.conversation_id: item for item in app.query(ConversationItem)}
-            previous_id = app._selected_id or app._highlighted_id
+            previous_id = app._selected_id or app._conversation_state.highlighted_id
             count = rng.randrange(0, 11)
             selected = rng.sample(backend.conversation_data, count)
             rng.shuffle(selected)
@@ -421,9 +421,9 @@ async def test_refresh_error_clears_when_refresh_works_again(monkeypatch) -> Non
             raise RuntimeError("network down")
 
         monkeypatch.setattr(backend, "conversations", failing)
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         assert "network down" in str(status.content) and status.has_class("error")
         monkeypatch.setattr(backend, "conversations", working)
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         assert "Refresh failed" not in str(status.content)
         assert not status.has_class("error")

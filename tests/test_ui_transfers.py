@@ -104,7 +104,7 @@ def log_text(app: MessengerApp) -> str:
 
 async def open_alice(app: MessengerApp, pilot) -> None:
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     await settle(pilot)
 
 
@@ -138,10 +138,10 @@ async def test_emoji_inserts_at_cursor_and_sends_draft() -> None:
         )
         await settle(pilot)
 
-        assert app._drafts["alice"] == "hello😀 world"
+        assert app._composer_state.drafts["alice"] == "hello😀 world"
         assert composer.has_focus
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not composer.value)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not composer.value)
 
         messages = await backend.messages("alice")
         assert messages[-1].sender == "You"
@@ -163,16 +163,16 @@ async def test_modal_cancellation_preserves_draft_and_actions_require_thread() -
         await pilot.press("f2")
         await wait_until(pilot, lambda: isinstance(app.screen, EmojiPicker))
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         await settle(pilot)
         assert composer.value == "unsent draft"
-        assert app._drafts["alice"] == "unsent draft"
+        assert app._composer_state.drafts["alice"] == "unsent draft"
         assert "cancelled" in static_text(app, "#status")
 
         await pilot.press("f3")
         await wait_until(pilot, lambda: isinstance(app.screen, TransferDialog))
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         await settle(pilot)
         assert composer.value == "unsent draft"
         assert not any(
@@ -206,8 +206,8 @@ async def test_image_send_and_save_roundtrip_preserves_draft(tmp_path: Path) -> 
         await set_transfer_path(app, pilot, source)
         await wait_until(
             pilot,
-            lambda: not app._transferring
-            and app._modal_depth == 0
+            lambda: not app._composer_state.transferring
+            and app._lifecycle.modal_depth == 0
             and any(message.attachment_id for message in app._current_messages),
         )
         await settle(pilot)
@@ -217,7 +217,7 @@ async def test_image_send_and_save_roundtrip_preserves_draft(tmp_path: Path) -> 
         assert attachment.attachment_id
         assert "photo image.jpg" in attachment.text
         assert composer.value == "image draft"
-        assert app._drafts["alice"] == "image draft"
+        assert app._composer_state.drafts["alice"] == "image draft"
         assert "Image sent" in static_text(app, "#status")
 
         await pilot.press("f5")
@@ -227,7 +227,7 @@ async def test_image_send_and_save_roundtrip_preserves_draft(tmp_path: Path) -> 
         await set_transfer_path(app, pilot, destination)
         await wait_until(
             pilot,
-            lambda: destination.exists() and not app._transferring,
+            lambda: destination.exists() and not app._composer_state.transferring,
         )
         await settle(pilot)
 
@@ -260,8 +260,8 @@ async def test_document_roundtrip_uses_keyboard_attachment_choice(
             await set_transfer_path(app, pilot, path)
             await wait_until(
                 pilot,
-                lambda count=count: not app._transferring
-                and app._modal_depth == 0
+                lambda count=count: not app._composer_state.transferring
+                and app._lifecycle.modal_depth == 0
                 and len(
                     [m for m in app._current_messages if m.attachment_id]
                 )
@@ -278,12 +278,12 @@ async def test_document_roundtrip_uses_keyboard_attachment_choice(
         await set_transfer_path(app, pilot, destination)
         await wait_until(
             pilot,
-            lambda: destination.exists() and not app._transferring,
+            lambda: destination.exists() and not app._composer_state.transferring,
         )
 
         assert destination.read_bytes() == second.read_bytes()
         assert composer.value == "document draft"
-        assert app._drafts["alice"] == "document draft"
+        assert app._composer_state.drafts["alice"] == "document draft"
 
 
 async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
@@ -299,7 +299,7 @@ async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
         await settle(pilot)
         inbox_items = list(app.query("ConversationItem"))
         rendered_messages = app._current_messages
-        widget_ids = set(app._message_widgets.keys())
+        widget_ids = set(app._resources._message_widgets.keys())
 
         await wait_until(pilot, lambda: backend.conversation_calls >= 2)
         await wait_until(pilot, lambda: backend.message_calls >= 2)
@@ -307,7 +307,7 @@ async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
         assert list(app.query("ConversationItem")) == inbox_items
         assert app._current_messages is rendered_messages
         # Unchanged refresh does not remount widgets.
-        assert set(app._message_widgets.keys()) == widget_ids
+        assert set(app._resources._message_widgets.keys()) == widget_ids
         assert composer.value == "refresh draft"
         assert composer.has_focus
 
@@ -319,7 +319,7 @@ async def test_auto_refresh_skips_unchanged_dom_and_pauses_for_modal() -> None:
         assert backend.conversation_calls == calls_while_open
 
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         await wait_until(
             pilot,
             lambda: backend.conversation_calls > calls_while_open,
@@ -351,16 +351,16 @@ async def test_duplicate_transfer_is_rejected_while_send_is_blocked(
         await asyncio.wait_for(backend.send_started.wait(), timeout=1)
 
         await app.action_send_image()
-        await app._send_current()
+        await app._controllers.send._send_current()
         assert backend.attachment_calls == 1
-        assert app._modal_depth == 0
+        assert app._lifecycle.modal_depth == 0
         assert composer.value == "safe draft"
 
         backend.send_release.set()
         await asyncio.wait_for(confirm_task, timeout=2)
         await wait_until(
             pilot,
-            lambda: not app._transferring
+            lambda: not app._composer_state.transferring
             and any(message.attachment_id for message in app._current_messages),
         )
         assert backend.attachment_calls == 1
@@ -384,18 +384,18 @@ async def test_stale_transfer_waiting_for_backend_lock_is_not_sent(
 
         async with app._backend_lock:
             task = asyncio.create_task(
-                app._send_attachment("alice", str(source), image=False)
+                app._controllers.send._send_attachment("alice", str(source), image=False)
             )
             await asyncio.sleep(0)
-            assert app._transferring
+            assert app._composer_state.transferring
             app.action_back()
             assert app._selected_id is None
         await asyncio.wait_for(task, timeout=1)
         await settle(pilot)
 
         assert backend.attachment_calls == 0
-        assert not app._transferring
-        assert app._drafts["alice"] == "stale draft"
+        assert not app._composer_state.transferring
+        assert app._composer_state.drafts["alice"] == "stale draft"
 
 
 async def test_attachment_error_is_visible_and_preserves_draft(

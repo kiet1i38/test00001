@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual import events
@@ -36,8 +37,9 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class NavigationController:
-    attachments: AttachmentsController
+    attachments: AttachmentsController = field(init=False)
     clipboard: ClipboardController
     composer: ComposerController
     composer_state: ComposerState

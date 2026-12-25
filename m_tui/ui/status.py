@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -25,14 +26,16 @@ if TYPE_CHECKING:
     from m_tui.controllers.new_messages import NewMessagesController
     from m_tui.controllers.selection import SelectionController
     from m_tui.media_runtime.size_cache import SizeCacheController
+    from m_tui.models import Message
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class StatusController:
-    composer: ComposerController
+    composer: ComposerController = field(init=False)
     composer_state: ComposerState
-    conversation: ConversationController
+    conversation: ConversationController = field(init=False)
     conversation_state: ConversationState
-    inbox: InboxController
+    inbox: InboxController = field(init=False)
     lifecycle: LifecycleState
     new_messages: NewMessagesController
     resources: RuntimeResources
@@ -44,6 +47,10 @@ class StatusController:
     def _update_shortcuts(self) -> None:
         if not self.lifecycle.ui_ready or not self.ui._screen_stack():
             return
+        value = self._shortcut_label()
+        self.inbox._update_static_text(self.ui.query_one("#shortcuts", Static), Text(value))
+
+    def _shortcut_label(self) -> str:
         narrow = self.lifecycle.width < self.ui.NARROW_WIDTH()
         actions = "F2 emoji | F3 image | F4 file | F5 save"
         meta_ai_hint = self.composer._meta_ai_composer_hint()
@@ -73,88 +80,7 @@ class StatusController:
             and self.selection_state.message_cursor_id is not None
             and message is not None
         ):
-            media_hint = ""
-            if (
-                not message.attachment_id
-                and not message.unsent
-                and view_once_flow.photo_open_mode(message) == view_once_flow.MODE_AVAILABLE
-            ):
-                media_hint = " | o open once"
-            if message.attachment_id and not message.unsent:
-                kind = message.attachment_kind or "file"
-                player = self.resources._inline_player
-                if player is not None and player.matches(
-                    str(self.conversation_state.selected_id or ""),
-                    str(message.id),
-                    self.size_cache._cache_key_for(message),
-                ):
-                    action = "resume" if player.paused else "pause"
-                    media_hint = f" | o {action} | Esc stop | f full screen"
-                elif kind == "image":
-                    media_hint = " | o open"
-                elif kind == "video":
-                    media_hint = " | o play inline | f full screen"
-                else:
-                    audio = self.resources._audio_player
-                    if (
-                        audio is not None
-                        and not audio.stopped
-                        and audio.matches(
-                            str(self.conversation_state.selected_id or ""),
-                            str(message.id),
-                            self.size_cache._cache_key_for(message),
-                        )
-                    ):
-                        action = "resume" if audio.paused else "pause"
-                        media_hint = f" | o {action} | Esc stop"
-                    elif kind == "audio":
-                        media_hint = " | o play"
-            # Extra navigation hints go on the second line so the first
-            # line keeps its old width and never wraps into an extra row
-            # (a taller shortcuts bar would squeeze the conversation view).
-            extra_hint = ""
-            entries = compute_widget_keys(self.conversation_state.current_messages)
-            units = compute_media_groups(entries)
-            selected = self.selection._selected_entry(entries, units)
-            if selected is not None and len(units[selected[0]]) > 1:
-                extra_hint = "Left/Right photos | "
-            audio = self.resources._audio_player
-            if (
-                audio is not None
-                and not audio.stopped
-                and audio.matches(
-                    str(self.conversation_state.selected_id or ""),
-                    str(message.id),
-                    self.size_cache._cache_key_for(message),
-                )
-            ):
-                extra_hint = "Left/Right seek | "
-            player = self.resources._inline_player
-            if (
-                player is not None
-                and not player.stopped
-                and player.seekable
-                and player.matches(
-                    str(self.conversation_state.selected_id or ""),
-                    str(message.id),
-                    self.size_cache._cache_key_for(message),
-                )
-            ):
-                extra_hint = "Left/Right seek | "
-            # The media hint also lives on the second line: the first line
-            # keeps a constant width so the shortcuts bar never wraps into
-            # an extra row and squeezes the conversation view when playback
-            # starts, pauses or stops.
-            second_line = ""
-            if media_hint:
-                second_line = media_hint.removeprefix(" | ") + " | "
-            if message.reply_to is not None and message.reply_to.id:
-                second_line += "g original | "
-            value = (
-                f"Up/Down select | {new_hint}c copy | r reply | e react"
-                " | u unsend (own only) | Enter/Esc composer\n"
-                f"{second_line}{extra_hint}Ctrl+r refresh | Ctrl+q quit"
-            )
+            return self._selection_label(message, new_hint)
         elif (
             isinstance(focused, ConversationView) or focused is None
         ) and self.conversation_state.selected_id is not None:
@@ -214,7 +140,91 @@ class StatusController:
                 f"Enter open | / search | Ctrl+r refresh | Ctrl+q quit\n"
                 f"{actions} (open a chat first)"
             )
-        self.inbox._update_static_text(self.ui.query_one("#shortcuts", Static), Text(value))
+        return value
+
+    def _selection_label(self, message: Message, new_hint: str) -> str:
+        media_hint = ""
+        if (
+            not message.attachment_id
+            and not message.unsent
+            and view_once_flow.photo_open_mode(message) == view_once_flow.MODE_AVAILABLE
+        ):
+            media_hint = " | o open once"
+        if message.attachment_id and not message.unsent:
+            kind = message.attachment_kind or "file"
+            player = self.resources._inline_player
+            if player is not None and player.matches(
+                str(self.conversation_state.selected_id or ""),
+                str(message.id),
+                self.size_cache._cache_key_for(message),
+            ):
+                action = "resume" if player.paused else "pause"
+                media_hint = f" | o {action} | Esc stop | f full screen"
+            elif kind == "image":
+                media_hint = " | o open"
+            elif kind == "video":
+                media_hint = " | o play inline | f full screen"
+            else:
+                audio = self.resources._audio_player
+                if (
+                    audio is not None
+                    and not audio.stopped
+                    and audio.matches(
+                        str(self.conversation_state.selected_id or ""),
+                        str(message.id),
+                        self.size_cache._cache_key_for(message),
+                    )
+                ):
+                    action = "resume" if audio.paused else "pause"
+                    media_hint = f" | o {action} | Esc stop"
+                elif kind == "audio":
+                    media_hint = " | o play"
+        # Extra navigation hints go on the second line so the first
+        # line keeps its old width and never wraps into an extra row
+        # (a taller shortcuts bar would squeeze the conversation view).
+        extra_hint = ""
+        entries = compute_widget_keys(self.conversation_state.current_messages)
+        units = compute_media_groups(entries)
+        selected = self.selection._selected_entry(entries, units)
+        if selected is not None and len(units[selected[0]]) > 1:
+            extra_hint = "Left/Right photos | "
+        audio = self.resources._audio_player
+        if (
+            audio is not None
+            and not audio.stopped
+            and audio.matches(
+                str(self.conversation_state.selected_id or ""),
+                str(message.id),
+                self.size_cache._cache_key_for(message),
+            )
+        ):
+            extra_hint = "Left/Right seek | "
+        player = self.resources._inline_player
+        if (
+            player is not None
+            and not player.stopped
+            and player.seekable
+            and player.matches(
+                str(self.conversation_state.selected_id or ""),
+                str(message.id),
+                self.size_cache._cache_key_for(message),
+            )
+        ):
+            extra_hint = "Left/Right seek | "
+        # The media hint also lives on the second line: the first line
+        # keeps a constant width so the shortcuts bar never wraps into
+        # an extra row and squeezes the conversation view when playback
+        # starts, pauses or stops.
+        second_line = ""
+        if media_hint:
+            second_line = media_hint.removeprefix(" | ") + " | "
+        if message.reply_to is not None and message.reply_to.id:
+            second_line += "g original | "
+        return (
+            f"Up/Down select | {new_hint}c copy | r reply | e react"
+            " | u unsend (own only) | Enter/Esc composer\n"
+            f"{second_line}{extra_hint}Ctrl+r refresh | Ctrl+q quit"
+        )
 
     def _set_status(
         self,

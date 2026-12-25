@@ -159,7 +159,7 @@ async def _open_media(app: MessengerApp, pilot, attachment_id: str, thread: str 
     await pilot.pause(0.1)
     await app._open_conversation(thread)
     key = media_cache_key(thread, attachment_id)
-    await _until(pilot, lambda: key in app._media_ready and key in app._media_poster_images)
+    await _until(pilot, lambda: key in app._media_state.media_ready and key in app._media_state.media_poster_images)
     await pilot.pause(0.15)
 
 
@@ -172,15 +172,15 @@ async def _open_media_at_top(app: MessengerApp, pilot, attachment_id: str) -> No
     view.release_anchor()
     view.scroll_to(y=0, animate=False)
     key = media_cache_key("t1", attachment_id)
-    await _until(pilot, lambda: key in app._media_ready and key in app._media_poster_images)
+    await _until(pilot, lambda: key in app._media_state.media_ready and key in app._media_state.media_poster_images)
     await pilot.pause(0.15)
 
 
 def _select(app: MessengerApp, pilot, message_id: str, thread: str = "t1") -> None:
-    app._message_cursor_thread_id = thread
-    app._message_cursor_id = message_id
+    app._selection_state.message_cursor_thread_id = thread
+    app._selection_state.message_cursor_id = message_id
     app.query_one("#conversation", ConversationView).focus()
-    app._refresh_message_render(force=True)
+    app._controllers.messages._refresh_message_render(force=True)
 
 
 def _children(player) -> list:
@@ -227,7 +227,7 @@ async def test_real_video_inline_frames_pause_resume_layout_and_escape(media_fil
         message = app._current_messages[0]
         _select(app, pilot, "v")
         await pilot.pause(0.2)
-        widget = app._message_widget_for(message)
+        widget = app._controllers.messages._message_widget_for(message)
         poster_region = widget._image_widget.region
         message_region = widget.region
         scroll = app.query_one("#conversation").scroll_offset
@@ -284,11 +284,11 @@ async def test_real_video_inline_frames_pause_resume_layout_and_escape(media_fil
         children = _children(player)
         await pilot.press("escape")
         await _until(pilot, lambda: app._inline_player is None)
-        assert app._message_cursor_id == "v"
+        assert app._selection_state.message_cursor_id == "v"
         assert widget._image_widget is not None
         _assert_reaped(player, children)
         await pilot.press("escape")
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
 
 async def test_refresh_reaction_new_message_and_send_keep_same_player(media_files):
@@ -304,7 +304,7 @@ async def test_refresh_reaction_new_message_and_send_keep_same_player(media_file
         await _until(pilot, lambda: player.widget.frames_displayed >= 2)
         widget = player.message_widget
         position = player.position()
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         backend.message_data["t1"].append(Message("Ann", "new message", id="new"))
         await backend.react("t1", "v", "❤")
         await app._load_messages("t1", preserve_scroll=True)
@@ -314,7 +314,7 @@ async def test_refresh_reaction_new_message_and_send_keep_same_player(media_file
         assert player.position() >= position
         composer = app.query_one("#composer", Input)
         composer.value = "hello during video"
-        await app._send_current()
+        await app._controllers.send._send_current()
         await pilot.pause(0.2)
         assert backend.sent == ["hello during video"]
         assert app._inline_player is player
@@ -330,14 +330,14 @@ async def test_natural_end_and_chat_switch_reap_children(media_files):
     async with app.run_test(size=(100, 32)) as pilot:
         await _open_media(app, pilot, "a")
         _select(app, pilot, "v")
-        message_widget = app._message_widget_for(app._current_messages[0])
+        message_widget = app._controllers.messages._message_widget_for(app._current_messages[0])
         await pilot.press("o")
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
         await _until(pilot, lambda: player.reader is not None and player.reader.process is not None)
         children = _children(player)
         await _until(pilot, lambda: app._inline_player is None, timeout=5)
-        assert app._message_cursor_id == "v"
+        assert app._selection_state.message_cursor_id == "v"
         assert message_widget._inline_widget is None
         assert message_widget._image_widget is not None
         _assert_reaped(player, children)
@@ -364,7 +364,7 @@ async def test_audio_natural_end_restores_poster_and_reaps_children(media_files)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open_media(app, pilot, "a")
         _select(app, pilot, "v")
-        message_widget = app._message_widget_for(app._current_messages[0])
+        message_widget = app._controllers.messages._message_widget_for(app._current_messages[0])
         await app._play_video("t1", "v", path, False, start_position=11.0)
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
@@ -396,7 +396,7 @@ async def test_unsend_and_quit_reap_children(media_files):
         player = app._inline_player
         children = _children(player)
         await backend.unsend("t1", "v")
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         assert app._inline_player is None
         _assert_reaped(player, children)
 
@@ -424,7 +424,7 @@ async def test_gif_loops_silently_and_starting_another_stops_first(media_files):
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open_media(app, pilot, "gif")
-        await _until(pilot, lambda: media_cache_key("t1", "a") in app._media_ready)
+        await _until(pilot, lambda: media_cache_key("t1", "a") in app._media_state.media_ready)
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
         view.scroll_to(y=0, animate=False)
@@ -449,11 +449,11 @@ async def test_gif_loops_silently_and_starting_another_stops_first(media_files):
         assert gif_player.widget.frames_displayed > displayed
         assert 0 <= gif_player.position() < gif_player.duration
         gif_children = _children(gif_player)
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         assert app._inline_player is gif_player
         assert gif_player.message_widget._inline_widget is gif_player.widget
         _select(app, pilot, "v")
-        app._scroll_to_message("v")  # Off-screen players are stopped.
+        app._controllers.scroll._scroll_to_message("v")  # Off-screen players are stopped.
         await pilot.pause(0.1)
         await pilot.press("o")
         await _until(
@@ -488,10 +488,10 @@ async def test_disk_cached_gif_waits_for_detection_before_inline_loop(media_file
         key = media_cache_key("t1", "gif")
         await _until(
             pilot,
-            lambda: detection_started.is_set() and key in app._media_revalidating,
+            lambda: detection_started.is_set() and key in app._media_state.media_revalidating,
         )
         _select(app, pilot, "g")
-        opening = asyncio.create_task(app._open_selected_media())
+        opening = asyncio.create_task(app._controllers.viewer._open_selected_media())
         try:
             await pilot.pause(0.2)
             waited_for_detection = not opening.done() and app._inline_player is None
@@ -545,7 +545,7 @@ async def test_rotated_and_no_audio_clips(media_files):
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open_media(app, pilot, "r")
-        poster = app._media_poster_images[media_cache_key("t1", "r")]
+        poster = app._media_state.media_poster_images[media_cache_key("t1", "r")]
         assert poster.height > poster.width
         _select(app, pilot, "r")
         await pilot.press("o")
@@ -728,10 +728,10 @@ async def test_modal_pause_resume_and_scrolled_out_stop(media_files):
             "t1",
             closed,
         )
-        await _until(pilot, lambda: app._modal_depth == 1)
+        await _until(pilot, lambda: app._lifecycle.modal_depth == 1)
         assert player.paused
         await pilot.press("escape")
-        await _until(pilot, lambda: app._modal_depth == 0)
+        await _until(pilot, lambda: app._lifecycle.modal_depth == 0)
         assert not player.paused
 
         message_widget = player.message_widget
@@ -903,7 +903,7 @@ async def test_measurement_at_forced_wide_slot_uses_displayed_ratio(media_files,
         monkeypatch.setattr(app._driver, "write", capture)
         await _open_media(app, pilot, "a")
         message = app._current_messages[0]
-        widget = app._message_widget_for(message)
+        widget = app._controllers.messages._message_widget_for(message)
         widget._image_widget.styles.width = 60
         widget._image_widget.styles.height = 16
         widget._image_widget.refresh(layout=True)

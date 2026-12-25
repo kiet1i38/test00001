@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from textual.widgets import Input
 
 from m_tui import meta_ai
 from m_tui.runtime import RuntimeResources
-from m_tui.services.send import deliver, send_staged, send_text
-from m_tui.state.composer import ComposerState
+from m_tui.services.send import Delivery, deliver, send_staged, send_text
+from m_tui.state.composer import ComposerState, Submission
 from m_tui.state.conversation import ConversationState
 from m_tui.state.lifecycle import LifecycleState
 from m_tui.ui.ports import TextualPorts
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class SendController:
     attachments: AttachmentsController
     composer: ComposerController
@@ -58,7 +60,6 @@ class SendController:
             )
             return
         thread_id = self.conversation_state.selected_id
-        open_token = self.conversation_state.open_token
         composer = self.ui.query_one("#composer", Input)
         if thread_id is None:
             self.status._set_status(
@@ -81,14 +82,9 @@ class SendController:
             )
             return
 
-        reply_target = self.composer_state.reply_target
-        if reply_target is not None and reply_target[0] != thread_id:
-            self.composer._clear_reply_target()
-            reply_target = None
-        self.composer._save_draft()
-        self.composer_state.send_generation += 1
-        send_generation = self.composer_state.send_generation
-        self.composer_state.sending = True
+        sent = self._begin(thread_id, staged=False)
+        reply_target = sent.reply
+        send_generation = sent.generation
         composer.disabled = True
         self.status._set_status(
             "Sending reply... composer locked to prevent duplicate sends."
@@ -99,29 +95,11 @@ class SendController:
             force=True,
         )
         try:
-            result = await deliver(
-                self.session,
-                lambda: (
-                    not self.lifecycle.shutting_down
-                    and self.conversation_state.selected_id == thread_id
-                    and self.conversation_state.open_token == open_token
-                    and send_generation == self.composer_state.send_generation
-                ),
-                lambda backend: send_text(
-                    backend, thread_id, text, reply_target[1] if reply_target else None
-                ),
-            )
-            if result.cancelled or self.conversation_state.open_token != open_token:
+            result = await self._deliver_text(sent)
+            if result.cancelled or not self._current(sent):
                 return
             error = result.error
-
-            if self.lifecycle.shutting_down:
-                return
             if error is not None:
-                if self.composer_state.drafts.get(thread_id) in (None, "", text):
-                    self.composer_state.drafts[thread_id] = text
-                if self.conversation_state.selected_id == thread_id and not composer.value:
-                    self.composer._set_composer_value(text)
                 if result.unconfirmed:
                     action = "Reply" if reply_target is not None else "Message"
                     self.status._set_status(
@@ -141,19 +119,9 @@ class SendController:
                     )
                 return
 
-            if reply_target is not None and self.composer_state.reply_target == reply_target:
-                self.composer._clear_reply_target()
-            if self.composer_state.drafts.get(thread_id) == text:
-                self.composer_state.drafts.pop(thread_id, None)
-            if self.conversation_state.selected_id == thread_id and composer.value == text:
-                self.composer._set_composer_value("")
-                self.composer_state.drafts.pop(thread_id, None)
-            await self.refresh._refresh_conversations()
-            if (
-                self.conversation_state.selected_id == thread_id
-                and not self.lifecycle.shutting_down
-            ):
-                await self.conversation._load_messages(thread_id)
+            await self._reload(sent)
+            if not self._current(sent):
+                return
             self.status._set_status(
                 "Reply sent." if reply_target is not None else "Message sent.",
                 tone="ok",
@@ -171,10 +139,62 @@ class SendController:
                     if not self.lifecycle.modal_depth and (
                         self.lifecycle.focus_composer_when_idle
                         and self.conversation_state.selected_id is not None
-                        or self.conversation_state.selected_id == thread_id
+                        or self._current(sent)
                     ):
                         composer.focus()
                     self.lifecycle.focus_composer_when_idle = False
+
+    def _begin(self, thread_id: str, *, staged: bool) -> Submission:
+        target = self.composer_state.reply_target
+        if target and target[0] != thread_id:
+            self.composer._clear_reply_target()
+        self.composer._save_draft()
+        return self.composer_state.begin_send(
+            thread_id, self.conversation_state.open_token, staged=staged
+        )
+
+    def _current(self, sent: Submission) -> bool:
+        return (
+            not self.lifecycle.shutting_down
+            and self.conversation_state.selected_id == sent.thread_id
+            and self.conversation_state.open_token == sent.open_token
+            and self.composer_state.send_generation == sent.generation
+            and (sent.transfer is None or self.composer_state.transfer_generation == sent.transfer)
+        )
+
+    async def _deliver_text(self, sent: Submission) -> Delivery:
+        result = await deliver(
+            self.session,
+            lambda: self._current(sent),
+            lambda backend: send_text(
+                backend, sent.thread_id, sent.text, sent.reply[1] if sent.reply else None
+            ),
+        )
+        # Persistence follows the edit, even if navigation replaced the view.
+        if not result.cancelled and result.error is None and self.composer_state.acknowledge(sent):
+            if (
+                self.lifecycle.ui_ready
+                and not self.lifecycle.shutting_down
+                and self.conversation_state.selected_id == sent.thread_id
+                and self.composer_state.reply_target == sent.reply
+                and self.ui.query_one("#composer", Input).value == sent.text
+            ):
+                self.composer._set_composer_value("")
+                if sent.reply:
+                    self.composer._clear_reply_target()
+        return result
+
+    async def _reload(self, sent: Submission) -> None:
+        await self.refresh._refresh_conversations()
+        if self._current(sent):
+            await self.conversation._load_messages(sent.thread_id)
+
+    async def _reload_staged(self, sent: Submission) -> None:
+        # A refresh failure must not hide a partially completed transfer.
+        try:
+            await self._reload(sent)
+        except Exception:
+            pass
 
     async def _send_staged_and_text(self, thread_id: str) -> None:
         if any(item.view_once for item in self.resources._staging.items(thread_id)):
@@ -188,231 +208,166 @@ class SendController:
                     force=True,
                 )
                 return
-        open_token = self.conversation_state.open_token
-        composer = self.ui.query_one("#composer", Input)
-        text = composer.value
-        has_text = bool(text.strip())
-        reply_target = self.composer_state.reply_target
-        if reply_target is not None and reply_target[0] != thread_id:
-            self.composer._clear_reply_target()
-            reply_target = None
-        self.composer._save_draft()
-        self.composer_state.send_generation += 1
-        send_gen = self.composer_state.send_generation
-        self.composer_state.transfer_generation += 1
-        transfer_gen = self.composer_state.transfer_generation
-        self.composer_state.sending = True
-        self.composer_state.transferring = True
+        sent = self._begin(thread_id, staged=True)
         self.conversation._set_chat_chrome()
-        sent_attachments = 0
-        sent_view_once = 0
         try:
-            while self.resources._staging.has_items(thread_id):
-                if (
-                    self.lifecycle.shutting_down
-                    or self.conversation_state.selected_id != thread_id
-                    or self.conversation_state.open_token != open_token
-                ):
-                    return
-                item = self.resources._staging.items(thread_id)[0]
-                if item.view_once:
-                    kind = "video" if item.view_once_kind == "video" else "photo"
-                    self.status._set_status(
-                        f"Sending view-once {kind}... composer locked to prevent duplicate sends.",
-                        tone="busy",
-                        priority=1,
-                        force=True,
-                    )
-                else:
-                    self.status._set_status(
-                        f"Sending {item.display_name}... composer locked to prevent duplicate sends.",
-                        tone="busy",
-                        priority=1,
-                        force=True,
-                    )
-                result = await deliver(
-                    self.session,
-                    lambda: (
-                        not self.lifecycle.shutting_down
-                        and self.conversation_state.selected_id == thread_id
-                        and self.conversation_state.open_token == open_token
-                        and send_gen == self.composer_state.send_generation
-                        and transfer_gen == self.composer_state.transfer_generation
-                    ),
-                    lambda backend: send_staged(backend, thread_id, item),
-                )
-                if result.cancelled:
-                    return
-                exc = result.error
-                if exc is None or result.unconfirmed:
-                    self.resources._staging.remove_item(thread_id, item.item_id)
-                if open_token != self.conversation_state.open_token:
-                    return
-                if exc is not None:
-                    if self.lifecycle.shutting_down:
-                        return
-                    unconfirmed = result.unconfirmed
-                    if unconfirmed:
-                        if self.conversation_state.selected_id == thread_id:
-                            self.attachments._sync_staging_strip(preserve_pin=False)
-                        status_msg = (
-                            f"Delivery of {item.display_name} is unconfirmed: "
-                            f"{self.status._exception_text(exc)}. Removed from staging to avoid "
-                            f"duplicate send; check the conversation before retrying. "
-                            f"Remaining items and draft kept."
-                        )
-                    else:
-                        status_msg = (
-                            f"Send failed for {item.display_name}: "
-                            f"{self.status._exception_text(exc)}. Remaining items and draft kept; "
-                            f"no automatic retry was attempted."
-                        )
-                    if sent_attachments > 0:
-                        try:
-                            await self.refresh._refresh_conversations()
-                            if (
-                                self.conversation_state.selected_id == thread_id
-                                and not self.lifecycle.shutting_down
-                            ):
-                                await self.conversation._load_messages(thread_id)
-                        except Exception:
-                            pass
-                    self.status._set_status(status_msg, tone="error", priority=2, force=True)
-                    return
-                sent_attachments += 1
-                if item.view_once:
-                    sent_view_once += 1
-                if self.conversation_state.selected_id == thread_id:
-                    self.attachments._sync_staging_strip(preserve_pin=False)
-            if has_text:
-                if (
-                    self.lifecycle.shutting_down
-                    or self.conversation_state.selected_id != thread_id
-                    or self.conversation_state.open_token != open_token
-                ):
-                    return
+            counts = await self._send_items(sent)
+            if counts is None or not self._current(sent):
+                return
+            if sent.text.strip():
                 self.status._set_status(
-                    "Sending reply..." if reply_target is not None else "Sending message...",
+                    "Sending reply..." if sent.reply else "Sending message...",
                     tone="busy",
                     priority=1,
                     force=True,
                 )
-                result = await deliver(
-                    self.session,
-                    lambda: (
-                        not self.lifecycle.shutting_down
-                        and self.conversation_state.selected_id == thread_id
-                        and self.conversation_state.open_token == open_token
-                        and send_gen == self.composer_state.send_generation
-                        and transfer_gen == self.composer_state.transfer_generation
-                    ),
-                    lambda backend: send_text(
-                        backend, thread_id, text, reply_target[1] if reply_target else None
-                    ),
-                )
-                if result.cancelled or open_token != self.conversation_state.open_token:
+                result = await self._deliver_text(sent)
+                if result.cancelled or not self._current(sent):
                     return
-                exc = result.error
-                if exc is not None:
-                    if self.lifecycle.shutting_down:
-                        return
-                    if self.composer_state.drafts.get(thread_id) in (None, "", text):
-                        self.composer_state.drafts[thread_id] = text
-                    if self.conversation_state.selected_id == thread_id and not composer.value:
-                        self.composer._set_composer_value(text)
-                    try:
-                        await self.refresh._refresh_conversations()
-                        if (
-                            self.conversation_state.selected_id == thread_id
-                            and not self.lifecycle.shutting_down
-                        ):
-                            await self.conversation._load_messages(thread_id)
-                    except Exception:
-                        pass
-                    action = "Reply" if reply_target is not None else "Message"
-                    if result.unconfirmed:
-                        self.status._set_status(
-                            f"{action} delivery is unconfirmed: {self.status._exception_text(exc)}. "
-                            f"Check the conversation before retrying; draft kept.",
-                            tone="error",
-                            priority=2,
-                            force=True,
-                        )
-                    else:
-                        self.status._set_status(
-                            f"{action} failed: {self.status._exception_text(exc)}. "
-                            f"Draft kept; press Enter to retry.",
-                            tone="error",
-                            priority=2,
-                            force=True,
-                        )
+                if result.error is not None:
+                    await self._reload_staged(sent)
+                    if self._current(sent):
+                        self._text_failure(sent, result)
                     return
-                if reply_target is not None and self.composer_state.reply_target == reply_target:
-                    self.composer._clear_reply_target()
-                if self.composer_state.drafts.get(thread_id) == text:
-                    self.composer_state.drafts.pop(thread_id, None)
-                if self.conversation_state.selected_id == thread_id and composer.value == text:
-                    self.composer._set_composer_value("")
-                    self.composer_state.drafts.pop(thread_id, None)
-            if (
-                not self.lifecycle.shutting_down
-                and self.conversation_state.selected_id == thread_id
-            ):
-                try:
-                    await self.refresh._refresh_conversations()
-                    await self.conversation._load_messages(thread_id)
-                except Exception:
-                    pass
-                if has_text and meta_ai.has_question(text):
-                    self.refresh._schedule_meta_ai_follow_up(thread_id)
-            if has_text and reply_target is not None:
-                ok_msg = "Attachments and reply sent."
-            elif has_text:
-                ok_msg = "Attachments and message sent."
-            elif reply_target is not None:
-                # Attachments never carry the reply; say so, because the
-                # armed target stays visible for the text that follows.
-                if sent_attachments == 1:
-                    ok_msg = "Attachment sent; the reply still waits for text."
-                else:
-                    ok_msg = f"{sent_attachments} attachments sent; the reply still waits for text."
-            elif sent_attachments == 1:
-                ok_msg = "Attachment sent."
-            else:
-                ok_msg = f"{sent_attachments} attachments sent."
-            if sent_view_once:
-                if sent_view_once == sent_attachments and not has_text:
-                    ok_msg = (
-                        "View-once attachment sent."
-                        if sent_attachments == 1
-                        else f"{sent_attachments} view-once attachments sent."
-                    )
-                else:
-                    ok_msg = ok_msg.removesuffix(".") + f" ({sent_view_once} view-once)."
-            self.status._set_status(ok_msg, tone="ok", priority=2, force=True)
+            await self._reload_staged(sent)
+            if not self._current(sent):
+                return
+            if sent.text.strip() and meta_ai.has_question(sent.text):
+                self.refresh._schedule_meta_ai_follow_up(thread_id)
+            self.status._set_status(self._summary(sent, *counts), tone="ok", priority=2, force=True)
         finally:
-            if send_gen == self.composer_state.send_generation:
-                self.composer_state.sending = False
-            if transfer_gen == self.composer_state.transfer_generation:
-                self.composer_state.transferring = False
-            if (
-                self.lifecycle.ui_ready
-                and not self.lifecycle.shutting_down
-                and send_gen == self.composer_state.send_generation
-                and transfer_gen == self.composer_state.transfer_generation
-            ):
-                self.conversation._set_chat_chrome()
-                if self.conversation_state.selected_id == thread_id:
-                    self.attachments._sync_staging_strip(preserve_pin=False)
-                if not self.lifecycle.modal_depth and (
-                    (
-                        self.lifecycle.focus_composer_when_idle
-                        and self.conversation_state.selected_id is not None
+            self._finish_staged(sent)
+
+    def _text_failure(self, sent: Submission, result: Delivery) -> None:
+        assert result.error is not None
+        action = "Reply" if sent.reply else "Message"
+        detail = self.status._exception_text(result.error)
+        message = (
+            f"{action} delivery is unconfirmed: {detail}. Check the conversation before retrying; draft kept."
+            if result.unconfirmed
+            else f"{action} failed: {detail}. Draft kept; press Enter to retry."
+        )
+        self.status._set_status(message, tone="error", priority=2, force=True)
+
+    async def _send_items(self, sent: Submission) -> tuple[int, int] | None:
+        thread_id = sent.thread_id
+        sent_attachments = sent_view_once = 0
+        while self.resources._staging.has_items(thread_id):
+            if not self._current(sent):
+                return None
+            item = self.resources._staging.items(thread_id)[0]
+            if item.view_once:
+                kind = "video" if item.view_once_kind == "video" else "photo"
+                self.status._set_status(
+                    f"Sending view-once {kind}... composer locked to prevent duplicate sends.",
+                    tone="busy",
+                    priority=1,
+                    force=True,
+                )
+            else:
+                self.status._set_status(
+                    f"Sending {item.display_name}... composer locked to prevent duplicate sends.",
+                    tone="busy",
+                    priority=1,
+                    force=True,
+                )
+            result = await deliver(
+                self.session,
+                lambda: self._current(sent),
+                lambda backend: send_staged(backend, thread_id, item),
+            )
+            if result.cancelled:
+                return
+            exc = result.error
+            if exc is None or result.unconfirmed:
+                self.resources._staging.remove_item(thread_id, item.item_id)
+            if not self._current(sent):
+                return
+            if exc is not None:
+                if self.lifecycle.shutting_down:
+                    return
+                unconfirmed = result.unconfirmed
+                if unconfirmed:
+                    if self.conversation_state.selected_id == thread_id:
+                        self.attachments._sync_staging_strip(preserve_pin=False)
+                    status_msg = (
+                        f"Delivery of {item.display_name} is unconfirmed: "
+                        f"{self.status._exception_text(exc)}. Removed from staging to avoid "
+                        f"duplicate send; check the conversation before retrying. "
+                        f"Remaining items and draft kept."
                     )
-                    or self.conversation_state.selected_id == thread_id
-                ):
-                    composer.focus()
-                self.lifecycle.focus_composer_when_idle = False
+                else:
+                    status_msg = (
+                        f"Send failed for {item.display_name}: "
+                        f"{self.status._exception_text(exc)}. Remaining items and draft kept; "
+                        f"no automatic retry was attempted."
+                    )
+                if sent_attachments > 0:
+                    await self._reload_staged(sent)
+                    if not self._current(sent):
+                        return
+                self.status._set_status(status_msg, tone="error", priority=2, force=True)
+                return
+            sent_attachments += 1
+            if item.view_once:
+                sent_view_once += 1
+            if self.conversation_state.selected_id == thread_id:
+                self.attachments._sync_staging_strip(preserve_pin=False)
+        return sent_attachments, sent_view_once
+
+    @staticmethod
+    def _summary(sent: Submission, sent_attachments: int, sent_view_once: int) -> str:
+        has_text, reply_target = bool(sent.text.strip()), sent.reply
+        if has_text and reply_target is not None:
+            ok_msg = "Attachments and reply sent."
+        elif has_text:
+            ok_msg = "Attachments and message sent."
+        elif reply_target is not None:
+            # Attachments never carry the reply; say so, because the
+            # armed target stays visible for the text that follows.
+            if sent_attachments == 1:
+                ok_msg = "Attachment sent; the reply still waits for text."
+            else:
+                ok_msg = f"{sent_attachments} attachments sent; the reply still waits for text."
+        elif sent_attachments == 1:
+            ok_msg = "Attachment sent."
+        else:
+            ok_msg = f"{sent_attachments} attachments sent."
+        if sent_view_once:
+            if sent_view_once == sent_attachments and not has_text:
+                ok_msg = (
+                    "View-once attachment sent."
+                    if sent_attachments == 1
+                    else f"{sent_attachments} view-once attachments sent."
+                )
+            else:
+                ok_msg = ok_msg.removesuffix(".") + f" ({sent_view_once} view-once)."
+        return ok_msg
+
+    def _finish_staged(self, sent: Submission) -> None:
+        send_gen, transfer_gen = sent.generation, sent.transfer
+        if send_gen == self.composer_state.send_generation:
+            self.composer_state.sending = False
+        if transfer_gen == self.composer_state.transfer_generation:
+            self.composer_state.transferring = False
+        if (
+            self.lifecycle.ui_ready
+            and not self.lifecycle.shutting_down
+            and send_gen == self.composer_state.send_generation
+            and transfer_gen == self.composer_state.transfer_generation
+        ):
+            self.conversation._set_chat_chrome()
+            if self._current(sent):
+                self.attachments._sync_staging_strip(preserve_pin=False)
+            if not self.lifecycle.modal_depth and (
+                (
+                    self.lifecycle.focus_composer_when_idle
+                    and self.conversation_state.selected_id is not None
+                )
+                or self._current(sent)
+            ):
+                self.ui.query_one("#composer", Input).focus()
+            self.lifecycle.focus_composer_when_idle = False
 
     async def _send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
         if (
@@ -435,27 +390,24 @@ class SendController:
             priority=1,
             force=True,
         )
+
+        def current() -> bool:
+            return (
+                not self.lifecycle.shutting_down
+                and self.conversation_state.selected_id == thread_id
+                and self.conversation_state.open_token == open_token
+                and generation == self.composer_state.transfer_generation
+            )
+
         try:
             result = await deliver(
                 self.session,
-                lambda: (
-                    not self.lifecycle.shutting_down
-                    and self.conversation_state.selected_id == thread_id
-                    and self.conversation_state.open_token == open_token
-                    and generation == self.composer_state.transfer_generation
-                ),
+                current,
                 lambda backend: backend.send_attachment(thread_id, path, image=image),
             )
-            if result.cancelled or self.conversation_state.open_token != open_token:
+            if result.cancelled or not current():
                 return
             error = result.error
-
-            if (
-                self.lifecycle.shutting_down
-                or generation != self.composer_state.transfer_generation
-                or self.conversation_state.selected_id != thread_id
-            ):
-                return
             if error is not None:
                 self.status._set_status(
                     f"{label} send failed: {self.status._exception_text(error)}. Draft kept.",
@@ -466,11 +418,11 @@ class SendController:
                 return
 
             await self.refresh._refresh_conversations()
-            if (
-                self.conversation_state.selected_id == thread_id
-                and not self.lifecycle.shutting_down
-            ):
-                await self.conversation._load_messages(thread_id)
+            if not current():
+                return
+            await self.conversation._load_messages(thread_id)
+            if not current():
+                return
             self.status._set_status(
                 f"{label} sent; draft preserved.", tone="ok", priority=2, force=True
             )
@@ -479,4 +431,12 @@ class SendController:
                 self.composer_state.transferring = False
                 if self.lifecycle.ui_ready and not self.lifecycle.shutting_down:
                     self.conversation._set_chat_chrome()
-                    self.ui.call_after_refresh(self.navigation._restore_composer_focus, thread_id)
+                    if current():
+                        self.ui.call_after_refresh(
+                            self.navigation._restore_composer_focus, thread_id
+                        )
+                    elif self.lifecycle.focus_composer_when_idle:
+                        self.lifecycle.focus_composer_when_idle = False
+                        selected = self.conversation_state.selected_id
+                        if selected is not None:
+                            self.navigation._restore_composer_focus(selected)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class PlaybackController:
     conversation_state: ConversationState
     downloads: DownloadsState
@@ -56,8 +58,8 @@ class PlaybackController:
     media_layout: LayoutController
     media_state: MediaState
     memory: MemoryController
-    message_actions: MessageActionsController
-    messages: MessagesRenderer
+    message_actions: MessageActionsController = field(init=False)
+    messages: MessagesRenderer = field(init=False)
     native_player: NativePlayerController
     playback_state: PlaybackState
     presentation: PresentationController

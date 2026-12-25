@@ -102,7 +102,7 @@ async def _until(pilot, predicate, timeout: float = 12.0) -> None:
 async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await pilot.pause(0.1)
     await app._open_conversation(thread)
-    await _until(pilot, lambda: app._rendered_thread_id == thread)
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == thread)
 
 
 def _visible_media(app: MessengerApp) -> list[MessageWidget]:
@@ -110,7 +110,7 @@ def _visible_media(app: MessengerApp) -> list[MessageWidget]:
     viewport = view.scrollable_content_region
     return [
         widget
-        for widget in app._message_widgets.values()
+        for widget in app._resources._message_widgets.values()
         if widget.message.attachment_id
         and (widget.message.attachment_kind or "file") in {"image", "video"}
         and widget.region.overlaps(viewport)
@@ -120,7 +120,7 @@ def _visible_media(app: MessengerApp) -> list[MessageWidget]:
 def _mounted_count(app: MessengerApp) -> int:
     return sum(
         widget._image_widget is not None and widget._image_widget.is_mounted
-        for widget in app._message_widgets.values()
+        for widget in app._resources._message_widgets.values()
     )
 
 
@@ -139,10 +139,10 @@ async def _wait_visible(pilot, app: MessengerApp) -> None:
 async def _settle(pilot, app: MessengerApp) -> None:
     await _until(
         pilot,
-        lambda: not app._media_queue
-        and not app._media_loading
-        and not app._media_image_loading
-        and not app._media_revalidating,
+        lambda: not app._downloads.media_queue
+        and not app._downloads.media_loading
+        and not app._media_state.media_image_loading
+        and not app._media_state.media_revalidating,
     )
     await pilot.pause(0.35)
 
@@ -220,7 +220,7 @@ async def test_scroll_away_and_back_reuses_decodes_and_preserves_row(tmp_path, m
         await _scroll(pilot, app, 1.0)
         assert len(backend.downloads) == downloads_before_return
         assert decodes == decodes_before_return
-        assert app._message_widgets[target_key].region.y == target_y
+        assert app._resources._message_widgets[target_key].region.y == target_y
         assert view.scroll_y == view.max_scroll_y
 
 
@@ -235,7 +235,7 @@ async def test_fast_fling_does_not_download_unmounted_middle(tmp_path):
         downloaded = {int(attachment[1:]) for _, attachment in backend.downloads}
         assert downloaded
         mounted_indices = [
-            int(key[1][1:]) for key in app._message_window.keys if key[1]
+            int(key[1][1:]) for key in app._history_state.message_window.keys if key[1]
         ]
         lowest, highest = min(mounted_indices), max(mounted_indices)
         assert lowest > 0  # the oldest photos are outside the mounted window
@@ -287,14 +287,14 @@ async def test_wanted_items_may_exceed_byte_budget_without_loop(tmp_path, monkey
         await _open(app, pilot)
         await _wait_visible(pilot, app)
         await _settle(pilot, app)
-        assert app._media_active
-        assert all(key in app._media_images for key in app._media_active)
-        assert sum(app._media_decoded_bytes.values()) > 1000
+        assert app._viewport_state.media_active
+        assert all(key in app._media_state.media_images for key in app._viewport_state.media_active)
+        assert sum(app._media_state.media_decoded_bytes.values()) > 1000
         settled_decodes = decodes
         await pilot.pause(1.0)
         assert decodes == settled_decodes
-        assert not app._media_image_loading
-        assert not app._media_queue
+        assert not app._media_state.media_image_loading
+        assert not app._downloads.media_queue
 
 
 async def test_video_posters_are_culled_to_fixed_placeholders(tmp_path, monkeypatch):
@@ -322,11 +322,11 @@ async def test_video_posters_are_culled_to_fixed_placeholders(tmp_path, monkeypa
         await _open(app, pilot)
         await _wait_visible(pilot, app)
         await _settle(pilot, app)
-        assert app._media_poster_images
-        assert len(app._media_poster_images) < 40
+        assert app._media_state.media_poster_images
+        assert len(app._media_state.media_poster_images) < 40
         bottom_key = app._current_messages[-1].id
         bottom_widget = next(
-            widget for widget in app._message_widgets.values()
+            widget for widget in app._resources._message_widgets.values()
             if widget.message_id == bottom_key
         )
         await _scroll(pilot, app, 0.0)

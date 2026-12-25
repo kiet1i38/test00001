@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -49,13 +50,14 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ViewerController:
     conversation_state: ConversationState
     downloads: DownloadsState
     lifecycle: LifecycleState
     media_state: MediaState
     memory: MemoryController
-    message_actions: MessageActionsController
+    message_actions: MessageActionsController = field(init=False)
     messages: MessagesRenderer
     native_player: NativePlayerController
     playback: PlaybackController
@@ -182,84 +184,9 @@ class ViewerController:
             return
 
         if detected == "image" and kind == "image":
-            if self.playback_state.media_viewer_opening:
-                return
-            self.playback_state.media_viewer_opening = True
-            try:
-                self._begin_media_viewer(thread_id, message, cache_key, selected_widget)
-                # Load a larger, viewer-sized decode off-thread from the cache
-                # file — do NOT reuse the inline thumbnail.  The initial decode
-                # finishes before the modal opens, preserving today's error path.
-                self.status._set_status(
-                    "Loading full-size photo...", tone="busy", priority=1, force=True
-                )
-                image_cache: dict[str, PILImage.Image] = {}
-                try:
-                    image_cache[cache_key] = await self._load_viewer_photo(thread_id, cache_key)
-                except MediaError:
-                    # A chat switch during the decode may already have claimed
-                    # the viewer state for the new chat; never reset that.
-                    if (
-                        self.conversation_state.selected_id == thread_id
-                        and self.playback_state.media_viewer_key == cache_key
-                    ):
-                        self._reset_media_viewer_state()
-                        self.status._set_status(
-                            "Photo failed to load. Press o to retry.",
-                            tone="error",
-                            priority=2,
-                            force=True,
-                        )
-                    return
-                if self.lifecycle.shutting_down or self.conversation_state.selected_id != thread_id:
-                    return
-
-                position_text = ""
-                on_step = None
-                if selected is not None and unit is not None and len(unit) >= 2:
-                    photos: list[tuple[int, Message, str]] = []
-                    for i in unit:
-                        item = entries[i][0]
-                        if not item.attachment_id or item.unsent:
-                            continue
-                        item_kind = item.attachment_kind or "file"
-                        if item_kind != "image":
-                            continue
-                        item_key = media_cache_key(thread_id, str(item.attachment_id))
-                        if self.media_state.media_detected.get(item_key, item_kind) != "image":
-                            continue  # skip GIFs and videos
-                        photos.append((i, item, item_key))
-                    photo_pos = next(
-                        (p for p, (i, _m, _k) in enumerate(photos) if i == selected[1]),
-                        None,
-                    )
-                    if photo_pos is not None and len(photos) > 1:
-                        position_text = f"{photo_pos + 1}/{len(photos)}"
-                        on_step = self._make_viewer_step(
-                            thread_id, entries, photos, photo_pos, image_cache
-                        )
-
-                async def photo_loader(item_key: str) -> PILImage.Image:
-                    image = image_cache.pop(item_key, None)
-                    if image is not None:
-                        return image
-                    return await self._load_viewer_photo(thread_id, item_key)
-
-                await self.message_actions._push_modal(
-                    MediaViewer(
-                        kind="photo",
-                        item_key=cache_key,
-                        photo_loader=photo_loader,
-                        position_text=position_text,
-                        on_step=on_step,
-                        kitty=self.playback_state.kitty_graphics,
-                        sixel=self.playback_state.sixel_graphics,
-                    ),
-                    thread_id,
-                    lambda result: self._media_viewer_closed(thread_id, message_id, result),
-                )
-            finally:
-                self.playback_state.media_viewer_opening = False
+            await self._open_photo(
+                thread_id, message_id, message, cache_key, selected_widget, entries, selected, unit
+            )
         elif detected in {"gif", "video"} or kind == "video":
             if enlarge:
                 await self._open_enlarged_video(
@@ -271,6 +198,88 @@ class ViewerController:
                 )
         else:
             self.status._set_status("Press F5 to save this attachment.", priority=1, force=True)
+
+    async def _open_photo(
+        self, thread_id, message_id, message, cache_key, selected_widget, entries, selected, unit
+    ) -> None:
+        if self.playback_state.media_viewer_opening:
+            return
+        self.playback_state.media_viewer_opening = True
+        try:
+            self._begin_media_viewer(thread_id, message, cache_key, selected_widget)
+            # Load a larger, viewer-sized decode off-thread from the cache
+            # file — do NOT reuse the inline thumbnail.  The initial decode
+            # finishes before the modal opens, preserving today's error path.
+            self.status._set_status(
+                "Loading full-size photo...", tone="busy", priority=1, force=True
+            )
+            image_cache: dict[str, PILImage.Image] = {}
+            try:
+                image_cache[cache_key] = await self._load_viewer_photo(thread_id, cache_key)
+            except MediaError:
+                # A chat switch during the decode may already have claimed
+                # the viewer state for the new chat; never reset that.
+                if (
+                    self.conversation_state.selected_id == thread_id
+                    and self.playback_state.media_viewer_key == cache_key
+                ):
+                    self._reset_media_viewer_state()
+                    self.status._set_status(
+                        "Photo failed to load. Press o to retry.",
+                        tone="error",
+                        priority=2,
+                        force=True,
+                    )
+                return
+            if self.lifecycle.shutting_down or self.conversation_state.selected_id != thread_id:
+                return
+
+            position_text = ""
+            on_step = None
+            if selected is not None and unit is not None and len(unit) >= 2:
+                photos: list[tuple[int, Message, str]] = []
+                for i in unit:
+                    item = entries[i][0]
+                    if not item.attachment_id or item.unsent:
+                        continue
+                    item_kind = item.attachment_kind or "file"
+                    if item_kind != "image":
+                        continue
+                    item_key = media_cache_key(thread_id, str(item.attachment_id))
+                    if self.media_state.media_detected.get(item_key, item_kind) != "image":
+                        continue  # skip GIFs and videos
+                    photos.append((i, item, item_key))
+                photo_pos = next(
+                    (p for p, (i, _m, _k) in enumerate(photos) if i == selected[1]),
+                    None,
+                )
+                if photo_pos is not None and len(photos) > 1:
+                    position_text = f"{photo_pos + 1}/{len(photos)}"
+                    on_step = self._make_viewer_step(
+                        thread_id, entries, photos, photo_pos, image_cache
+                    )
+
+            async def photo_loader(item_key: str) -> PILImage.Image:
+                image = image_cache.pop(item_key, None)
+                if image is not None:
+                    return image
+                return await self._load_viewer_photo(thread_id, item_key)
+
+            await self.message_actions._push_modal(
+                MediaViewer(
+                    kind="photo",
+                    item_key=cache_key,
+                    photo_loader=photo_loader,
+                    position_text=position_text,
+                    on_step=on_step,
+                    kitty=self.playback_state.kitty_graphics,
+                    sixel=self.playback_state.sixel_graphics,
+                ),
+                thread_id,
+                lambda result: self._media_viewer_closed(thread_id, message_id, result),
+            )
+        finally:
+            self.playback_state.media_viewer_opening = False
 
     def _begin_media_viewer(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from PIL import Image as PILImage
@@ -31,11 +32,12 @@ if TYPE_CHECKING:
     from m_tui.media_runtime.reply_thumbnails import ReplyThumbnailsController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class TerminalImagesRenderer:
     lifecycle: LifecycleState
     media_state: MediaState
     playback_state: PlaybackState
-    reply_thumbnails: ReplyThumbnailsController
+    reply_thumbnails: ReplyThumbnailsController = field(init=False)
     resources: RuntimeResources
     thumbnails: ThumbnailsState
     ui: TextualPorts

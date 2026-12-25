@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from m_tui.media import (
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class QueueController:
     conversation_state: ConversationState
     decoder: DecoderController
@@ -42,8 +45,8 @@ class QueueController:
     downloads: DownloadsState
     lifecycle: LifecycleState
     media_state: MediaState
-    messages: MessagesRenderer
-    presentation: PresentationController
+    messages: MessagesRenderer = field(init=False)
+    presentation: PresentationController = field(init=False)
     resources: RuntimeResources
     session: SessionController
     size_cache: SizeCacheController
@@ -110,146 +113,7 @@ class QueueController:
                     return
                 self.downloads.media_worker_paused = False
                 thread_id, attachment_id, cache_key = self.downloads.media_queue.pop(0)
-                if self.lifecycle.shutting_down:
-                    break
-                if thread_id != self.conversation_state.selected_id:
-                    continue
-                if not self.viewport._media_key_wanted(cache_key):
-                    continue
-                if cache_key in self.media_state.media_ready:
-                    continue
-                message = next(
-                    (
-                        item
-                        for item in self.conversation_state.current_messages
-                        if str(item.attachment_id) == attachment_id and not item.unsent
-                    ),
-                    None,
-                )
-                if message is not None and media_cache_path(thread_id, attachment_id).exists():
-                    self.disk_cache._try_load_from_disk_cache(message, cache_key, "image")
-                    continue
-                self.downloads.media_loading.add(cache_key)
-                self.presentation._refresh_media_item(thread_id, cache_key)
-                error: Exception | None = None
-                try:
-                    async with self.session.lock:
-                        if (
-                            self.lifecycle.shutting_down
-                            or thread_id != self.conversation_state.selected_id
-                            or not self.viewport._media_key_wanted(cache_key)
-                        ):
-                            continue
-                        await self.session._ensure_started_locked()
-                        self.downloads.media_download_attempts[cache_key] = (
-                            self.downloads.media_download_attempts.get(cache_key, 0) + 1
-                        )
-                        target = media_cache_path(thread_id, attachment_id)
-                        tmp = target.with_suffix(".downloading")
-                        # Remove stale .downloading from a crash.
-                        tmp.unlink(missing_ok=True)
-                        await self.session.backend.download(thread_id, attachment_id, str(tmp))
-                    # Read bytes off the UI thread.
-                    data = await run_off_ui(lambda: tmp.read_bytes())
-                    await run_off_ui(lambda: tmp.unlink(missing_ok=True))
-                    # Check the message wasn't unsent during the download.
-                    # If it was, discard the result entirely.
-                    if thread_id == self.conversation_state.selected_id:
-                        msg_still_valid = any(
-                            m.attachment_id == attachment_id and not m.unsent
-                            for m in self.conversation_state.current_messages
-                        )
-                        if not msg_still_valid:
-                            # Message was unsent or removed during download.
-                            continue
-                    detected = await run_off_ui(self.ui.get_detect_media_kind(), data)
-                    stored = await run_off_ui(store_in_cache, thread_id, attachment_id, data)
-                    # Keep bytes in cache even if chat changed.
-                    self.media_state.media_detected[cache_key] = detected
-                    self.media_state.media_ready[cache_key] = stored
-                    self.downloads.media_errors.pop(cache_key, None)
-                    self.downloads.media_download_attempts.pop(cache_key, None)
-                    self.downloads.media_retry_pending.pop(cache_key, None)
-                    self.downloads.media_manual_retry.discard(cache_key)
-                    if (
-                        detected in {"gif", "video"}
-                        and thread_id == self.conversation_state.selected_id
-                        and self.viewport._media_key_wanted(cache_key)
-                        and self.ui.ffmpeg_available()
-                    ):
-                        try:
-                            duration = await run_off_ui(self.ui.get_probe_video_duration(), stored)
-                            self.media_state.media_duration[cache_key] = duration
-                            poster = poster_cache_path(thread_id, attachment_id)
-                            await run_off_ui(extract_poster_frame, stored, poster)
-                            self.media_state.media_poster[cache_key] = poster
-                        except Exception:
-                            # Poster/duration are nice-to-have; a failure
-                            # here must never mark the download as failed.
-                            pass
-                    elif (
-                        (
-                            detected == "audio"
-                            or (message is not None and (message.attachment_kind or "") == "audio")
-                        )
-                        and thread_id == self.conversation_state.selected_id
-                        and self.viewport._media_key_wanted(cache_key)
-                        and self.ui.ffmpeg_available()
-                    ):
-                        # Voice message: probe the duration only, never a poster.
-                        try:
-                            self.media_state.media_duration[cache_key] = await run_off_ui(
-                                self.ui.get_probe_video_duration(), stored
-                            )
-                        except Exception:
-                            pass
-                    # Load only current, wanted media; old-chat results stay
-                    # on disk without decoding or repainting the new chat.
-                    # Audio and document files are never image-decoded.
-                    message_kind = (message.attachment_kind or "") if message is not None else ""
-                    if detected in {"image", "gif", "video"} or message_kind in {
-                        "image",
-                        "video",
-                    }:
-                        self.decoder._load_media_image_off_thread(
-                            cache_key,
-                            thread_id=thread_id,
-                            attachment_id=attachment_id,
-                        )
-                except Exception as exc:
-                    error = exc
-                finally:
-                    self.downloads.media_loading.discard(cache_key)
-                if self.lifecycle.shutting_down:
-                    break
-                # Only touch UI if still on the same chat.
-                if thread_id != self.conversation_state.selected_id:
-                    continue
-                if error is not None and cache_key not in self.media_state.media_ready:
-                    reason = self.status._exception_text(error)
-                    self.downloads.media_errors[cache_key] = reason
-                    attempts = self.downloads.media_download_attempts.get(cache_key, 0)
-                    if (
-                        _is_unknown_attachment_error(error)
-                        and attempts < _MAX_MEDIA_DOWNLOAD_ATTEMPTS
-                    ):
-                        self.downloads.media_retry_pending[cache_key] = (
-                            thread_id,
-                            attachment_id,
-                        )
-                        self.downloads.media_failed.discard(cache_key)
-                    else:
-                        self.downloads.media_retry_pending.pop(cache_key, None)
-                        self.downloads.media_failed.add(cache_key)
-                    if cache_key in self.downloads.media_manual_retry:
-                        self.status._set_status(
-                            f"Media download failed: {reason}",
-                            tone="error",
-                            priority=2,
-                            force=True,
-                        )
-                        self.downloads.media_manual_retry.discard(cache_key)
-                self.presentation._refresh_media_item(thread_id, cache_key)
+                await self._process_download(thread_id, attachment_id, cache_key)
         finally:
             self.downloads.media_worker_running = False
             # Resume if entries remain and no modal is open.
@@ -265,6 +129,166 @@ class QueueController:
                     exclusive=False,
                     exit_on_error=False,
                 )
+
+    def _download_failed(
+        self, thread_id: str, attachment_id: str, cache_key: str, error: Exception
+    ) -> None:
+        reason = self.status._exception_text(error)
+        self.downloads.media_errors[cache_key] = reason
+        attempts = self.downloads.media_download_attempts.get(cache_key, 0)
+        if _is_unknown_attachment_error(error) and attempts < _MAX_MEDIA_DOWNLOAD_ATTEMPTS:
+            self.downloads.media_retry_pending[cache_key] = (
+                thread_id,
+                attachment_id,
+            )
+            self.downloads.media_failed.discard(cache_key)
+        else:
+            self.downloads.media_retry_pending.pop(cache_key, None)
+            self.downloads.media_failed.add(cache_key)
+        if cache_key in self.downloads.media_manual_retry:
+            self.status._set_status(
+                f"Media download failed: {reason}",
+                tone="error",
+                priority=2,
+                force=True,
+            )
+            self.downloads.media_manual_retry.discard(cache_key)
+
+    async def _download_bytes(self, thread_id: str, attachment_id: str, tmp: Path) -> bytes:
+        tmp.unlink(missing_ok=True)
+        try:
+            await self.session.backend.download(thread_id, attachment_id, str(tmp))
+            return await run_off_ui(tmp.read_bytes)
+        finally:
+            await run_off_ui(lambda: tmp.unlink(missing_ok=True))
+
+    async def _prepare_download(
+        self, thread_id, attachment_id, cache_key, detected, stored, message
+    ) -> None:
+        if (
+            detected in {"gif", "video"}
+            and thread_id == self.conversation_state.selected_id
+            and self.viewport._media_key_wanted(cache_key)
+            and self.ui.ffmpeg_available()
+        ):
+            try:
+                duration = await run_off_ui(self.ui.get_probe_video_duration(), stored)
+                self.media_state.media_duration[cache_key] = duration
+                poster = poster_cache_path(thread_id, attachment_id)
+                await run_off_ui(extract_poster_frame, stored, poster)
+                self.media_state.media_poster[cache_key] = poster
+            except Exception:
+                # Poster/duration are nice-to-have; a failure
+                # here must never mark the download as failed.
+                pass
+        elif (
+            (
+                detected == "audio"
+                or (message is not None and (message.attachment_kind or "") == "audio")
+            )
+            and thread_id == self.conversation_state.selected_id
+            and self.viewport._media_key_wanted(cache_key)
+            and self.ui.ffmpeg_available()
+        ):
+            # Voice message: probe the duration only, never a poster.
+            try:
+                self.media_state.media_duration[cache_key] = await run_off_ui(
+                    self.ui.get_probe_video_duration(), stored
+                )
+            except Exception:
+                pass
+        # Load only current, wanted media; old-chat results stay
+        # on disk without decoding or repainting the new chat.
+        # Audio and document files are never image-decoded.
+        message_kind = (message.attachment_kind or "") if message is not None else ""
+        if detected in {"image", "gif", "video"} or message_kind in {
+            "image",
+            "video",
+        }:
+            self.decoder._load_media_image_off_thread(
+                cache_key,
+                thread_id=thread_id,
+                attachment_id=attachment_id,
+            )
+
+    async def _process_download(self, thread_id: str, attachment_id: str, cache_key: str) -> None:
+        if self.lifecycle.shutting_down:
+            return
+        if thread_id != self.conversation_state.selected_id:
+            return
+        if not self.viewport._media_key_wanted(cache_key):
+            return
+        if cache_key in self.media_state.media_ready:
+            return
+        message = next(
+            (
+                item
+                for item in self.conversation_state.current_messages
+                if str(item.attachment_id) == attachment_id and not item.unsent
+            ),
+            None,
+        )
+        if message is not None and media_cache_path(thread_id, attachment_id).exists():
+            self.disk_cache._try_load_from_disk_cache(message, cache_key, "image")
+            return
+        self.downloads.media_loading.add(cache_key)
+        self.presentation._refresh_media_item(thread_id, cache_key)
+        error: Exception | None = None
+        try:
+            async with self.session.lock:
+                if (
+                    self.lifecycle.shutting_down
+                    or thread_id != self.conversation_state.selected_id
+                    or not self.viewport._media_key_wanted(cache_key)
+                ):
+                    return
+                await self.session._ensure_started_locked()
+                if (
+                    self.lifecycle.shutting_down
+                    or thread_id != self.conversation_state.selected_id
+                    or not self.viewport._media_key_wanted(cache_key)
+                ):
+                    return
+                self.downloads.media_download_attempts[cache_key] = (
+                    self.downloads.media_download_attempts.get(cache_key, 0) + 1
+                )
+                target = media_cache_path(thread_id, attachment_id)
+                tmp = target.with_suffix(".downloading")
+                data = await self._download_bytes(thread_id, attachment_id, tmp)
+            # Check the message wasn't unsent during the download.
+            # If it was, discard the result entirely.
+            if thread_id == self.conversation_state.selected_id:
+                msg_still_valid = any(
+                    m.attachment_id == attachment_id and not m.unsent
+                    for m in self.conversation_state.current_messages
+                )
+                if not msg_still_valid:
+                    # Message was unsent or removed during download.
+                    return
+            detected = await run_off_ui(self.ui.get_detect_media_kind(), data)
+            stored = await run_off_ui(store_in_cache, thread_id, attachment_id, data)
+            # Keep bytes in cache even if chat changed.
+            self.media_state.media_detected[cache_key] = detected
+            self.media_state.media_ready[cache_key] = stored
+            self.downloads.media_errors.pop(cache_key, None)
+            self.downloads.media_download_attempts.pop(cache_key, None)
+            self.downloads.media_retry_pending.pop(cache_key, None)
+            self.downloads.media_manual_retry.discard(cache_key)
+            await self._prepare_download(
+                thread_id, attachment_id, cache_key, detected, stored, message
+            )
+        except Exception as exc:
+            error = exc
+        finally:
+            self.downloads.media_loading.discard(cache_key)
+        if self.lifecycle.shutting_down:
+            return
+        # Only touch UI if still on the same chat.
+        if thread_id != self.conversation_state.selected_id:
+            return
+        if error is not None and cache_key not in self.media_state.media_ready:
+            self._download_failed(thread_id, attachment_id, cache_key, error)
+        self.presentation._refresh_media_item(thread_id, cache_key)
 
     def _resume_media_queue(self) -> None:
         """Fix 6a: called when a modal closes to resume a paused queue."""

@@ -57,12 +57,12 @@ async def test_selection_scroll_keeps_selected_tile_fully_visible(tmp_path) -> N
             for key in keys:
                 await pilot.press(key)
                 await pilot.pause(0.15)
-                cursor = app._message_cursor_id
+                cursor = app._selection_state.message_cursor_id
                 if cursor is None:
                     continue
-                album_index = app._album_cursor.get(cursor, 0)
+                album_index = app._selection_state.album_cursor.get(cursor, 0)
                 widgets = [
-                    w for w in app._message_widgets.values()
+                    w for w in app._resources._message_widgets.values()
                     if w.message.id == cursor
                 ]
                 if not widgets:
@@ -97,15 +97,15 @@ async def test_help_line_mentions_left_right_photos_in_group(tmp_path) -> None:
             return app.query_one("#shortcuts", Static).content.plain
 
         # A tile inside a group: the help line mentions Left/Right photos.
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         _select_tile(app, group.tile_keys[0])
-        await _until(pilot, lambda: app._message_cursor_id == "p1")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "p1")
         await pilot.pause(0.1)
         assert "Left/Right photos" in shortcuts_text()
 
         # A plain text message (not in a group): no photos hint.
         _select_tile(app, ("t1", "", 0))
-        await _until(pilot, lambda: app._message_cursor_id == "t1")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "t1")
         await pilot.pause(0.1)
         assert "Left/Right photos" not in shortcuts_text()
 
@@ -126,10 +126,10 @@ async def test_popup_hint_shows_position_and_arrow_keys(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         _select_tile(app, group.tile_keys[0])
-        await _until(pilot, lambda: app._message_widgets[group.tile_keys[0]]._selected)
-        await app._open_selected_media()
+        await _until(pilot, lambda: app._resources._message_widgets[group.tile_keys[0]]._selected)
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         viewer = app.screen
         hint = viewer.query_one("#viewer-hint").content.plain

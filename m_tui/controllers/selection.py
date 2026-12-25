@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual import events
@@ -28,19 +29,20 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class SelectionController:
-    composer: ComposerController
+    composer: ComposerController = field(init=False)
     composer_state: ComposerState
     conversation_state: ConversationState
     history: HistoryController
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     resources: RuntimeResources
-    scroll: ScrollController
+    scroll: ScrollController = field(init=False)
     selection_state: SelectionState
-    status: StatusController
+    status: StatusController = field(init=False)
     ui: TextualPorts
 
     def _clear_message_selection(self) -> None:

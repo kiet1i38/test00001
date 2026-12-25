@@ -42,7 +42,7 @@ def make_app(backend: DemoBackend) -> MessengerApp:
 async def open_alice(app: MessengerApp, pilot) -> None:
     await settle(pilot)
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     await settle(pilot)
 
 
@@ -57,7 +57,7 @@ def shortcuts_text(app: MessengerApp) -> str:
 
 def find_widget(app: MessengerApp, message_id: str) -> MessageWidget | None:
     """Find the first MessageWidget for a given message id."""
-    for (key_id, _aid, _occ), w in app._message_widgets.items():
+    for (key_id, _aid, _occ), w in app._resources._message_widgets.items():
         if key_id == message_id:
             return w
     return None
@@ -69,7 +69,7 @@ async def add_filler_messages(
     """Add enough messages to make the conversation scrollable."""
     for i in range(count):
         await backend.send("alice", f"filler message {i}")
-    await app._refresh_all(manual=True)
+    await app._controllers.refresh._refresh_all(manual=True)
     await settle(pilot)
 
 
@@ -140,9 +140,9 @@ async def test_click_composer_clears_selection_preserves_everything() -> None:
 
         # Select a message via Up.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
-        assert app._message_cursor_thread_id == "alice"
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
+        assert app._selection_state.message_cursor_thread_id == "alice"
 
         # Verify the MessageWidget has the -selected class.
         widget = find_widget(app, selected_id)
@@ -156,13 +156,13 @@ async def test_click_composer_clears_selection_preserves_everything() -> None:
 
         # Set up a reply target (this clears selection and focuses composer).
         await pilot.press("r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
-        assert app._message_cursor_id is None, "reply clears selection"
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
+        assert app._selection_state.message_cursor_id is None, "reply clears selection"
 
         # Re-select a message while the reply target is active.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
         widget = find_widget(app, selected_id)
         assert widget is not None
         assert widget.has_class("-selected")
@@ -187,8 +187,8 @@ async def test_click_composer_clears_selection_preserves_everything() -> None:
         assert app.focused is composer
 
         # Cursor ids are cleared.
-        assert app._message_cursor_id is None
-        assert app._message_cursor_thread_id is None
+        assert app._selection_state.message_cursor_id is None
+        assert app._selection_state.message_cursor_thread_id is None
 
         # The previously selected widget no longer has -selected (repainted).
         assert not widget.has_class("-selected"), "row must be repainted"
@@ -228,7 +228,7 @@ async def test_click_composer_clears_selection_preserves_everything() -> None:
         )
 
         # Active _reply_target is preserved.
-        assert app._reply_target is not None, "reply target must be preserved"
+        assert app._composer_state.reply_target is not None, "reply target must be preserved"
 
 
 async def test_click_composer_without_reply_target() -> None:
@@ -242,8 +242,8 @@ async def test_click_composer_without_reply_target() -> None:
         await settle(pilot)
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
         widget = find_widget(app, selected_id)
         assert widget is not None
         assert widget.has_class("-selected")
@@ -252,15 +252,15 @@ async def test_click_composer_without_reply_target() -> None:
         await wait_until(pilot, lambda: app.focused is composer)
         await settle(pilot)
 
-        assert app._message_cursor_id is None
-        assert app._message_cursor_thread_id is None
+        assert app._selection_state.message_cursor_id is None
+        assert app._selection_state.message_cursor_thread_id is None
         assert not widget.has_class("-selected")
         sc = shortcuts_text(app)
         assert "c copy" not in sc
         assert "r reply" not in sc
         assert "Enter send" in sc
         assert composer.value == "hello "
-        assert app._reply_target is None
+        assert app._composer_state.reply_target is None
 
 
 # -- 2. Click #composer while audio is playing -------------------------------
@@ -279,20 +279,20 @@ async def test_click_composer_while_audio_playing_never_stops() -> None:
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
-        message = app._message_for_cursor()
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
+        message = app._controllers.selection._message_for_cursor()
         assert message is not None
 
         # Install a fake playing audio player matching the selected message.
-        cache_key = app._cache_key_for(message)
+        cache_key = app._controllers.size_cache._cache_key_for(message)
         fake = FakeAudioPlayer(
             thread_id=app._selected_id or "",
             message_id=str(message.id),
             cache_key=cache_key,
             widget_key=(str(message.id), "", 0),
         )
-        app._audio_player = fake
+        app._resources._audio_player = fake
         app._update_shortcuts()
         await settle(pilot)
 
@@ -310,8 +310,8 @@ async def test_click_composer_while_audio_playing_never_stops() -> None:
         await settle(pilot)
 
         # Selection is cleared.
-        assert app._message_cursor_id is None
-        assert app._message_cursor_thread_id is None
+        assert app._selection_state.message_cursor_id is None
+        assert app._selection_state.message_cursor_thread_id is None
         assert not widget.has_class("-selected")
 
         # Shortcuts updated to composer mode.
@@ -323,7 +323,7 @@ async def test_click_composer_while_audio_playing_never_stops() -> None:
         # The audio player was NOT stopped.
         assert not fake.stop_called, "stop() must NOT be called on composer click"
         assert not fake.stopped, "player must still be playing"
-        assert app._audio_player is fake, "player reference must be retained"
+        assert app._resources._audio_player is fake, "player reference must be retained"
 
 
 # -- 3. Tab to #composer while a message is selected -------------------------
@@ -342,8 +342,8 @@ async def test_tab_to_composer_clears_selection() -> None:
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
         widget = find_widget(app, selected_id)
         assert widget is not None
         assert widget.has_class("-selected")
@@ -360,8 +360,8 @@ async def test_tab_to_composer_clears_selection() -> None:
         await settle(pilot)
 
         # Selection is cleared.
-        assert app._message_cursor_id is None
-        assert app._message_cursor_thread_id is None
+        assert app._selection_state.message_cursor_id is None
+        assert app._selection_state.message_cursor_thread_id is None
         assert not widget.has_class("-selected")
 
         # Shortcuts updated to composer mode.
@@ -386,7 +386,7 @@ async def test_inbox_focus_updates_shortcuts() -> None:
 
         # Select a message first.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         sc = shortcuts_text(app)
         assert "r reply" in sc
 
@@ -413,7 +413,7 @@ async def test_search_focus_updates_shortcuts_with_chat_open() -> None:
 
         # Select a message first.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         sc = shortcuts_text(app)
         assert "r reply" in sc
 
@@ -466,13 +466,13 @@ async def test_conversation_focus_no_selection_wide() -> None:
         composer.focus()
         await settle(pilot)
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Focus the conversation view (simulates clicking blank space).
         view.focus()
         await settle(pilot)
         assert app.focused is view
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         sc = shortcuts_text(app)
         assert "Up select message" in sc, (
@@ -497,13 +497,13 @@ async def test_conversation_focus_no_selection_narrow() -> None:
         composer.focus()
         await settle(pilot)
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Focus the conversation view.
         view.focus()
         await settle(pilot)
         assert app.focused is view
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         sc = shortcuts_text(app)
         assert "Up select message" in sc, (
@@ -530,8 +530,8 @@ async def test_reaction_picker_cancel_restores_selection_focus() -> None:
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
 
         # Open the reaction picker and cancel.
         await pilot.press("e")
@@ -542,7 +542,7 @@ async def test_reaction_picker_cancel_restores_selection_focus() -> None:
 
         # Focus returns to #conversation, selection preserved.
         assert app.focused is view
-        assert app._message_cursor_id == selected_id
+        assert app._selection_state.message_cursor_id == selected_id
 
         # Shortcuts still show message-selection mode.
         sc = shortcuts_text(app)
@@ -560,8 +560,8 @@ async def test_reaction_confirm_restores_selection_focus() -> None:
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
 
         # Open the reaction picker and confirm (enter selects first emoji).
         await pilot.press("e")
@@ -569,13 +569,13 @@ async def test_reaction_confirm_restores_selection_focus() -> None:
         await pilot.press("enter")
         await wait_until(
             pilot,
-            lambda: not isinstance(app.screen, EmojiPicker) and not app._sending,
+            lambda: not isinstance(app.screen, EmojiPicker) and not app._composer_state.sending,
         )
         await settle(pilot)
 
         # Focus returns to #conversation, selection preserved.
         assert app.focused is view
-        assert app._message_cursor_id == selected_id
+        assert app._selection_state.message_cursor_id == selected_id
 
         # Shortcuts still show message-selection mode.
         sc = shortcuts_text(app)
@@ -596,7 +596,7 @@ async def test_unsend_dialog_cancel_restores_selection_focus() -> None:
         own_id = messages[-2].id
         assert messages[-2].from_me, "test requires an own message"
         await pilot.press("up", "up")
-        await wait_until(pilot, lambda: app._message_cursor_id == own_id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == own_id)
 
         # Open the unsend dialog and cancel.
         await pilot.press("u")
@@ -611,7 +611,7 @@ async def test_unsend_dialog_cancel_restores_selection_focus() -> None:
 
         # Focus returns to #conversation, selection preserved.
         assert app.focused is view
-        assert app._message_cursor_id == own_id
+        assert app._selection_state.message_cursor_id == own_id
 
         # Shortcuts still show message-selection mode.
         sc = shortcuts_text(app)
@@ -634,7 +634,7 @@ async def test_emoji_picker_from_composer_cancel_restores_composer() -> None:
         composer.focus()
         await settle(pilot)
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Open F2 emoji picker and cancel.
         await pilot.press("f2")
@@ -645,7 +645,7 @@ async def test_emoji_picker_from_composer_cancel_restores_composer() -> None:
 
         # Focus returns to composer.
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Shortcuts show composer mode.
         sc = shortcuts_text(app)
@@ -681,7 +681,7 @@ async def test_emoji_picker_from_composer_insert_restores_composer() -> None:
 
         # Focus returns to composer.
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Shortcuts show composer mode.
         sc = shortcuts_text(app)
@@ -711,8 +711,8 @@ async def test_emoji_picker_with_selection_cancel_updates_shortcuts() -> None:
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
         widget = find_widget(app, selected_id)
         assert widget is not None
         assert widget.has_class("-selected")
@@ -752,8 +752,8 @@ async def test_programmatic_composer_focus_preserves_selection_and_updates_short
 
         # Select a message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        selected_id = app._message_cursor_id
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        selected_id = app._selection_state.message_cursor_id
         widget = find_widget(app, selected_id)
         assert widget is not None
         assert widget.has_class("-selected")
@@ -763,7 +763,7 @@ async def test_programmatic_composer_focus_preserves_selection_and_updates_short
         await settle(pilot)
 
         assert app.focused is composer
-        assert app._message_cursor_id == selected_id, (
+        assert app._selection_state.message_cursor_id == selected_id, (
             "programmatic focus must preserve selection"
         )
         assert widget.has_class("-selected"), "row must keep -selected"
@@ -778,7 +778,7 @@ async def test_programmatic_composer_focus_preserves_selection_and_updates_short
         await settle(pilot)
 
         assert app.focused is composer
-        assert app._message_cursor_id is None, "click must clear selection"
+        assert app._selection_state.message_cursor_id is None, "click must clear selection"
         assert not widget.has_class("-selected"), "row must be repainted"
 
 
@@ -799,12 +799,12 @@ async def test_send_message_restores_composer_focus() -> None:
 
         # Send with Enter.
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending)
+        await wait_until(pilot, lambda: not app._composer_state.sending)
         await settle(pilot)
 
         # Focus returns to composer.
         assert app.focused is composer
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         # Shortcuts show composer mode.
         sc = shortcuts_text(app)

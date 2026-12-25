@@ -178,9 +178,9 @@ def make_app(backend: DemoBackend, *, refresh: float = 60.0) -> MessengerApp:
     """Create a MessengerApp with ALL clipboard access faked out."""
     app = MessengerApp(backend, demo=True)
     app.AUTO_REFRESH_SECONDS = refresh
-    app._clipboard_runner = _fail_clipboard_runner
-    app._clipboard_environ = {}
-    app._clipboard_which = _no_clipboard_which
+    app._resources._clipboard_runner = _fail_clipboard_runner
+    app._resources._clipboard_environ = {}
+    app._resources._clipboard_which = _no_clipboard_which
     return app
 
 
@@ -216,8 +216,8 @@ def view_labels(app: MessengerApp) -> dict[int, StagedViewOnceLabel]:
 
 async def open_chat(app: MessengerApp, pilot, thread_id: str) -> None:
     """Open a chat by thread id from the inbox."""
-    await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
-    ids = [str(c.id) for c in app._visible_conversations]
+    await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
+    ids = [str(c.id) for c in app._conversation_state.visible_conversations]
     target_index = ids.index(thread_id)
     inbox = app.query_one("#inbox")
     inbox.focus()
@@ -232,7 +232,7 @@ async def open_chat(app: MessengerApp, pilot, thread_id: str) -> None:
         await settle(pilot, 2)
         current = inbox.index or 0
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
@@ -420,10 +420,10 @@ async def test_f6_ignored_while_sending(tmp_path: Path) -> None:
         assert staged_items(app)[0].view_once == "once"
 
         # Start the send as a task; it blocks inside the backend.
-        send_task = asyncio.create_task(app._send_current())
+        send_task = asyncio.create_task(app._controllers.send._send_current())
         await asyncio.wait_for(backend.send_started.wait(), timeout=3.0)
         await settle(pilot)
-        assert app._sending or app._transferring
+        assert app._composer_state.sending or app._composer_state.transferring
 
         await pilot.press("f6")
         await settle(pilot)
@@ -432,7 +432,7 @@ async def test_f6_ignored_while_sending(tmp_path: Path) -> None:
 
         backend.send_release.set()
         await asyncio.wait_for(send_task, timeout=5.0)
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
         assert len(backend.attachment_calls) == 1
         assert backend.attachment_calls[0][3] == "once"
@@ -548,7 +548,7 @@ async def test_send_refused_when_chat_becomes_unencrypted(tmp_path: Path) -> Non
         backend._threads["design"].conversation.encrypted = False
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert backend.attachment_calls == []
@@ -581,7 +581,7 @@ async def test_confirmed_failure_keeps_item_and_mode_one_attempt(tmp_path: Path)
         assert staged_items(app)[0].view_once == "once"
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         # Exactly one send attempt, and it carried the view-once mode.
@@ -599,7 +599,7 @@ async def test_confirmed_failure_keeps_item_and_mode_one_attempt(tmp_path: Path)
 
         # Retrying sends view-once again, never an ordinary attachment.
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
         assert len(backend.attachment_calls) == 2
         assert backend.attachment_calls[1][3] == "once"
@@ -624,7 +624,7 @@ async def test_unconfirmed_failure_removes_item(tmp_path: Path) -> None:
         assert staged_items(app)[0].view_once == "once"
 
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         assert len(backend.attachment_calls) == 1
@@ -666,7 +666,7 @@ async def test_mixed_ordinary_and_view_once_order(tmp_path: Path) -> None:
         composer = app.query_one("#composer", Input)
         composer.focus()
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not app._sending and not app._transferring)
+        await wait_until(pilot, lambda: not app._composer_state.sending and not app._composer_state.transferring)
         await settle(pilot)
 
         calls = backend.attachment_calls
@@ -863,13 +863,13 @@ async def test_view_label_follows_the_encrypted_flag(tmp_path: Path) -> None:
         assert item.item_id in view_labels(app)
 
         backend.encrypted["design"] = False
-        await app._refresh_conversations(manual=True)
+        await app._controllers.refresh._refresh_conversations(manual=True)
         await settle(pilot)
         assert view_labels(app) == {}
         assert staged_items(app)[0].view_once == ""
 
         backend.encrypted["design"] = True
-        await app._refresh_conversations(manual=True)
+        await app._controllers.refresh._refresh_conversations(manual=True)
         await settle(pilot)
         label = view_labels(app)[item.item_id]
         assert "view: normal" in label.content.plain
@@ -895,7 +895,7 @@ async def test_a_mode_already_set_keeps_its_label(tmp_path: Path) -> None:
         assert item.view_once == "once"
 
         backend.encrypted["design"] = False
-        await app._refresh_conversations(manual=True)
+        await app._controllers.refresh._refresh_conversations(manual=True)
         await settle(pilot)
 
         label = view_labels(app)[item.item_id]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual.screen import ModalScreen
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class MessageActionsController:
     composer: ComposerController
     composer_state: ComposerState
@@ -40,7 +42,7 @@ class MessageActionsController:
     conversation_state: ConversationState
     lifecycle: LifecycleState
     messages: MessagesRenderer
-    navigation: NavigationController
+    navigation: NavigationController = field(init=False)
     playback: PlaybackController
     playback_state: PlaybackState
     queue: QueueController

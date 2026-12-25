@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass
 
 from m_tui import gc_tune
 from m_tui.media import run_off_ui
@@ -10,16 +11,17 @@ from m_tui.state.composer import ComposerState
 from m_tui.state.conversation import ConversationState
 from m_tui.state.history import HistoryState
 from m_tui.state.lifecycle import LifecycleState
-from m_tui.ui.ports import TextualPorts
+from m_tui.ui.ports import MemoryPorts
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class MemoryController:
     composer_state: ComposerState
     conversation_state: ConversationState
     history_state: HistoryState
     lifecycle: LifecycleState
     resources: RuntimeResources
-    ui: TextualPorts
+    ui: MemoryPorts
 
     def _gc_busy(self) -> bool:
         """True while a collection would interrupt active work."""

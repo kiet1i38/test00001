@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.runtime import RuntimeResources
@@ -14,9 +15,10 @@ if TYPE_CHECKING:
     from m_tui.rendering.layout import LayoutRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class HistoryPaintController:
     conversation_state: ConversationState
-    history: HistoryController
+    history: HistoryController = field(init=False)
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState

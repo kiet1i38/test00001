@@ -26,7 +26,7 @@ async def wait_for_messages(app: MessengerApp, pilot, backend: DemoBackend, pred
     async with asyncio.timeout(3.0):
         while True:
             messages = await backend.messages("alice")
-            if predicate(messages) and not app._sending:
+            if predicate(messages) and not app._composer_state.sending:
                 return messages
             await pilot.pause()
             await asyncio.sleep(0.005)
@@ -41,7 +41,7 @@ def make_app(backend: DemoBackend) -> MessengerApp:
 async def open_alice(app: MessengerApp, pilot) -> None:
     await settle(pilot)
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     await settle(pilot)
 
 
@@ -77,29 +77,29 @@ async def test_selection_navigation_exit_and_composer_letters() -> None:
         await settle(pilot)
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
         view = app.query_one("#conversation", ConversationView)
         assert app.focused is view
         assert composer.value == "draft "
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-2].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-2].id)
         await pilot.press("down")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: app._message_cursor_id is None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is None)
         assert app.focused is composer
         assert composer.value == "draft "
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._message_cursor_id is None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is None)
         await pilot.press("r", "u", "e")
         await settle(pilot)
         assert composer.value == "draft rue"
-        assert app._reply_target is None
-        assert app._message_cursor_id is None
+        assert app._composer_state.reply_target is None
+        assert app._selection_state.message_cursor_id is None
         assert not isinstance(app.screen, EmojiPicker | ConfirmUnsendDialog)
 
 
@@ -115,10 +115,10 @@ async def test_down_on_newest_returns_to_composer() -> None:
         await settle(pilot)
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
         # Down on the newest message returns to the composer.
         await pilot.press("down")
-        await wait_until(pilot, lambda: app._message_cursor_id is None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is None)
         assert app.focused is composer
         assert composer.value == "keep me"
 
@@ -132,29 +132,29 @@ async def test_reply_cancel_preserves_draft_and_send_keeps_captured_target() -> 
         composer.value = "keep draft"
         await settle(pilot)
         await pilot.press("up", "r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
         assert "Replying to Alice Nguyen: See you at 5 then!" in static_text(app, "#reply-bar")
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._reply_target is None)
+        await wait_until(pilot, lambda: app._composer_state.reply_target is None)
         assert composer.value == "keep draft"
         assert app._selected_id == "alice"
 
         original = (await backend.messages("alice"))[-1]
         await pilot.press("up", "r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
-        assert app._reply_target[1] == original.id
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
+        assert app._composer_state.reply_target[1] == original.id
         composer.value = "reply text"
         await settle(pilot)
         await backend.send("alice", "newer message")
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
-        assert app._reply_target is not None
-        assert app._reply_target[1] == original.id
+        assert app._composer_state.reply_target is not None
+        assert app._composer_state.reply_target[1] == original.id
 
         await pilot.press("enter")
         messages = await wait_for_messages(
             app, pilot, backend,
-            lambda items: items[-1].text == "reply text" and app._reply_target is None,
+            lambda items: items[-1].text == "reply text" and app._composer_state.reply_target is None,
         )
         assert messages[-1].text == "reply text"
         assert messages[-1].reply_to is not None
@@ -202,7 +202,7 @@ async def test_reaction_add_change_remove_and_rendering() -> None:
         )
         message = messages[-1]
         assert message.reactions == []
-        assert app._message_cursor_id == target_id
+        assert app._selection_state.message_cursor_id == target_id
 
 
 async def test_unsend_refuses_others_and_confirm_defaults_to_cancel() -> None:
@@ -253,20 +253,20 @@ async def test_selection_is_stable_on_refresh_and_never_drifts() -> None:
         composer.value = "safe draft"
         await settle(pilot)
         await pilot.press("up", "up")
-        await wait_until(pilot, lambda: app._message_cursor_id == selected_id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == selected_id)
 
         await backend.send("alice", "new latest message")
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
-        assert app._message_cursor_id == selected_id
+        assert app._selection_state.message_cursor_id == selected_id
         assert composer.value == "safe draft"
 
         backend._threads["alice"].messages[:] = [
             m for m in backend._threads["alice"].messages if m.id != selected_id
         ]
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
-        assert app._message_cursor_id is None
-        assert app._message_cursor_id != (await backend.messages("alice"))[-1].id
+        assert app._selection_state.message_cursor_id is None
+        assert app._selection_state.message_cursor_id != (await backend.messages("alice"))[-1].id
         await wait_until(pilot, lambda: app.focused is composer)
         assert composer.value == "safe draft"

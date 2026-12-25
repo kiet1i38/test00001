@@ -174,7 +174,7 @@ def _app(backend: _Backend) -> MessengerApp:
 
 
 def _widget(app: MessengerApp, message_id: str) -> MessageWidget | None:
-    return app._message_widgets.get((message_id, "", 0))
+    return app._resources._message_widgets.get((message_id, "", 0))
 
 
 def _row_text(app: MessengerApp, message_id: str, selector: str) -> str:
@@ -208,7 +208,7 @@ async def _open(app: MessengerApp, pilot, count: int) -> None:
     await app._open_conversation("t1")
     await _until(
         pilot,
-        lambda: app._rendered_thread_id == "t1"
+        lambda: app._conversation_state.rendered_thread_id == "t1"
         and len(app._current_messages) == count,
     )
     for _ in range(4):
@@ -262,7 +262,7 @@ async def test_appended_message_joins_the_open_run(tmp_path, monkeypatch) -> Non
         await app._load_messages("t1", preserve_scroll=True)
         await _until(
             pilot,
-            lambda: any(key[0] == "m3" for key in app._message_widgets),
+            lambda: any(key[0] == "m3" for key in app._resources._message_widgets),
         )
         for _ in range(4):
             await pilot.pause(0.02)
@@ -287,7 +287,7 @@ async def test_prepended_message_regroups_the_first_row(
         await app._load_messages("t1", preserve_scroll=True)
         await _until(
             pilot,
-            lambda: any(key[0] == "m0" for key in app._message_widgets),
+            lambda: any(key[0] == "m0" for key in app._resources._message_widgets),
         )
         for _ in range(4):
             await pilot.pause(0.02)

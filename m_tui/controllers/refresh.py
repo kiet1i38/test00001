@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual.widgets import Static
@@ -25,8 +26,9 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class RefreshController:
-    attachments: AttachmentsController
+    attachments: AttachmentsController = field(init=False)
     composer: ComposerController
     composer_state: ComposerState
     conversation: ConversationController

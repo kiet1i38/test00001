@@ -34,7 +34,7 @@ def make_app(backend: DemoBackend) -> MessengerApp:
 async def open_alice(app: MessengerApp, pilot) -> None:
     await settle(pilot)
     await pilot.press("enter")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     await settle(pilot)
 
 
@@ -133,7 +133,7 @@ async def test_up_with_nothing_focused_selects_newest() -> None:
         assert app.focused is None
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
         assert app.focused is app.query_one("#conversation", ConversationView)
 
 
@@ -147,10 +147,10 @@ async def test_up_with_message_area_focused_selects_newest() -> None:
         view = app.query_one("#conversation", ConversationView)
         view.focus()
         await settle(pilot)
-        assert app._message_cursor_id is None
+        assert app._selection_state.message_cursor_id is None
 
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
 
 
 async def test_down_with_nothing_focused_focuses_composer() -> None:
@@ -168,7 +168,7 @@ async def test_down_with_nothing_focused_focuses_composer() -> None:
 
         await pilot.press("down")
         await wait_until(pilot, lambda: app.focused is composer)
-        assert app._message_cursor_id is None, "Down must not select a message"
+        assert app._selection_state.message_cursor_id is None, "Down must not select a message"
         assert composer.value == "draft text", "draft must be kept"
 
 
@@ -217,7 +217,7 @@ async def test_click_message_selects_it() -> None:
 
         # Find the widget for the first message and click it.
         target_widget = None
-        for (key_id, _aid, _occ), w in app._message_widgets.items():
+        for (key_id, _aid, _occ), w in app._resources._message_widgets.items():
             if key_id == messages[0].id:
                 target_widget = w
                 break
@@ -226,7 +226,7 @@ async def test_click_message_selects_it() -> None:
         app._handle_message_click((messages[0].id, "", 0))
         await settle(pilot)
 
-        assert app._message_cursor_id == messages[0].id
+        assert app._selection_state.message_cursor_id == messages[0].id
         assert app.focused is view
 
 
@@ -246,7 +246,7 @@ async def test_click_blank_space_focuses_message_area() -> None:
         # Now Up should work.
         messages = await backend.messages("alice")
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-1].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-1].id)
 
 
 async def test_focus_never_ends_on_nothing_after_modal_close() -> None:
@@ -256,9 +256,9 @@ async def test_focus_never_ends_on_nothing_after_modal_close() -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await open_alice(app, pilot)
         await pilot.press("f2")
-        await wait_until(pilot, lambda: app._modal_depth > 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth > 0)
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         await settle(pilot)
         assert app.focused is not None
 
@@ -271,8 +271,8 @@ async def test_focus_restored_after_action_completes() -> None:
         await open_alice(app, pilot)
         messages = await backend.messages("alice")
         await pilot.press("up", "e")
-        await wait_until(pilot, lambda: app._modal_depth > 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth > 0)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: app._modal_depth == 0 and not app._sending)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0 and not app._composer_state.sending)
         await settle(pilot)
         assert app.focused is not None

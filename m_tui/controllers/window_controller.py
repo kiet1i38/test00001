@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.runtime import RuntimeResources
@@ -19,15 +20,16 @@ if TYPE_CHECKING:
 MESSAGE_WINDOW_GROW = 40
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class WindowController:
     composer_state: ComposerState
     conversation_state: ConversationState
-    history: HistoryController
+    history: HistoryController = field(init=False)
     history_state: HistoryState
     lifecycle: LifecycleState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     resources: RuntimeResources
-    selection: SelectionController
+    selection: SelectionController = field(init=False)
     ui: TextualPorts
 
     def _cancel_window_trim(self) -> None:

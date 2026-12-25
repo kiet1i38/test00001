@@ -167,7 +167,7 @@ async def test_no_flash_across_cached_growths_and_server_pages(
     async with app.run_test(size=(125, 65)) as pilot:
         await pilot.pause(0.1)
         await app._open_conversation("thread")
-        await _until(pilot, lambda: app._rendered_thread_id == "thread")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "thread")
         await pilot.pause(0.2)
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
@@ -198,27 +198,27 @@ async def test_no_flash_across_cached_growths_and_server_pages(
         real_release = app._release_history_paints
 
         def recording_release(*args, **kwargs):
-            withheld_at_release.extend(app._history_paint_withheld.values())
+            withheld_at_release.extend(app._history_state.history_paint_withheld.values())
             return real_release(*args, **kwargs)
 
         app._release_history_paints = recording_release
         cached_growths = 0
-        previous_start = app._message_window.start
+        previous_start = app._history_state.message_window.start
         previous_calls = backend.history_calls
         for _ in range(40):
             if cached_growths >= 6 and backend.pages_loaded >= 2:
                 break
-            if app._message_window.start > 0:
-                app._schedule_window_extension("thread")
+            if app._history_state.message_window.start > 0:
+                app._controllers.window_controller._schedule_window_extension("thread")
                 await pilot.pause(0.08)
             else:
-                app._trigger_history_load()
+                app._controllers.history._trigger_history_load()
                 await _until(
                     pilot,
                     lambda: backend.history_calls > previous_calls
-                    and "thread" not in app._history_loading,
+                    and "thread" not in app._history_state.history_loading,
                 )
-            start = app._message_window.start
+            start = app._history_state.message_window.start
             if start < previous_start and backend.history_calls == previous_calls:
                 cached_growths += 1
             previous_start = start
@@ -282,7 +282,7 @@ def _record_paints(app: MessengerApp, monkeypatch) -> list[CompositorUpdate]:
 async def _open_history_app(app: MessengerApp, pilot) -> ConversationView:
     await pilot.pause(0.1)
     await app._open_conversation("thread")
-    await _until(pilot, lambda: app._rendered_thread_id == "thread")
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "thread")
     await pilot.pause(0.15)
     view = app.query_one("#conversation", ConversationView)
     view.release_anchor()
@@ -296,7 +296,7 @@ def _force_inconsistent_gate(app: MessengerApp, monkeypatch) -> None:
     monkeypatch.setattr(
         app, "_history_paint_hold_unreachable", lambda thread_id: False
     )
-    app._mark_history_paint_pending("thread")
+    app._controllers.history_paint._mark_history_paint_pending("thread")
 
 
 async def test_history_gate_opens_when_dialog_is_pushed(tmp_path, monkeypatch) -> None:
@@ -310,7 +310,7 @@ async def test_history_gate_opens_when_dialog_is_pushed(tmp_path, monkeypatch) -
         await pilot.pause(0.1)
         assert len(app._screen_stack) > 1
         assert paints
-        assert not app._history_paint_pending
+        assert not app._history_state.history_paint_pending
 
 
 async def test_history_gate_opens_after_thread_switch(tmp_path, monkeypatch) -> None:
@@ -330,10 +330,10 @@ async def test_history_gate_opens_after_thread_switch(tmp_path, monkeypatch) -> 
         _force_inconsistent_gate(app, monkeypatch)
         paints = _record_paints(app, monkeypatch)
         await app._open_conversation("other")
-        await _until(pilot, lambda: app._rendered_thread_id == "other")
+        await _until(pilot, lambda: app._conversation_state.rendered_thread_id == "other")
         await pilot.pause(0.1)
         assert paints
-        assert not app._history_paint_pending
+        assert not app._history_state.history_paint_pending
 
 
 async def test_history_gate_opens_when_hold_widget_was_removed(
@@ -343,13 +343,13 @@ async def test_history_gate_opens_when_hold_widget_was_removed(
     app.AUTO_REFRESH_SECONDS = 60.0
     async with app.run_test(size=(125, 65)) as pilot:
         await _open_history_app(app, pilot)
-        app._history_hold["thread"] = (("missing", "", 0), 0)
-        app._mark_history_paint_pending("thread")
+        app._history_state.history_hold["thread"] = (("missing", "", 0), 0)
+        app._controllers.history_paint._mark_history_paint_pending("thread")
         paints = _record_paints(app, monkeypatch)
         await pilot.pause(0.1)
         assert paints
-        assert not app._history_paint_pending
-        assert "thread" not in app._history_hold
+        assert not app._history_state.history_paint_pending
+        assert "thread" not in app._history_state.history_hold
 
 
 @pytest.mark.parametrize("row_offset", [100_000, -100_000])
@@ -360,13 +360,13 @@ async def test_history_gate_opens_for_clamped_hold_row(
     app.AUTO_REFRESH_SECONDS = 60.0
     async with app.run_test(size=(125, 65)) as pilot:
         await _open_history_app(app, pilot)
-        key = next(iter(app._message_widgets))
-        app._history_hold["thread"] = (key, row_offset)
-        app._mark_history_paint_pending("thread")
+        key = next(iter(app._resources._message_widgets))
+        app._history_state.history_hold["thread"] = (key, row_offset)
+        app._controllers.history_paint._mark_history_paint_pending("thread")
         paints = _record_paints(app, monkeypatch)
         await pilot.pause(0.1)
         assert paints
-        assert not app._history_paint_pending
+        assert not app._history_state.history_paint_pending
 
 
 async def test_history_gate_hard_bound_and_scheduled_continuation(
@@ -384,24 +384,24 @@ async def test_history_gate_hard_bound_and_scheduled_continuation(
         assert isinstance(update, CompositorUpdate)
 
         app._display(app.screen, update)
-        assert app._history_paint_withheld["thread"] == 1
-        assert "thread" in app._history_paint_scheduled
-        assert "thread" in app._history_paint_timers
+        assert app._history_state.history_paint_withheld["thread"] == 1
+        assert "thread" in app._history_state.history_paint_scheduled
+        assert "thread" in app._resources._history_paint_timers
         assert not paints
         app._display(app.screen, update)
-        assert app._history_paint_withheld["thread"] == 2
+        assert app._history_state.history_paint_withheld["thread"] == 2
         assert not paints
         app._display(app.screen, update)
         assert len(paints) == 1
-        assert not app._history_paint_pending
+        assert not app._history_state.history_paint_pending
 
         _force_inconsistent_gate(app, monkeypatch)
-        app._history_paint_started["thread"] = (
+        app._history_state.history_paint_started["thread"] = (
             time.monotonic() - app.HISTORY_PAINT_MAX_SECONDS - 1
         )
         app._display(app.screen, update)
         assert len(paints) == 2
-        assert not app._history_paint_pending
+        assert not app._history_state.history_paint_pending
 
 
 async def test_withheld_composer_and_status_reach_final_painted_grid(
@@ -439,15 +439,15 @@ async def test_withheld_composer_and_status_reach_final_painted_grid(
             for _message, key, _index, _album_size in app._compute_widget_keys(
                 app._current_messages
             )
-            if key not in app._message_widgets
+            if key not in app._resources._message_widgets
         )
         app.query_one("#composer").value = "draft-withheld"
         app._set_status("STATUS-WITHHELD", priority=99, force=True)
-        assert app._schedule_window_extension("thread", ensure=ensure)
+        assert app._controllers.window_controller._schedule_window_extension("thread", ensure=ensure)
         await _until(
             pilot,
-            lambda: app._history_paint_withheld.get("thread", 0) >= 1
-            and ensure in app._message_widgets,
+            lambda: app._history_state.history_paint_withheld.get("thread", 0) >= 1
+            and ensure in app._resources._message_widgets,
         )
 
         def both_updates_attempted() -> bool:
@@ -464,7 +464,7 @@ async def test_withheld_composer_and_status_reach_final_painted_grid(
 
         monkeypatch.setattr(app, "_history_paint_consistent", lambda thread_id: True)
         app.screen.refresh()
-        await _until(pilot, lambda: not app._history_paint_pending)
+        await _until(pilot, lambda: not app._history_state.history_paint_pending)
         await pilot.pause(0.1)
         recording = False
         fresh = _full_grid(app)

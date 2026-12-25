@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,10 +16,11 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class NativePlayerController:
     playback_state: PlaybackState
     resources: RuntimeResources
-    status: StatusController
+    status: StatusController = field(init=False)
     ui: TextualPorts
 
     def _use_win_gdi_player(self) -> bool:

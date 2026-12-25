@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -23,19 +25,19 @@ if TYPE_CHECKING:
     from m_tui.controllers.attachments import AttachmentsController
     from m_tui.controllers.conversation import ConversationController
     from m_tui.controllers.inbox import InboxController
-    from m_tui.controllers.send import SendController
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ComposerController:
-    attachments: AttachmentsController
+    attachments: AttachmentsController = field(init=False)
     composer_state: ComposerState
     conversation: ConversationController
     conversation_state: ConversationState
     inbox: InboxController
     lifecycle: LifecycleState
     resources: RuntimeResources
-    send: SendController
+    submit: Callable[[], Awaitable[None]]
     status: StatusController
     thumbnails: ThumbnailsState
     ui: TextualPorts
@@ -99,40 +101,33 @@ class ComposerController:
         event.prevent_default()
         self._set_composer_value(completed)
         composer.cursor_position = len(completed)
-        self.composer_state.drafts[self.conversation_state.selected_id] = completed
+        self._save_draft()
         self._refresh_meta_ai_hint()
         return True
 
     def _save_draft(self) -> None:
         """Park the open chat's draft text, cursor and reply target."""
+        if self.composer_state.restoring:
+            return
         if not self.lifecycle.ui_ready or self.conversation_state.selected_id is None:
             return
         composer = self.ui.query_one("#composer", Input)
-        value = composer.value
-        if value:
-            self.composer_state.drafts[self.conversation_state.selected_id] = value
-            self.composer_state.draft_cursors[self.conversation_state.selected_id] = (
-                composer.cursor_position
-            )
-        else:
-            self.composer_state.drafts.pop(self.conversation_state.selected_id, None)
-            self.composer_state.draft_cursors.pop(self.conversation_state.selected_id, None)
-        if (
-            self.composer_state.reply_target is not None
-            and self.composer_state.reply_target[0] == self.conversation_state.selected_id
-        ):
-            self.composer_state.reply_drafts[self.conversation_state.selected_id] = (
-                self.composer_state.reply_target
-            )
-        else:
-            self.composer_state.reply_drafts.pop(self.conversation_state.selected_id, None)
+        self.composer_state.save(
+            self.conversation_state.selected_id,
+            composer.value,
+            composer.cursor_position,
+            self.composer_state.reply_target,
+        )
 
     def _set_composer_value(self, value: str) -> None:
         composer = self.ui.query_one("#composer", Input)
         if composer.value == value:
             return
-        self.composer_state.pending_composer_values.append(value)
-        composer.value = value
+        self.composer_state.restoring = True
+        try:
+            composer.value = value
+        finally:
+            self.composer_state.restoring = False
 
     def _reply_quote_text(self, reply_to: ReplyTo, prefix: str = "Reply to") -> str:
         """The one place that builds reply quote text: 'prefix sender: rows'."""
@@ -175,7 +170,7 @@ class ComposerController:
     def _clear_reply_target(self) -> None:
         self.composer_state.reply_target = None
         if self.conversation_state.selected_id is not None:
-            self.composer_state.reply_drafts.pop(self.conversation_state.selected_id, None)
+            self._save_draft()
         self._update_reply_bar()
 
     def _restore_reply_draft(self) -> None:
@@ -195,7 +190,7 @@ class ComposerController:
         if not any(message.id == message_id and message.unsent for message in messages):
             return
         self.composer_state.reply_target = None
-        self.composer_state.reply_drafts.pop(thread_id, None)
+        self._save_draft()
         self._update_reply_bar()
         self.status._set_status(
             "The message was unsent; the reply target was dropped. Draft kept.",
@@ -203,11 +198,16 @@ class ComposerController:
             force=True,
         )
 
-    async def _send_submission(self, thread_id: str | None) -> None:
+    async def _send_submission(self, thread_id: str | None, token: int) -> None:
         """Run one composer submission without blocking the message pump."""
         generation = self.composer_state.send_generation
         try:
-            await self.send._send_current(_guard_already_set=True)
+            if (
+                token != self.conversation_state.open_token
+                or thread_id != self.conversation_state.selected_id
+            ):
+                return
+            await self.submit()
         finally:
             if generation == self.composer_state.send_generation:
                 self.composer_state.sending = False

@@ -77,7 +77,7 @@ async def open_alpha(app: MessengerApp, pilot, count: int = 180) -> None:
     await pilot.press("enter")
     await wait_until(
         pilot,
-        lambda: app._rendered_thread_id == "alpha"
+        lambda: app._conversation_state.rendered_thread_id == "alpha"
         and len(app._current_messages) == count,
     )
     await settle(pilot, count=5)
@@ -86,8 +86,8 @@ async def open_alpha(app: MessengerApp, pilot, count: int = 180) -> None:
 def top_widget(app: MessengerApp) -> MessageWidget | None:
     view = app.query_one("#conversation", ConversationView)
     y = view.scroll_offset.y
-    for key in app._message_window.keys:
-        widget = app._message_widgets.get(key)
+    for key in app._history_state.message_window.keys:
+        widget = app._resources._message_widgets.get(key)
         if widget is None:
             continue
         region = app._view_region(widget)
@@ -111,7 +111,7 @@ def visible_ids(app: MessengerApp) -> set[int]:
     viewport = view.scrollable_content_region
     return {
         int(widget.message_id)
-        for widget in app._message_widgets.values()
+        for widget in app._resources._message_widgets.values()
         if widget.region.overlaps(viewport)
     }
 
@@ -121,13 +121,13 @@ async def test_open_resize_append_and_return_keep_window_bounded() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot)
-        assert app._message_window.start == 100
-        assert len(app._message_widgets) == 80
+        assert app._history_state.message_window.start == 100
+        assert len(app._resources._message_widgets) == 80
         assert backend.history_calls == []
 
         await pilot.resize_terminal(90, 35)
         await settle(pilot, count=5)
-        assert app._message_window.start == 100
+        assert app._history_state.message_window.start == 100
         assert backend.history_calls == []
 
         backend.message_data["alpha"].append(
@@ -135,16 +135,16 @@ async def test_open_resize_append_and_return_keep_window_bounded() -> None:
         )
         await app._load_messages("alpha", preserve_scroll=True)
         await settle(pilot, count=5)
-        assert app._message_window.keys[0][0] == "100"
+        assert app._history_state.message_window.keys[0][0] == "100"
         assert len(app._current_messages) == 181
-        assert len(app._message_widgets) == 81
+        assert len(app._resources._message_widgets) == 81
         assert backend.history_calls == []
 
         await app._open_conversation("beta")
         await app._open_conversation("alpha")
-        await wait_until(pilot, lambda: app._rendered_thread_id == "alpha")
+        await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alpha")
         await settle(pilot, count=5)
-        assert app._message_window.start == 101
+        assert app._history_state.message_window.start == 101
         assert app.query_one("#conversation", ConversationView).is_pinned
         assert backend.history_calls == []
 
@@ -159,14 +159,14 @@ async def test_cached_growth_finishes_before_any_server_request() -> None:
         view.release_anchor()
         view.scroll_to(y=0, animate=False)
         await settle(pilot, count=5)
-        assert app._message_window.start == 100
+        assert app._history_state.message_window.start == 100
 
-        previous = app._message_window.start
+        previous = app._history_state.message_window.start
         extensions = 0
         for _ in range(1000):
             wheel(app)
             await pilot.pause(0.001)
-            current = app._message_window.start
+            current = app._history_state.message_window.start
             if current < previous:
                 extensions += 1
                 previous = current
@@ -186,7 +186,7 @@ async def test_server_page_arriving_at_top_extends_and_keeps_row() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot)
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alpha",
             app._current_messages,
             preserve_scroll=True,
@@ -206,10 +206,10 @@ async def test_server_page_arriving_at_top_extends_and_keeps_row() -> None:
         await asyncio.wait_for(backend.history_started.wait(), timeout=2)
         backend.history_release.set()
         await wait_until(pilot, lambda: backend.oldest == -20)
-        await wait_until(pilot, lambda: "alpha" not in app._history_loading)
+        await wait_until(pilot, lambda: "alpha" not in app._history_state.history_loading)
         await settle(pilot, count=8)
-        assert app._message_window.start == 0
-        assert ("-20", "", 0) in app._message_widgets
+        assert app._history_state.message_window.start == 0
+        assert ("-20", "", 0) in app._resources._message_widgets
         assert message_row(app, "0") == row_before
 
 
@@ -229,15 +229,15 @@ async def test_group_at_window_boundary_is_mounted_as_one_unit() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot, count=181)
-        assert app._message_window.start == 98
+        assert app._history_state.message_window.start == 98
         album_keys = {("album", f"attachment-{index}", 0) for index in range(98, 102)}
-        assert album_keys <= set(app._message_widgets)
+        assert album_keys <= set(app._resources._message_widgets)
         entries = app._compute_widget_keys(app._current_messages)
         units = compute_media_groups(entries)
         album_unit = next(unit for unit in units if 98 in unit)
         assert album_unit == [98, 99, 100, 101]
         assert all(
-            app._message_window.start <= index < app._message_window.end
+            app._history_state.message_window.start <= index < app._history_state.message_window.end
             for index in album_unit
         )
 
@@ -255,16 +255,16 @@ async def test_new_message_while_scrolled_up_keeps_reading_row() -> None:
         assert reference is not None
         key = reference.widget_key
         row_before = reference.region.y
-        start_before = app._message_window.keys[0]
+        start_before = app._history_state.message_window.keys[0]
 
         backend.message_data["alpha"].append(
             Message("Synthetic", "new message", id="180")
         )
         await app._load_messages("alpha", preserve_scroll=True)
         await settle(pilot, count=8)
-        assert app._message_window.keys[0] == start_before
-        assert app._message_widgets[key].region.y == row_before
-        assert ("180", "", 0) in app._message_widgets
+        assert app._history_state.message_window.keys[0] == start_before
+        assert app._resources._message_widgets[key].region.y == row_before
+        assert ("180", "", 0) in app._resources._message_widgets
         assert backend.history_calls == []
 
 
@@ -277,13 +277,13 @@ async def test_up_past_first_mounted_extends_then_selects() -> None:
         view.focus()
         app._handle_message_click(("100", "", 0), 0)
         await settle(pilot, count=3)
-        assert app._message_cursor_id == "100"
+        assert app._selection_state.message_cursor_id == "100"
 
-        app._move_message_selection(-1)
+        app._controllers.selection._move_message_selection(-1)
         await settle(pilot, count=5)
-        assert app._message_cursor_id == "99"
-        assert ("99", "", 0) in app._message_widgets
-        assert app._message_window.start == 60
+        assert app._selection_state.message_cursor_id == "99"
+        assert ("99", "", 0) in app._resources._message_widgets
+        assert app._history_state.message_window.start == 60
         assert backend.history_calls == []
 
 
@@ -292,7 +292,7 @@ async def test_idle_bottom_trim_preserves_bottom_and_selection_guard() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot)
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alpha",
             app._current_messages,
             preserve_scroll=True,
@@ -304,20 +304,20 @@ async def test_idle_bottom_trim_preserves_bottom_and_selection_guard() -> None:
         await settle(pilot, count=8)
         row_before = message_row(app, "179")
         assert row_before is not None
-        assert len(app._message_window.keys) == 180
+        assert len(app._history_state.message_window.keys) == 180
 
         app.MESSAGE_WINDOW_IDLE_SECONDS = 0.05
         app.MESSAGE_WINDOW_TRIM_THRESHOLD = 100
-        app._last_user_input_time = 0.0
-        app._user_scroll_intent_at = 0.0
-        app._schedule_window_trim("alpha")
-        await wait_until(pilot, lambda: len(app._message_window.keys) <= 80, timeout=3)
+        app._history_state.last_user_input_time = 0.0
+        app._history_state.user_scroll_intent_at = 0.0
+        app._controllers.window_controller._schedule_window_trim("alpha")
+        await wait_until(pilot, lambda: len(app._history_state.message_window.keys) <= 80, timeout=3)
         await settle(pilot, count=5)
         assert message_row(app, "179") == row_before
         assert view.scroll_y >= view.max_scroll_y
 
         app.MESSAGE_WINDOW_IDLE_SECONDS = 60.0
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alpha",
             app._current_messages,
             preserve_scroll=True,
@@ -327,12 +327,12 @@ async def test_idle_bottom_trim_preserves_bottom_and_selection_guard() -> None:
         app._select_latest_message()
         app.MESSAGE_WINDOW_IDLE_SECONDS = 0.05
         app.MESSAGE_WINDOW_TRIM_THRESHOLD = 100
-        app._last_user_input_time = 0.0
-        app._user_scroll_intent_at = 0.0
-        app._schedule_window_trim("alpha")
+        app._history_state.last_user_input_time = 0.0
+        app._history_state.user_scroll_intent_at = 0.0
+        app._controllers.window_controller._schedule_window_trim("alpha")
         await pilot.pause(0.15)
-        assert len(app._message_window.keys) == 180
-        app._cancel_window_trim()
+        assert len(app._history_state.message_window.keys) == 180
+        app._controllers.window_controller._cancel_window_trim()
 
 
 async def test_reply_and_unsend_use_full_list_after_trim() -> None:
@@ -343,21 +343,21 @@ async def test_reply_and_unsend_use_full_list_after_trim() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot)
-        assert ("0", "", 0) not in app._message_widgets
-        app._message_cursor_thread_id = "alpha"
-        app._message_cursor_id = "0"
-        await app._begin_reply()
-        assert app._reply_target is not None
-        assert app._reply_target[1] == "0"
-        app._clear_reply_target()
+        assert ("0", "", 0) not in app._resources._message_widgets
+        app._selection_state.message_cursor_thread_id = "alpha"
+        app._selection_state.message_cursor_id = "0"
+        await app._controllers.message_actions._begin_reply()
+        assert app._composer_state.reply_target is not None
+        assert app._composer_state.reply_target[1] == "0"
+        app._controllers.composer._clear_reply_target()
 
-        app._message_cursor_thread_id = "alpha"
-        app._message_cursor_id = "0"
-        await app._begin_unsend()
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        app._selection_state.message_cursor_thread_id = "alpha"
+        app._selection_state.message_cursor_id = "0"
+        await app._controllers.message_actions._begin_unsend()
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
         app.screen.query_one("#confirm", Button).press()
         await wait_until(pilot, lambda: backend.unsends == [("alpha", "0")])
-        assert ("0", "", 0) not in app._message_widgets
+        assert ("0", "", 0) not in app._resources._message_widgets
 
 
 async def test_history_hold_remounts_its_identity_if_not_mounted() -> None:
@@ -365,17 +365,17 @@ async def test_history_hold_remounts_its_identity_if_not_mounted() -> None:
     app = make_app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
         await open_alpha(app, pilot)
-        assert ("0", "", 0) not in app._message_widgets
+        assert ("0", "", 0) not in app._resources._message_widgets
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
         view.scroll_to(y=0, animate=False)
         await settle(pilot, count=5)
-        app._history_hold["alpha"] = (("0", "", 0), 0)
-        app._apply_history_hold("alpha")
+        app._history_state.history_hold["alpha"] = (("0", "", 0), 0)
+        app._controllers.history._apply_history_hold("alpha")
         await settle(pilot, count=8)
-        assert ("0", "", 0) in app._message_widgets
-        assert app._message_window.start == 0
-        assert app._history_hold.get("alpha") == (("0", "", 0), 0)
+        assert ("0", "", 0) in app._resources._message_widgets
+        assert app._history_state.message_window.start == 0
+        assert app._history_state.history_hold.get("alpha") == (("0", "", 0), 0)
 
 
 async def test_wheel_spin_through_cache_and_two_pages_frame_by_frame() -> None:
@@ -403,7 +403,7 @@ async def test_wheel_spin_through_cache_and_two_pages_frame_by_frame() -> None:
             if (
                 backend.oldest == -40
                 and backend.pages_left == 0
-                and app._message_window.start == 0
+                and app._history_state.message_window.start == 0
                 and view.scroll_y <= 0
             ):
                 break
@@ -427,7 +427,7 @@ async def test_held_up_through_cache_and_two_pages_selects_each_once() -> None:
         view = app.query_one("#conversation", ConversationView)
         view.focus()
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == "179")
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == "179")
         order = [179]
 
         for _ in range(800):
@@ -435,8 +435,8 @@ async def test_held_up_through_cache_and_two_pages_selects_each_once() -> None:
             await pilot.press("up")
             await pilot.pause(0.0005)
             if len(backend.history_calls) > previous_request_count:
-                assert app._message_window.start == 0
-            cursor = app._message_cursor_id
+                assert app._history_state.message_window.start == 0
+            cursor = app._selection_state.message_cursor_id
             if cursor is not None and int(cursor) != order[-1]:
                 order.append(int(cursor))
             if cursor == "-40" and backend.pages_left == 0:
@@ -463,7 +463,7 @@ async def test_repeated_top_keys_cross_cache_then_server(key: str) -> None:
             if (
                 backend.oldest == -40
                 and backend.pages_left == 0
-                and app._message_window.start == 0
+                and app._history_state.message_window.start == 0
                 and view.scroll_y <= 0
             ):
                 break
@@ -471,8 +471,8 @@ async def test_repeated_top_keys_cross_cache_then_server(key: str) -> None:
         assert backend.oldest == -40
         assert backend.pages_left == 0
         assert len(backend.history_calls) >= 2
-        assert app._message_window.start == 0
-        assert app._message_window.keys[0][0] == "-40"
+        assert app._history_state.message_window.start == 0
+        assert app._history_state.message_window.keys[0][0] == "-40"
         assert len(app._current_messages) == 220
 
 

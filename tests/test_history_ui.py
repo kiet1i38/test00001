@@ -274,7 +274,7 @@ async def test_trigger_up_at_oldest_message_loads_history() -> None:
         await settle(pilot)
         await pilot.press("up")
         await settle(pilot)
-        assert app._message_cursor_id == "a1"
+        assert app._selection_state.message_cursor_id == "a1"
         # Press Up again at the oldest message.
         await pilot.press("up")
         await wait_until(pilot, lambda: len(backend.history_calls) == 1)
@@ -334,7 +334,7 @@ async def test_no_parallel_requests_per_chat() -> None:
 
         # Release and let it finish.
         backend.history_release.set()
-        await wait_until(pilot, lambda: "alpha" not in app._history_loading)
+        await wait_until(pilot, lambda: "alpha" not in app._history_state.history_loading)
         await settle(pilot)
 
         # Wait out the key throttle, then a new action can trigger another load.
@@ -363,7 +363,7 @@ async def test_end_state_stops_requests() -> None:
         await wait_until(pilot, lambda: len(backend.history_calls) == 1)
         await settle(pilot)
         assert history_status_text(app) == "Start of conversation"
-        assert "alpha" in app._history_exhausted
+        assert "alpha" in app._history_state.history_exhausted
 
         # Further triggers are ignored.
         await pilot.press("pageup")
@@ -391,7 +391,7 @@ async def test_loaded_with_zero_added_shows_no_new_messages() -> None:
         await settle(pilot)
         status = history_status_text(app)
         assert "No new messages yet" in status
-        assert "alpha" not in app._history_exhausted
+        assert "alpha" not in app._history_state.history_exhausted
 
 
 @pytest.mark.asyncio
@@ -457,9 +457,9 @@ async def test_chat_switch_during_loading_ignores_response() -> None:
 
         # The late response must not touch beta's UI.
         assert app._selected_id == "beta"
-        assert app._rendered_thread_id == "beta"
+        assert app._conversation_state.rendered_thread_id == "beta"
         assert "beta msg" in log_text(app)
-        assert "alpha" not in app._history_loading
+        assert "alpha" not in app._history_state.history_loading
 
 
 @pytest.mark.asyncio
@@ -484,7 +484,7 @@ async def test_place_kept_after_prepending() -> None:
         # Select the message so we can verify selection is kept.
         await pilot.press("up")
         await settle(pilot)
-        assert app._message_cursor_id == "a1"
+        assert app._selection_state.message_cursor_id == "a1"
 
         # Trigger history load.
         await pilot.press("up")
@@ -492,7 +492,7 @@ async def test_place_kept_after_prepending() -> None:
         await settle(pilot, count=5)
 
         # Selection is preserved.
-        assert app._message_cursor_id == "a1"
+        assert app._selection_state.message_cursor_id == "a1"
         # Old messages are now present.
         text = log_text(app)
         assert "old1" in text
@@ -526,7 +526,7 @@ async def test_pin_required_then_done_continues_history() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         # PIN dialog should be visible; query within the modal screen.
         dialog = app.screen
@@ -548,7 +548,7 @@ async def test_pin_required_then_done_continues_history() -> None:
         assert backend.restore_calls == ["123456"]
 
         # Dialog closes and history continues automatically once.
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         await wait_until(pilot, lambda: len(backend.history_calls) == 2)
         await settle(pilot, count=5)
         assert backend.history_calls == ["enc", "enc"]
@@ -573,7 +573,7 @@ async def test_wrong_pin_one_call_per_enter() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         dialog = app.screen
         pin_input = dialog.query_one("#pin-input", Input)
@@ -589,7 +589,7 @@ async def test_wrong_pin_one_call_per_enter() -> None:
         )
         assert backend.restore_calls == ["111111"]
         # Dialog stays open, field cleared.
-        assert app._modal_depth == 1
+        assert app._lifecycle.modal_depth == 1
         assert pin_input.value == ""
         error_text = static_text(dialog.query_one("#pin-error", Static))
         assert "Wrong PIN" in error_text
@@ -626,7 +626,7 @@ async def test_locked_disables_input() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         dialog = app.screen
         pin_input = dialog.query_one("#pin-input", Input)
@@ -665,7 +665,7 @@ async def test_pin_never_appears_in_status_or_logs() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         dialog = app.screen
         pin_input = dialog.query_one("#pin-input", Input)
@@ -704,7 +704,7 @@ async def test_restore_error_does_not_resend_pin() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         dialog = app.screen
         pin_input = dialog.query_one("#pin-input", Input)
@@ -798,10 +798,10 @@ async def test_pin_dialog_escape_cancels() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._modal_depth == 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 0)
         assert backend.restore_calls == []
         # No automatic history retry after cancel.
         await settle(pilot, count=5)
@@ -989,7 +989,7 @@ async def test_one_wheel_spin_sends_one_request() -> None:
         # First call loads a page; the spin continues and the next request
         # hits 'end' (the fake's default), which stops further requests.
         assert backend.history_calls == ["alpha", "alpha"]
-        assert "alpha" in app._history_exhausted
+        assert "alpha" in app._history_state.history_exhausted
 
 
 @pytest.mark.asyncio
@@ -1109,7 +1109,7 @@ async def test_scrolling_while_loading_not_undone() -> None:
 
         # Release the load.
         backend.history_release.set()
-        await wait_until(pilot, lambda: "alpha" not in app._history_loading)
+        await wait_until(pilot, lambda: "alpha" not in app._history_state.history_loading)
         await settle(pilot, count=10)
 
         # The scroll position must not have been undone.
@@ -1174,8 +1174,8 @@ async def test_history_loading_flag_cleared_on_error() -> None:
 
         await pilot.press("pageup")
         await wait_until(pilot, lambda: len(backend.history_calls) == 1)
-        await wait_until(pilot, lambda: "alpha" not in app._history_loading)
-        assert "alpha" not in app._history_loading
+        await wait_until(pilot, lambda: "alpha" not in app._history_state.history_loading)
+        assert "alpha" not in app._history_state.history_loading
 
 
 @pytest.mark.asyncio
@@ -1197,7 +1197,7 @@ async def test_history_loading_flag_cleared_on_chat_switch() -> None:
 
         await pilot.press("pageup")
         await asyncio.wait_for(backend.history_started.wait(), timeout=1)
-        assert "alpha" in app._history_loading
+        assert "alpha" in app._history_state.history_loading
 
         # Switch chat while loading.
         switch_task = asyncio.create_task(app._open_conversation("beta"))
@@ -1206,7 +1206,7 @@ async def test_history_loading_flag_cleared_on_chat_switch() -> None:
         await asyncio.wait_for(switch_task, timeout=2)
         await settle(pilot, count=5)
 
-        assert "alpha" not in app._history_loading
+        assert "alpha" not in app._history_state.history_loading
 
 
 # -- item 6: empty-field PIN submit -----------------------------------------------
@@ -1230,7 +1230,7 @@ async def test_empty_pin_submit_ignored() -> None:
         view.focus()
         await settle(pilot)
         await pilot.press("pageup")
-        await wait_until(pilot, lambda: app._modal_depth == 1)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1)
 
         dialog = app.screen
         pin_input = dialog.query_one("#pin-input", Input)
@@ -1544,8 +1544,8 @@ async def test_pin_required_near_top_defers_dialog_until_at_top() -> None:
         wheel(app)
         await wait_until(pilot, lambda: len(backend.history_calls) == 1)
         await settle(pilot, count=5)
-        assert app._modal_depth == 0, "PIN dialog should not open at y > 0"
-        assert app._history_pin_deferred
+        assert app._lifecycle.modal_depth == 0, "PIN dialog should not open at y > 0"
+        assert app._history_state.history_pin_deferred
 
         # Continue spinning to reach the actual top (y <= 0).
         for _ in range(20):
@@ -1555,7 +1555,7 @@ async def test_pin_required_near_top_defers_dialog_until_at_top() -> None:
                 break
         await settle(pilot, count=5)
         # Now at the top: the deferred PIN dialog should open.
-        await wait_until(pilot, lambda: app._modal_depth == 1, timeout=3.0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth == 1, timeout=3.0)
 
 
 @pytest.mark.asyncio
@@ -1677,7 +1677,7 @@ def _content_top(app: MessengerApp) -> int:
     """
     view = app.query_one("#conversation", ConversationView)
     y = view.scroll_offset.y
-    for _k, w in app._message_widgets.items():
+    for _k, w in app._resources._message_widgets.items():
         r = app._view_region(w)
         if r.height and r.bottom > y:
             return int(w.message.id) * 2 - (r.y - y)
@@ -1890,25 +1890,25 @@ async def test_large_chat_reveals_local_history_before_network() -> None:
         await settle(pilot, count=5)
         view = app.query_one("#conversation", ConversationView)
         assert len(app._current_messages) == 500
-        assert 0 < len(app._message_widgets) < 100
-        assert ("m499", "", 0) in app._message_widgets
-        app._history_exhausted.add("alpha")
+        assert 0 < len(app._resources._message_widgets) < 100
+        assert ("m499", "", 0) in app._resources._message_widgets
+        app._history_state.history_exhausted.add("alpha")
         view.release_anchor()
         view.scroll_to(y=1, animate=False, immediate=True)
         await settle(pilot)
-        start = app._message_window.start
-        held = app._message_widgets[(f"m{start}", "", 0)]
+        start = app._history_state.message_window.start
+        held = app._resources._message_widgets[(f"m{start}", "", 0)]
         y = held.region.y
         app._maybe_load_history_near_top()
         await settle(pilot, count=6)
-        assert app._message_window.start < start
+        assert app._history_state.message_window.start < start
         assert held.region.y == y
         assert not backend.history_calls
-        app._message_cursor_thread_id = "alpha"
-        app._message_cursor_id = "m1"
-        app._render_messages(
+        app._selection_state.message_cursor_thread_id = "alpha"
+        app._selection_state.message_cursor_id = "m1"
+        app._controllers.messages._render_messages(
             "alpha", app._current_messages, preserve_scroll=True, force=True, window_ensure=("m1", "", 0)
         )
         await settle(pilot)
-        assert app._message_widgets[("m1", "", 0)]._selected
-        assert app._message_window.start <= 1
+        assert app._resources._message_widgets[("m1", "", 0)]._selected
+        assert app._history_state.message_window.start <= 1

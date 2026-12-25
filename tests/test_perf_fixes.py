@@ -208,7 +208,7 @@ async def test_search_field_is_layout_free_and_still_filters() -> None:
             await pilot.press(ch)
         await settle(pilot)
         assert search.value == "alp"
-        visible = [c for c in app._visible_conversations]
+        visible = [c for c in app._conversation_state.visible_conversations]
         assert [c.id for c in visible] == ["alpha"]
 
 
@@ -225,7 +225,7 @@ async def test_first_paint_before_slow_start() -> None:
         await pilot.pause(0.3)
         paint_at = time.monotonic() - started_at
         # The UI is already up while the backend is still starting.
-        assert app._ui_ready
+        assert app._lifecycle.ui_ready
         assert not backend.started
         assert paint_at < 1.5, f"first paint took {paint_at:.2f}s"
         shown = status_text(app)
@@ -235,7 +235,7 @@ async def test_first_paint_before_slow_start() -> None:
         conversation = app.query_one("#conversation")
         assert any("Select a conversation" in static_text(s) for s in conversation.query(Static))
         # The first refresh completes only after the slow start finishes.
-        await wait_until(pilot, lambda: backend.started and bool(app._conversations), timeout=8)
+        await wait_until(pilot, lambda: backend.started and bool(app._conversation_state.conversations), timeout=8)
         assert backend.conversation_calls == 1
         assert backend.start_calls == 1
 
@@ -402,7 +402,7 @@ async def test_chat_switches_free_closed_chat_widgets(monkeypatch) -> None:
         await app._open_conversation("alpha")
         await settle(pilot)
         leaving: list[weakref.ref] = [
-            weakref.ref(w) for w in app._message_widgets.values()
+            weakref.ref(w) for w in app._resources._message_widgets.values()
         ]
         counts: dict[str, list[int]] = {"alpha": [], "beta": []}
         for i in range(10):
@@ -428,7 +428,7 @@ async def test_chat_switches_free_closed_chat_widgets(monkeypatch) -> None:
             # Count live widgets with everything thawed, same-parity compare.
             live = sum(1 for o in gc.get_objects() if isinstance(o, MessageWidget))
             counts[thread].append(live)
-            leaving = [weakref.ref(w) for w in app._message_widgets.values()]
+            leaving = [weakref.ref(w) for w in app._resources._message_widgets.values()]
         for thread, values in counts.items():
             assert len(values) == 5
             assert len(set(values)) == 1, f"{thread} live widget counts grew: {values}"
@@ -451,7 +451,7 @@ async def test_idle_polls_without_dirty_run_zero_collections(monkeypatch) -> Non
             # Six simulated idle polls with nothing dirty: zero collections.
             for _ in range(6):
                 before = len(full_collects)
-                app._gc_on_dirty_timer()
+                app._controllers.memory._gc_on_dirty_timer()
                 assert len(full_collects) == before
                 await pilot.pause()
             assert full_collects == []
@@ -460,7 +460,7 @@ async def test_idle_polls_without_dirty_run_zero_collections(monkeypatch) -> Non
             await app._open_conversation("alpha")
             await settle(pilot)
             assert gc_tune.is_dirty()
-            app._gc_on_dirty_timer()
+            app._controllers.memory._gc_on_dirty_timer()
             await settle(pilot)
             assert len(full_collects) >= 1
             assert not gc_tune.is_dirty()
@@ -468,7 +468,7 @@ async def test_idle_polls_without_dirty_run_zero_collections(monkeypatch) -> Non
             settled_count = len(full_collects)
             for _ in range(5):
                 before = len(full_collects)
-                app._gc_on_dirty_timer()
+                app._controllers.memory._gc_on_dirty_timer()
                 assert len(full_collects) == before
                 await pilot.pause()
             assert len(full_collects) == settled_count
@@ -588,34 +588,34 @@ async def test_inline_decode_sized_to_shown_box_and_redecodes_on_growth(
         await settle(pilot)
         await app._open_conversation("alpha")
         key = media_cache_key("alpha", "att1")
-        await wait_until(pilot, lambda: key in app._media_images, timeout=10)
+        await wait_until(pilot, lambda: key in app._media_state.media_images, timeout=10)
         await settle(pilot)
-        first_box = app._media_decode_box.get(key)
-        first_size = app._media_images[key].size
+        first_box = app._media_state.media_decode_box.get(key)
+        first_size = app._media_state.media_images[key].size
         assert first_box is not None
         # Decoded near the shown size, not at full resolution.
         assert first_size[0] <= first_box[0] and first_size[1] <= first_box[1]
         assert first_size[0] < 1600 or first_size[1] < 1200
         first_decodes = decodes
         # No growth: re-checking changes nothing (no extra decodes).
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await settle(pilot)
         assert decodes == first_decodes
         # The terminal's cells grow: the stored picture is now too small.
         monkeypatch.setattr(terminal, "get_cell_size", lambda: terminal.CellSize(20, 40))
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await wait_until(pilot, lambda: decodes > first_decodes, timeout=10)
         await settle(pilot)
-        new_box = app._media_decode_box.get(key)
+        new_box = app._media_state.media_decode_box.get(key)
         assert new_box is not None
         assert new_box[0] > first_box[0] or new_box[1] > first_box[1]
-        new_size = app._media_images[key].size
+        new_size = app._media_state.media_images[key].size
         assert new_size[0] >= first_size[0] and new_size[1] >= first_size[1]
         # Once re-decoded at the new size it settles: no decode loop.
         settled = decodes
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await settle(pilot)
-        app._recompute_media_wanted()
+        app._controllers.viewport._recompute_media_wanted()
         await settle(pilot)
         assert decodes == settled
 
@@ -631,22 +631,22 @@ def test_malloc_trim_is_safe_and_rate_limited(monkeypatch) -> None:
             await settle(pilot)
             # A burst of evictions: one trim runs now, the rest arm one
             # trailing trim instead of being dropped.
-            app._schedule_malloc_trim()
-            app._schedule_malloc_trim()
-            app._schedule_malloc_trim()
+            app._controllers.memory._schedule_malloc_trim()
+            app._controllers.memory._schedule_malloc_trim()
+            app._controllers.memory._schedule_malloc_trim()
             await pilot.pause(0.3)
             assert len(calls) == 1, "malloc_trim is not rate-limited"
-            assert app._malloc_trim_pending, "no trailing trim armed"
+            assert app._lifecycle.malloc_trim_pending, "no trailing trim armed"
             assert app._malloc_trim_task is not None, "task reference not kept"
             # Simulate the trailing timer after the rate window passed.
             if app._malloc_trim_timer is not None:
                 app._malloc_trim_timer.stop()
                 app._malloc_trim_timer = None
             monkeypatch.setattr(app, "_last_malloc_trim", 0.0)
-            app._on_malloc_trim_timer()
+            app._controllers.memory._on_malloc_trim_timer()
             await pilot.pause(0.3)
             assert len(calls) == 2, "the trailing trim was lost"
-            assert not app._malloc_trim_pending
+            assert not app._lifecycle.malloc_trim_pending
             task = app._malloc_trim_task
         # Shutdown cancels the kept task reference and stops the timers.
         assert app._malloc_trim_task is None

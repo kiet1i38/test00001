@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -45,9 +46,10 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ConversationController:
-    attachments: AttachmentsController
-    composer: ComposerController
+    attachments: AttachmentsController = field(init=False)
+    composer: ComposerController = field(init=False)
     composer_state: ComposerState
     conversation_state: ConversationState
     downloads: DownloadsState

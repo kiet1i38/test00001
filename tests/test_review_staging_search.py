@@ -62,9 +62,9 @@ async def wait_until(pilot, predicate, timeout: float = 5.0) -> None:
 
 
 async def open_chat(app: MessengerApp, pilot, thread_id: str) -> None:
-    await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+    await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
     await app._open_conversation(thread_id)
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
@@ -138,9 +138,9 @@ def _wayland_which(name: str) -> str | None:
 
 def make_app_with_clipboard(text: str) -> MessengerApp:
     app = make_app(DemoBackend())
-    app._clipboard_runner = _text_only_runner(text)
-    app._clipboard_environ = {"WAYLAND_DISPLAY": "wayland-0"}
-    app._clipboard_which = _wayland_which
+    app._resources._clipboard_runner = _text_only_runner(text)
+    app._resources._clipboard_environ = {"WAYLAND_DISPLAY": "wayland-0"}
+    app._resources._clipboard_which = _wayland_which
     return app
 
 
@@ -228,7 +228,7 @@ async def test_stage_then_view_once_then_stage_more_shows_mixed_summary(
         await pilot.press("enter")
         await wait_until(
             pilot,
-            lambda: not app._staging.has_items("design") and not app._transferring,
+            lambda: not app._staging.has_items("design") and not app._composer_state.transferring,
         )
         await settle(pilot)
         messages = await app.backend.messages("design")
@@ -438,18 +438,18 @@ async def test_enter_opens_the_highlighted_match() -> None:
     app = make_app(DemoBackend())
 
     async with app.run_test(size=(110, 32)) as pilot:
-        await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+        await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
         await pilot.press("/")
         await wait_until(pilot, lambda: app.focused is app.query_one("#search", Input))
         await pilot.press("a")
         await settle(pilot)
-        assert len(app._visible_conversations) > 1
+        assert len(app._conversation_state.visible_conversations) > 1
 
         await pilot.press("down")
         await settle(pilot)
-        highlighted = app._highlighted_id
+        highlighted = app._conversation_state.highlighted_id
         assert highlighted is not None
-        assert highlighted != str(app._visible_conversations[0].id)
+        assert highlighted != str(app._conversation_state.visible_conversations[0].id)
 
         await pilot.press("enter")
         await wait_until(pilot, lambda: app._selected_id is not None)
@@ -461,7 +461,7 @@ async def test_up_and_down_move_the_search_highlight() -> None:
     app = make_app(DemoBackend())
 
     async with app.run_test(size=(110, 32)) as pilot:
-        await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+        await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
         await pilot.press("/")
         await wait_until(pilot, lambda: app.focused is app.query_one("#search", Input))
         await pilot.press("a")
@@ -469,17 +469,17 @@ async def test_up_and_down_move_the_search_highlight() -> None:
         inbox = app.query_one("#inbox")
         assert inbox.index == 0
 
-        first = app._highlighted_id
+        first = app._conversation_state.highlighted_id
         await pilot.press("down")
         await settle(pilot)
         assert inbox.index == 1
-        assert app._highlighted_id != first
-        second = app._highlighted_id
+        assert app._conversation_state.highlighted_id != first
+        second = app._conversation_state.highlighted_id
 
         await pilot.press("up")
         await settle(pilot)
         assert inbox.index == 0
-        assert app._highlighted_id == first
+        assert app._conversation_state.highlighted_id == first
         assert second != first
 
         # Up at the top stays put instead of wrapping.
@@ -492,7 +492,7 @@ async def test_typing_resets_the_highlight_to_the_first_match() -> None:
     app = make_app(DemoBackend())
 
     async with app.run_test(size=(110, 32)) as pilot:
-        await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+        await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
         await pilot.press("/")
         await wait_until(pilot, lambda: app.focused is app.query_one("#search", Input))
         await pilot.press("a")
@@ -504,7 +504,7 @@ async def test_typing_resets_the_highlight_to_the_first_match() -> None:
         await pilot.press("l")
         await settle(pilot)
         assert app.query_one("#inbox").index == 0
-        assert app._highlighted_id == str(app._visible_conversations[0].id)
+        assert app._conversation_state.highlighted_id == str(app._conversation_state.visible_conversations[0].id)
 
 
 async def test_background_refresh_keeps_the_highlighted_chat() -> None:
@@ -512,27 +512,27 @@ async def test_background_refresh_keeps_the_highlighted_chat() -> None:
     backend = app.backend
 
     async with app.run_test(size=(110, 32)) as pilot:
-        await wait_until(pilot, lambda: len(app._visible_conversations) > 0)
+        await wait_until(pilot, lambda: len(app._conversation_state.visible_conversations) > 0)
         await pilot.press("/")
         await wait_until(pilot, lambda: app.focused is app.query_one("#search", Input))
         await pilot.press("a")
         await settle(pilot)
         await pilot.press("down")
         await settle(pilot)
-        highlighted = app._highlighted_id
+        highlighted = app._conversation_state.highlighted_id
         assert highlighted is not None
-        assert highlighted != str(app._visible_conversations[0].id)
+        assert highlighted != str(app._conversation_state.visible_conversations[0].id)
 
         # A new message reorders the inbox under a running refresh.
         await backend.send("alice", "a fresh message bumps alice to the top")
-        await app._refresh_conversations()
+        await app._controllers.refresh._refresh_conversations()
         await settle(pilot)
 
-        assert app._highlighted_id == highlighted
+        assert app._conversation_state.highlighted_id == highlighted
         inbox = app.query_one("#inbox")
         item = inbox.children[inbox.index]
         assert item.conversation_id == highlighted
-        assert app._visible_conversations[0].id == "alice"
+        assert app._conversation_state.visible_conversations[0].id == "alice"
 
 
 # ---------------------------------------------------------------------------
@@ -552,17 +552,17 @@ async def test_reply_target_and_cursor_survive_a_chat_switch() -> None:
         await settle(pilot)
 
         await pilot.press("up", "r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
-        target = app._reply_target
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
+        target = app._composer_state.reply_target
         assert target is not None
 
         await open_chat(app, pilot, "bob")
-        assert app._reply_target is None
+        assert app._composer_state.reply_target is None
         assert composer.value == ""
 
         await open_chat(app, pilot, "alice")
-        assert app._reply_target is not None
-        assert app._reply_target[1] == target[1]
+        assert app._composer_state.reply_target is not None
+        assert app._composer_state.reply_target[1] == target[1]
         assert composer.value == "draft text for alice"
         assert composer.cursor_position == 4
 
@@ -573,17 +573,17 @@ async def test_unsent_message_drops_the_saved_reply_target() -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await open_chat(app, pilot, "alice")
         own = next(m for m in app._current_messages if m.from_me)
-        app._reply_target = (
+        app._composer_state.reply_target = (
             "alice",
             own.id,
             ReplyTo(sender=str(own.sender), text=str(own.text), id=own.id),
         )
-        app._reply_drafts["alice"] = app._reply_target
+        app._composer_state.reply_drafts["alice"] = app._composer_state.reply_target
 
-        await app._perform_message_action("alice", own.id, "unsend")
+        await app._controllers.message_actions._perform_message_action("alice", own.id, "unsend")
         await settle(pilot)
-        assert app._reply_target is None
-        assert "alice" not in app._reply_drafts
+        assert app._composer_state.reply_target is None
+        assert "alice" not in app._composer_state.reply_drafts
 
 
 async def test_attachment_send_keeps_an_armed_reply_and_says_so(
@@ -596,19 +596,19 @@ async def test_attachment_send_keeps_an_armed_reply_and_says_so(
     async with app.run_test(size=(100, 32)) as pilot:
         await open_chat(app, pilot, "alice")
         await pilot.press("up", "r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
-        target = app._reply_target
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
+        target = app._composer_state.reply_target
 
         await stage_files(app, pilot, [path])
         await settle(pilot)
         await pilot.press("enter")
         await wait_until(
-            pilot, lambda: not app._staging.has_items("alice") and not app._transferring
+            pilot, lambda: not app._staging.has_items("alice") and not app._composer_state.transferring
         )
         await settle(pilot)
 
-        assert app._reply_target is not None, "reply must stay armed"
-        assert app._reply_target[1] == target[1]
+        assert app._composer_state.reply_target is not None, "reply must stay armed"
+        assert app._composer_state.reply_target[1] == target[1]
         assert "Attachment sent; the reply still waits for text." in status_text(app)
 
 

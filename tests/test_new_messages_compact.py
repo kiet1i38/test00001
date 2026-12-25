@@ -55,7 +55,7 @@ async def open_alpha(
     await pilot.press("enter")
     await wait_until(
         pilot,
-        lambda: app._rendered_thread_id == "alpha"
+        lambda: app._conversation_state.rendered_thread_id == "alpha"
         and len(app._current_messages) == count,
     )
     await settle(pilot, count=5)
@@ -89,7 +89,7 @@ async def arrive(
         Message("Alice", text, id=f"late-{base + offset}")
         for offset, text in enumerate(texts)
     )
-    await app._refresh_all()
+    await app._controllers.refresh._refresh_all()
     await settle(pilot, count=4)
 
 
@@ -144,7 +144,7 @@ async def test_arrival_while_scrolled_up_shows_badge_without_moving_reader() -> 
         await arrive(app, pilot, backend, "late one")
 
         strip = badge(app)
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
         assert strip.count == 1
         assert strip.display is True
         assert static_text(strip) == "↓ 1 new"
@@ -166,7 +166,7 @@ async def test_click_jumps_to_newest_and_clears_the_badge() -> None:
         await pilot.click("#new-messages")
         await settle(pilot, count=6)
 
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert badge(app).display is False
         assert view.scroll_offset.y >= view.max_scroll_y
 
@@ -180,7 +180,7 @@ async def test_end_key_jumps_and_ctrl_end_works_without_message_focus() -> None:
         view = await open_alpha(app, pilot)
         await scroll_up(app, pilot)
         await arrive(app, pilot, backend, "late one")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         # End in the message log already scrolls down; it also retires
         # the badge so the count cannot outlive the jump.
@@ -188,18 +188,18 @@ async def test_end_key_jumps_and_ctrl_end_works_without_message_focus() -> None:
         await settle(pilot)
         await pilot.press("end")
         await settle(pilot, count=5)
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert view.scroll_offset.y >= view.max_scroll_y
 
         # Ctrl+End reaches the newest message from the composer too.
         await scroll_up(app, pilot)
         await arrive(app, pilot, backend, "late two")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
         app.query_one("#composer", Input).focus()
         await settle(pilot)
         await pilot.press("ctrl+end")
         await settle(pilot, count=5)
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert view.scroll_offset.y >= view.max_scroll_y
 
 
@@ -212,7 +212,7 @@ async def test_scrolling_back_to_the_bottom_clears_the_badge() -> None:
         view = await open_alpha(app, pilot)
         await scroll_up(app, pilot)
         await arrive(app, pilot, backend, "late one")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         # Wheel down to the newest message instead of jumping.
         for _ in range(40):
@@ -220,7 +220,7 @@ async def test_scrolling_back_to_the_bottom_clears_the_badge() -> None:
         await settle(pilot, count=5)
 
         assert view.scroll_offset.y >= view.max_scroll_y
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert badge(app).display is False
 
 
@@ -233,7 +233,7 @@ async def test_switching_chats_drops_the_count() -> None:
         await open_alpha(app, pilot)
         await scroll_up(app, pilot)
         await arrive(app, pilot, backend, "late one")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         # Wide window: Esc leaves the chat from the composer and lands in the
         # inbox, exactly as it does in the narrow one-pane layout.
@@ -242,8 +242,8 @@ async def test_switching_chats_drops_the_count() -> None:
         await settle(pilot, count=4)
 
         assert app._selected_id is None
-        assert app._new_message_ids == {}
-        assert app._pending_new_message_count() == 0
+        assert app._conversation_state.new_message_ids == {}
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert badge(app).display is False
 
 
@@ -257,18 +257,18 @@ async def test_counts_are_unique_and_ignore_history_pages_and_own_messages() -> 
         await scroll_up(app, pilot)
 
         await arrive(app, pilot, backend, "late one")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         # A refresh that brings the same message again is not an arrival.
         await app._load_messages("alpha", preserve_scroll=True)
         await settle(pilot, count=3)
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         await settle(pilot, count=3)
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         # Two more arrivals count once each.
         await arrive(app, pilot, backend, "late two", "late three")
-        assert app._pending_new_message_count() == 3
+        assert app._controllers.new_messages._pending_new_message_count() == 3
 
         # An older page is prepended, exactly as a history load does.
         backend.message_data["alpha"] = [
@@ -277,7 +277,7 @@ async def test_counts_are_unique_and_ignore_history_pages_and_own_messages() -> 
         ] + backend.message_data["alpha"]
         await app._load_messages("alpha", preserve_scroll=True)
         await settle(pilot, count=3)
-        assert app._pending_new_message_count() == 3
+        assert app._controllers.new_messages._pending_new_message_count() == 3
 
         # The reader's own message is not a new arrival for them.
         backend.message_data["alpha"].append(
@@ -285,7 +285,7 @@ async def test_counts_are_unique_and_ignore_history_pages_and_own_messages() -> 
         )
         await app._load_messages("alpha", preserve_scroll=True)
         await settle(pilot, count=3)
-        assert app._pending_new_message_count() == 3
+        assert app._controllers.new_messages._pending_new_message_count() == 3
 
 
 @pytest.mark.asyncio
@@ -299,7 +299,7 @@ async def test_no_badge_while_the_newest_message_is_on_screen() -> None:
 
         await arrive(app, pilot, backend, "late one")
 
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert badge(app).display is False
 
 
@@ -351,16 +351,16 @@ async def test_badge_counts_while_an_older_message_is_selected() -> None:
         await select_above_bottom(app, pilot)
 
         newest = app._current_messages[-1].id
-        assert app._message_cursor_id is not None
-        assert app._message_cursor_id != newest
+        assert app._selection_state.message_cursor_id is not None
+        assert app._selection_state.message_cursor_id != newest
 
         await arrive(app, pilot, backend, "late one")
 
         # A selection is not a view of the newest row.
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
         assert badge(app).display is True
-        assert app._message_cursor_id is not None
-        assert app._message_cursor_id != newest
+        assert app._selection_state.message_cursor_id is not None
+        assert app._selection_state.message_cursor_id != newest
 
 
 @pytest.mark.asyncio
@@ -373,16 +373,16 @@ async def test_jump_clears_an_offscreen_selection() -> None:
         view.focus()
         await settle(pilot)
         await select_above_bottom(app, pilot)
-        assert app._message_cursor_id is not None
+        assert app._selection_state.message_cursor_id is not None
 
         await arrive(app, pilot, backend, "late one")
-        assert app._pending_new_message_count() == 1
+        assert app._controllers.new_messages._pending_new_message_count() == 1
 
         await pilot.press("ctrl+end")
         await settle(pilot, count=6)
 
-        assert app._message_cursor_id is None
-        assert app._pending_new_message_count() == 0
+        assert app._selection_state.message_cursor_id is None
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert view.scroll_offset.y >= view.max_scroll_y
 
 
@@ -397,7 +397,7 @@ async def test_jump_reaches_the_newest_row_in_a_long_chat() -> None:
         app._mark_user_scroll_intent()
         # Let the bounded window trim towards the reader while they are far
         # above the newest message.
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alpha",
             app._current_messages,
             preserve_scroll=True,
@@ -412,7 +412,7 @@ async def test_jump_reaches_the_newest_row_in_a_long_chat() -> None:
 
         entries = app._compute_widget_keys(app._current_messages)
         newest = app._current_messages[-1]
-        assert app._message_window.end == len(entries)
+        assert app._history_state.message_window.end == len(entries)
         assert view.scroll_offset.y >= view.max_scroll_y
         assert any(
             widget.message_id == newest.id
@@ -490,5 +490,5 @@ async def test_history_load_never_feeds_the_badge() -> None:
         await wait_until(pilot, lambda: len(backend.history_calls) >= 1)
         await settle(pilot, count=4)
 
-        assert app._pending_new_message_count() == 0
+        assert app._controllers.new_messages._pending_new_message_count() == 0
         assert badge(app).display is False

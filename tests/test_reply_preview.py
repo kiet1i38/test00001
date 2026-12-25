@@ -106,7 +106,7 @@ async def _until(pilot, predicate, timeout: float = 15.0) -> None:
 async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await pilot.pause(0.1)
     await app._open_conversation(thread)
-    await _until(pilot, lambda: app._rendered_thread_id == thread)
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == thread)
 
 
 def _plain(static: Static) -> str:
@@ -123,9 +123,9 @@ def _single(widget: MessageWidget, css_class: str) -> Static:
 
 async def _widget(app: MessengerApp, pilot, message_id: str, attachment_id: str):
     await _until(
-        pilot, lambda: (message_id, attachment_id, 0) in app._message_widgets
+        pilot, lambda: (message_id, attachment_id, 0) in app._resources._message_widgets
     )
-    return app._message_widgets[(message_id, attachment_id, 0)]
+    return app._resources._message_widgets[(message_id, attachment_id, 0)]
 
 
 async def _quote(pilot, widget: MessageWidget) -> str:
@@ -190,8 +190,8 @@ async def test_album_group_quote_shows_photo(tmp_path) -> None:
     app = _app(_Backend(messages, {"a1": first, "a2": second}))
     async with app.run_test(size=(80, 24)) as pilot:
         await _open(app, pilot)
-        await _until(pilot, lambda: bool(app._media_groups))
-        group = app._media_groups[0]
+        await _until(pilot, lambda: bool(app._resources._media_groups))
+        group = app._resources._media_groups[0]
         await _until(
             pilot, lambda: any(c.has_class("group-quote") for c in group.children)
         )
@@ -211,12 +211,12 @@ async def test_composer_reply_bar_shows_photo(tmp_path) -> None:
         await _open(app, pilot)
         await _widget(app, pilot, "m1", "a1")
         # A reply target restored from the network still carries the caption.
-        app._reply_target = (
+        app._composer_state.reply_target = (
             "t1",
             "m1",
             ReplyTo(sender="Ann", text="Shared an image: image.jpg"),
         )
-        app._update_reply_bar()
+        app._controllers.composer._update_reply_bar()
         await pilot.pause(0.05)
         bar = app.query_one("#reply-bar", Static)
         assert bar.has_class("visible")
@@ -226,12 +226,12 @@ async def test_composer_reply_bar_shows_photo(tmp_path) -> None:
         assert "image.jpg" not in text
 
         # A real caption is shown exactly as written.
-        app._reply_target = (
+        app._composer_state.reply_target = (
             "t1",
             "m1",
             ReplyTo(sender="Ann", text="Sunset at the beach"),
         )
-        app._update_reply_bar()
+        app._controllers.composer._update_reply_bar()
         await pilot.pause(0.05)
         assert _plain(bar) == "Replying to Ann: Sunset at the beach"
         assert app.query_one("#conversation", ConversationView) is not None

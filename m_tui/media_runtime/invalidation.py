@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.media import delete_cached_media, media_cache_key
@@ -16,14 +17,15 @@ if TYPE_CHECKING:
     from m_tui.media_runtime.size_cache import SizeCacheController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class InvalidationController:
     downloads: DownloadsState
     media_state: MediaState
-    playback: PlaybackController
+    playback: PlaybackController = field(init=False)
     resources: RuntimeResources
     size_cache: SizeCacheController
     thumbnails: ThumbnailsState
-    viewer: ViewerController
+    viewer: ViewerController = field(init=False)
     viewport_state: ViewportState
 
     def _invalidate_media_for_unsent(self, thread_id: str, message: Message) -> None:

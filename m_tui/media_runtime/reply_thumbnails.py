@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,15 +41,16 @@ if TYPE_CHECKING:
     from m_tui.media_runtime.size_cache import SizeCacheController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ReplyThumbnailsController:
-    composer: ComposerController
+    composer: ComposerController = field(init=False)
     conversation_state: ConversationState
     disk_cache: DiskCacheController
     downloads: DownloadsState
     lifecycle: LifecycleState
-    media_layout: LayoutController
+    media_layout: LayoutController = field(init=False)
     media_state: MediaState
-    queue: QueueController
+    queue: QueueController = field(init=False)
     resources: RuntimeResources
     size_cache: SizeCacheController
     thumbnails: ThumbnailsState

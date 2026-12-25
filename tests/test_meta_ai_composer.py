@@ -134,7 +134,7 @@ async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await app._open_conversation(thread)
     await _until(
         pilot,
-        lambda: app._rendered_thread_id == thread and not app._loading_messages,
+        lambda: app._conversation_state.rendered_thread_id == thread and not app._conversation_state.loading_messages,
     )
 
 
@@ -150,7 +150,7 @@ async def _composer(app: MessengerApp, pilot, value: str) -> Input:
 async def _select_latest(app: MessengerApp, pilot) -> str:
     target = app._current_messages[-1].id
     await pilot.press("up")
-    await _until(pilot, lambda: app._message_cursor_id == target)
+    await _until(pilot, lambda: app._selection_state.message_cursor_id == target)
     return target
 
 
@@ -334,7 +334,7 @@ async def test_the_notice_shows_next_to_staged_attachments(tmp_path: Path, size)
     note.write_text("doc", encoding="utf-8")
     async with app.run_test(size=size) as pilot:
         await _open(app, pilot)
-        app._stage_paths_for_thread("t1", [note])
+        app._controllers.attachments._stage_paths_for_thread("t1", [note])
         await pilot.pause(0.05)
         assert app._staging.has_items("t1")
 
@@ -357,7 +357,7 @@ async def test_a_failed_meta_ai_summon_is_shown_after_the_refresh() -> None:
     app = _app(backend)
     async with app.run_test(size=(110, 32)) as pilot:
         await _open(app, pilot)
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         await pilot.pause(0.05)
 
         assert "Message sent, but Meta AI could not be asked." in _status(app)

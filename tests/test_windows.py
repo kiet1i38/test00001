@@ -167,9 +167,9 @@ async def test_windows_alt_v_empty_paste_and_wt_ctrl_v_fallback(monkeypatch):
         return ClipboardRunResult(returncode=1)
 
     app = MessengerApp(backend=DemoBackend())
-    app._clipboard_runner = fake_runner
-    app._clipboard_environ = {"WAYLAND_DISPLAY": "wayland-0"}
-    app._clipboard_which = lambda name: "/usr/bin/wl-paste" if name == "wl-paste" else None
+    app._resources._clipboard_runner = fake_runner
+    app._resources._clipboard_environ = {"WAYLAND_DISPLAY": "wayland-0"}
+    app._resources._clipboard_which = lambda name: "/usr/bin/wl-paste" if name == "wl-paste" else None
 
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause(0.2)
@@ -194,8 +194,8 @@ async def test_windows_alt_v_empty_paste_and_wt_ctrl_v_fallback(monkeypatch):
         #    and WT swallowed Ctrl+V (no Textual paste event arrived).
         monkeypatch.setattr(app_mod, "is_windows_terminal_foreground", lambda: True)
         monkeypatch.setattr(app_mod, "windows_clipboard_has_non_text_media", lambda: True)
-        app._win_ctrl_v_down = False
-        app._app_focused = True
+        app._composer_state.win_ctrl_v_down = False
+        app._lifecycle.app_focused = True
         monkeypatch.setattr(app_mod, "is_windows_ctrl_v_pressed", lambda: True)
         app._poll_windows_ctrl_v()
         await asyncio.sleep(0.09)
@@ -203,7 +203,7 @@ async def test_windows_alt_v_empty_paste_and_wt_ctrl_v_fallback(monkeypatch):
         assert len(app._staging.items(app._selected_id)) == 3
 
         # 4. Does NOT fire when tab is blurred (e.g. another WT tab).
-        app._win_ctrl_v_down = False
+        app._composer_state.win_ctrl_v_down = False
         app.on_app_blur(events.AppBlur())
         app._poll_windows_ctrl_v()
         await asyncio.sleep(0.09)
@@ -212,7 +212,7 @@ async def test_windows_alt_v_empty_paste_and_wt_ctrl_v_fallback(monkeypatch):
 
         # 5. Does NOT double-fire if Textual handled a Paste during the grace window.
         app.on_app_focus(events.AppFocus())
-        app._win_ctrl_v_down = False
+        app._composer_state.win_ctrl_v_down = False
         app._poll_windows_ctrl_v()
         app._handle_paste_event("hello")
         await asyncio.sleep(0.09)

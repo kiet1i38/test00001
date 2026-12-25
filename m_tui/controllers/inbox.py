@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -23,10 +24,11 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class InboxController:
-    composer: ComposerController
+    composer: ComposerController = field(init=False)
     composer_state: ComposerState
-    conversation: ConversationController
+    conversation: ConversationController = field(init=False)
     conversation_state: ConversationState
     lifecycle: LifecycleState
     resources: RuntimeResources

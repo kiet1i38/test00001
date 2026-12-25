@@ -56,7 +56,7 @@ async def wait_until(pilot, predicate, timeout: float = 3.0) -> None:
 async def open_thread(app: MessengerApp, pilot, thread_id: str) -> None:
     await settle(pilot)
     await app._open_conversation(thread_id)
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
@@ -108,7 +108,7 @@ async def test_own_media_is_auto_downloaded(tmp_path, monkeypatch):
         src = tmp_path / "own.png"
         src.write_bytes(png)
         await backend.send_attachment("alice", str(src), image=True)
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
         # Our own image should be eligible for auto-download.
         own_msgs = [m for m in app._current_messages if m.from_me and m.attachment_id]
@@ -134,10 +134,10 @@ async def test_album_widgets_have_unique_keys(tmp_path, monkeypatch):
             Msg(sender="Alice", text="photo1", id="album-1", attachment_id="att-1", attachment_kind="image"),
             Msg(sender="Alice", text="photo2", id="album-1", attachment_id="att-2", attachment_kind="image"),
         ]
-        app._render_messages("alice", album_msgs, force=True)
+        app._controllers.messages._render_messages("alice", album_msgs, force=True)
         await settle(pilot)
         # Two widgets with different keys.
-        keys = list(app._message_widgets.keys())
+        keys = list(app._resources._message_widgets.keys())
         assert len(keys) == 2
         assert keys[0] != keys[1]
         assert keys[0][0] == "album-1"  # same message id
@@ -158,26 +158,26 @@ async def test_album_left_right_navigation(tmp_path, monkeypatch):
             Msg(sender="Alice", text="p2", id="alb", attachment_id="a2", attachment_kind="image"),
             Msg(sender="Alice", text="p3", id="alb", attachment_id="a3", attachment_kind="image"),
         ]
-        app._render_messages("alice", album_msgs, force=True)
+        app._controllers.messages._render_messages("alice", album_msgs, force=True)
         await settle(pilot)
-        app._message_cursor_thread_id = "alice"
-        app._message_cursor_id = "alb"
-        app._album_cursor["alb"] = 0
+        app._selection_state.message_cursor_thread_id = "alice"
+        app._selection_state.message_cursor_id = "alb"
+        app._selection_state.album_cursor["alb"] = 0
         app.query_one("#conversation", ConversationView).focus()
         await settle(pilot)
 
         # Right moves to part 2.
-        app._move_album_selection(1)
-        assert app._album_cursor["alb"] == 1
+        app._controllers.selection._move_album_selection(1)
+        assert app._selection_state.album_cursor["alb"] == 1
         # Right again to part 3.
-        app._move_album_selection(1)
-        assert app._album_cursor["alb"] == 2
+        app._controllers.selection._move_album_selection(1)
+        assert app._selection_state.album_cursor["alb"] == 2
         # Right at the end stays.
-        app._move_album_selection(1)
-        assert app._album_cursor["alb"] == 2
+        app._controllers.selection._move_album_selection(1)
+        assert app._selection_state.album_cursor["alb"] == 2
         # Left goes back.
-        app._move_album_selection(-1)
-        assert app._album_cursor["alb"] == 1
+        app._controllers.selection._move_album_selection(-1)
+        assert app._selection_state.album_cursor["alb"] == 1
 
 
 # -- Fix 5: disk cache reuse ------------------------------------------------
@@ -206,13 +206,13 @@ async def test_disk_cache_reused_without_rpc(tmp_path, monkeypatch):
         await open_thread(app, pilot, "alice")
         from m_tui.models import Message as Msg
         msg = Msg(sender="Alice", text="cached", id="m1", attachment_id="att-pre", attachment_kind="image")
-        app._render_messages("alice", [msg], force=True)
+        app._controllers.messages._render_messages("alice", [msg], force=True)
         await settle(pilot, count=10)
         # The cache file should be detected without a download RPC.
         from m_tui.media import media_cache_key
         cache_key = media_cache_key("alice", "att-pre")
         # Give the revalidation worker time to run.
-        await wait_until(pilot, lambda: cache_key in app._media_ready, timeout=5.0)
+        await wait_until(pilot, lambda: cache_key in app._media_state.media_ready, timeout=5.0)
         assert not download_called, "disk cache should be used without RPC"
 
 
@@ -228,12 +228,12 @@ async def test_queue_pauses_during_modal(tmp_path, monkeypatch):
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
         # Manually add entries to the queue.
-        app._media_queue = [("design", "att-x", "key-x"), ("design", "att-y", "key-y")]
-        app._modal_depth = 1
+        app._downloads.media_queue = [("design", "att-x", "key-x"), ("design", "att-y", "key-y")]
+        app._lifecycle.modal_depth = 1
         # Run the queue — it should pause without losing entries.
-        await app._run_media_queue()
-        assert len(app._media_queue) == 2, "entries must be kept when modal is open"
-        assert app._media_worker_paused
+        await app._controllers.queue._run_media_queue()
+        assert len(app._downloads.media_queue) == 2, "entries must be kept when modal is open"
+        assert app._downloads.media_worker_paused
 
 
 def test_mpv_args_has_input_conf_and_double_dash(tmp_path):
@@ -273,7 +273,7 @@ async def test_selection_change_does_not_recompose(tmp_path, monkeypatch):
         await open_thread(app, pilot, "alice")
         await settle(pilot)
         # Get a widget and its image widget identity.
-        widget = next(iter(app._message_widgets.values()))
+        widget = next(iter(app._resources._message_widgets.values()))
         image_before = widget._image_widget
         # Selection-only update.
         result = widget.update(
@@ -350,7 +350,7 @@ async def test_sender_text_spacing_preserved(tmp_path, monkeypatch):
         await open_thread(app, pilot, "alice")
         await settle(pilot)
         # Find a message widget and check its message-line Static content.
-        widget = next(iter(app._message_widgets.values()))
+        widget = next(iter(app._resources._message_widgets.values()))
         for child in widget.children:
             if isinstance(child, Static) and child.has_class("message-line"):
                 content = child.content
@@ -377,15 +377,15 @@ async def add_review_fillers(
 ) -> None:
     for index in range(count):
         await backend.send("alice", f"filler {index}")
-    await app._refresh_all(manual=True)
-    app._history_exhausted.add("alice")
+    await app._controllers.refresh._refresh_all(manual=True)
+    app._history_state.history_exhausted.add("alice")
     await settle(pilot)
 
 
 async def select_latest_for_review(app: MessengerApp, pilot) -> str:
     await pilot.press("up")
-    await wait_until(pilot, lambda: app._message_cursor_id is not None)
-    return app._message_cursor_id
+    await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+    return app._selection_state.message_cursor_id
 
 
 @pytest.mark.parametrize("key", ["home", "pageup"])
@@ -402,8 +402,8 @@ async def test_user_scroll_up_clears_offscreen_selection(key: str) -> None:
         await pilot.pause(1.3)
         await settle(pilot)
 
-        assert app._message_cursor_id is None, selected_id
-        assert app._message_cursor_thread_id is None
+        assert app._selection_state.message_cursor_id is None, selected_id
+        assert app._selection_state.message_cursor_thread_id is None
         assert app.focused is view
         shortcuts = review_static_text(app, "#shortcuts")
         assert "Up select message" in shortcuts
@@ -426,7 +426,7 @@ async def test_user_scroll_down_clears_offscreen_selection(key: str) -> None:
         await pilot.pause(1.3)
         await settle(pilot)
 
-        assert app._message_cursor_id is None, selected_id
+        assert app._selection_state.message_cursor_id is None, selected_id
         assert app.focused is view
         assert "Up select message" in review_static_text(app, "#shortcuts")
 
@@ -458,7 +458,7 @@ async def test_wheel_and_scrollbar_clear_offscreen_selection(gesture: str) -> No
         await pilot.pause(0.4)
         await settle(pilot)
 
-        assert app._message_cursor_id is None, selected_id
+        assert app._selection_state.message_cursor_id is None, selected_id
         assert app.focused is view
 
 
@@ -474,13 +474,13 @@ async def test_programmatic_scroll_and_partial_row_keep_selection() -> None:
         # A programmatic scroll is not a user gesture, even immediately after Up.
         view.scroll_to(y=0, animate=False, immediate=True)
         await settle(pilot)
-        assert app._message_cursor_id == selected_id
+        assert app._selection_state.message_cursor_id == selected_id
 
         entries = app._compute_widget_keys(app._current_messages)
         units = compute_media_groups(entries)
-        selected = app._selected_entry(entries, units)
+        selected = app._controllers.selection._selected_entry(entries, units)
         assert selected is not None
-        widget = app._message_widgets[entries[selected[1]][1]]
+        widget = app._resources._message_widgets[entries[selected[1]][1]]
         region = app._view_region(widget)
         # Leave exactly one row visible: partial visibility still counts.
         from textual.scrollbar import ScrollTo
@@ -488,7 +488,7 @@ async def test_programmatic_scroll_and_partial_row_keep_selection() -> None:
         view.post_message(ScrollTo(y=max(0, region.bottom - 1), animate=False))
         await pilot.pause(0.3)
         await settle(pilot)
-        assert app._message_cursor_id == selected_id
+        assert app._selection_state.message_cursor_id == selected_id
 
 
 async def test_refresh_status_and_shortcuts_follow_composer_focus() -> None:
@@ -524,11 +524,11 @@ async def test_photo_viewer_close_clears_only_finished_progress_status() -> None
     async with app.run_test(size=(100, 30)) as pilot:
         await open_thread(app, pilot, "alice")
         app._set_status("Loading full-size photo...", tone="busy", priority=1, force=True)
-        await app._media_viewer_closed("alice", "missing", None)
+        await app._controllers.viewer._media_viewer_closed("alice", "missing", None)
         assert review_static_text(app, "#status") == ""
 
         app._set_status("Newer status", tone="ok", priority=2, force=True)
-        await app._media_viewer_closed("alice", "missing", None)
+        await app._controllers.viewer._media_viewer_closed("alice", "missing", None)
         assert review_static_text(app, "#status") == "Newer status"
 
 
@@ -548,7 +548,7 @@ class FakeInlinePlayer:
         self.thread_id = "alice"
         self.message_id = str(message.id)
         self.cache_key = media_cache_key("alice", str(message.attachment_id))
-        self.message_widget = app._message_widget_for(message)
+        self.message_widget = app._controllers.messages._message_widget_for(message)
         assert self.message_widget is not None
         self.widget = self.message_widget
         self.hint_text = "Playing video"
@@ -594,8 +594,8 @@ async def start_album_video(app: MessengerApp, pilot, monkeypatch, tmp_path: Pat
     video_path = tmp_path / "video.mp4"
     video_path.write_bytes(b"fake video")
     video_key = media_cache_key("alice", "video")
-    app._media_ready[video_key] = video_path
-    app._media_detected[video_key] = "video"
+    app._media_state.media_ready[video_key] = video_path
+    app._media_state.media_detected[video_key] = "video"
     played: list[str] = []
 
     async def fake_play(
@@ -616,7 +616,7 @@ async def start_album_video(app: MessengerApp, pilot, monkeypatch, tmp_path: Pat
     await select_latest_for_review(app, pilot)
     await pilot.press("right", "right")
     await settle(pilot)
-    assert app._album_cursor["album"] == 2
+    assert app._selection_state.album_cursor["album"] == 2
     await pilot.press("o")
     await wait_until(pilot, lambda: bool(played))
     await settle(pilot)
@@ -631,7 +631,7 @@ async def test_album_active_attachment_drives_player_hints(
         played, player = await start_album_video(app, pilot, monkeypatch, tmp_path)
         assert played == ["video"]
         assert isinstance(player, FakeInlinePlayer)
-        message = app._message_for_cursor()
+        message = app._controllers.selection._message_for_cursor()
         assert message is not None and message.attachment_id == "video"
         shortcuts = review_static_text(app, "#shortcuts")
         assert "o pause" in shortcuts
@@ -650,7 +650,7 @@ async def test_album_left_right_seek_active_video(tmp_path: Path, monkeypatch) -
         await settle(pilot)
 
         assert player.seeks == [15.0, 20.0]
-        assert app._album_cursor["album"] == 2
+        assert app._selection_state.album_cursor["album"] == 2
 
 
 async def test_album_video_playback_survives_refresh(tmp_path: Path, monkeypatch) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual.css.query import NoMatches
@@ -22,16 +23,17 @@ if TYPE_CHECKING:
     from m_tui.ui.status import StatusController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class NewMessagesController:
     conversation_state: ConversationState
     history: HistoryController
     history_state: HistoryState
     lifecycle: LifecycleState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     scroll: ScrollController
     selection: SelectionController
     selection_state: SelectionState
-    status: StatusController
+    status: StatusController = field(init=False)
     ui: TextualPorts
 
     def _pending_new_message_count(self) -> int:

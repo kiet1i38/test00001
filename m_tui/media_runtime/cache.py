@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from PIL import Image as PILImage
 
 from m_tui.state.conversation import ConversationState
 from m_tui.state.media import MediaState
-from m_tui.ui.ports import TextualPorts
+from m_tui.ui.ports import CachePorts
 
 if TYPE_CHECKING:
     from m_tui.controllers.memory import MemoryController
@@ -16,15 +17,16 @@ if TYPE_CHECKING:
     from m_tui.rendering.terminal_runtime import TerminalImagesRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class CacheController:
     conversation_state: ConversationState
     media_state: MediaState
     memory: MemoryController
-    presentation: PresentationController
+    presentation: PresentationController = field(init=False)
     reply_thumbnails: ReplyThumbnailsController
     terminal_images: TerminalImagesRenderer
-    ui: TextualPorts
-    viewport: ViewportController
+    ui: CachePorts
+    viewport: ViewportController = field(init=False)
 
     @staticmethod
     def _decoded_image_size(image: PILImage.Image) -> int:

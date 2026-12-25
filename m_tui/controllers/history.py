@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -26,19 +27,20 @@ if TYPE_CHECKING:
     from m_tui.services.session import SessionController
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class HistoryController:
     conversation_state: ConversationState
     history_paint: HistoryPaintController
     history_state: HistoryState
-    inbox: InboxController
+    inbox: InboxController = field(init=False)
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    message_actions: MessageActionsController
-    messages: MessagesRenderer
+    message_actions: MessageActionsController = field(init=False)
+    messages: MessagesRenderer = field(init=False)
     resources: RuntimeResources
     session: SessionController
     ui: TextualPorts
-    viewport: ViewportController
+    viewport: ViewportController = field(init=False)
     window_controller: WindowController
 
     def _update_history_status(self) -> None:

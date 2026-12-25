@@ -100,7 +100,7 @@ async def wait_until(pilot, predicate, timeout: float = 3.0) -> None:
 async def open_alice(app: MessengerApp, pilot) -> None:
     await settle(pilot)
     await app._open_conversation("alice")
-    await wait_until(pilot, lambda: app._rendered_thread_id == "alice")
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == "alice")
     composer = app.query_one("#composer", Input)
     composer.focus()
     await settle(pilot)
@@ -134,11 +134,11 @@ async def test_queued_enter_during_successful_send_is_dropped() -> None:
 
         queue_enter(app)
         await asyncio.wait_for(backend.started.wait(), timeout=3.0)
-        assert app._sending
+        assert app._composer_state.sending
         queue_enter(app)
         await asyncio.sleep(0.05)
         await finish_first_attempt(backend, pilot)
-        await wait_until(pilot, lambda: not app._sending)
+        await wait_until(pilot, lambda: not app._composer_state.sending)
 
         assert backend.send_calls == [("alice", "hello")]
         assert composer.value == ""
@@ -193,7 +193,7 @@ async def test_unconfirmed_failure_drops_old_enter_but_allows_deliberate_retry()
         # A new Enter after the failure message is a deliberate retry.
         await pilot.press("enter")
         await wait_until(pilot, lambda: len(backend.send_calls) == 2)
-        await wait_until(pilot, lambda: not app._sending)
+        await wait_until(pilot, lambda: not app._composer_state.sending)
         assert backend.send_calls == [("alice", "hello"), ("alice", "hello")]
         assert composer.value == ""
 
@@ -207,10 +207,10 @@ async def test_reply_route_has_the_same_submission_guard() -> None:
     async with app.run_test(size=(110, 36)) as pilot:
         await open_alice(app, pilot)
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         await pilot.press("r")
-        await wait_until(pilot, lambda: app._reply_target is not None)
-        target_id = app._reply_target[1]
+        await wait_until(pilot, lambda: app._composer_state.reply_target is not None)
+        target_id = app._composer_state.reply_target[1]
         composer = app.query_one("#composer", Input)
         composer.value = "reply text"
         await settle(pilot)
@@ -222,12 +222,12 @@ async def test_reply_route_has_the_same_submission_guard() -> None:
 
         assert backend.reply_calls == [("alice", target_id, "reply text")]
         assert composer.value == "reply text"
-        assert app._reply_target is not None
+        assert app._composer_state.reply_target is not None
 
         await pilot.press("enter")
         await wait_until(pilot, lambda: len(backend.reply_calls) == 2)
-        await wait_until(pilot, lambda: not app._sending)
-        assert app._reply_target is None
+        await wait_until(pilot, lambda: not app._composer_state.sending)
+        assert app._composer_state.reply_target is None
         assert composer.value == ""
 
 

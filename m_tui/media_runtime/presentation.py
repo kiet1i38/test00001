@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.attachment_rows import (
@@ -32,15 +33,16 @@ if TYPE_CHECKING:
     from m_tui.rendering.messages import MessagesRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class PresentationController:
     conversation_state: ConversationState
     decoder: DecoderController
     disk_cache: DiskCacheController
     downloads: DownloadsState
     lifecycle: LifecycleState
-    media_layout: LayoutController
+    media_layout: LayoutController = field(init=False)
     media_state: MediaState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     queue: QueueController
     reply_thumbnails: ReplyThumbnailsController
     resources: RuntimeResources

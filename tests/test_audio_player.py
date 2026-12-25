@@ -149,7 +149,7 @@ async def _open_audio(app: MessengerApp, pilot, attachment_id: str, thread: str 
     await pilot.pause(0.1)
     await app._open_conversation(thread)
     key = media_cache_key(thread, attachment_id)
-    await _until(pilot, lambda: key in app._media_ready and key in app._media_duration)
+    await _until(pilot, lambda: key in app._media_state.media_ready and key in app._media_state.media_duration)
     await pilot.pause(0.1)
     return key
 
@@ -159,7 +159,7 @@ def _select(app: MessengerApp, message_id: str, attachment_id: str) -> None:
 
 
 def _row_text(app: MessengerApp, message_id: str, attachment_id: str) -> str:
-    widget = app._message_widgets[(message_id, attachment_id, 0)]
+    widget = app._resources._message_widgets[(message_id, attachment_id, 0)]
     if widget._seek_bar_visible:
         assert widget._seek_bar is not None
         return widget._seek_bar.render().plain.rstrip()
@@ -196,7 +196,7 @@ async def test_real_name_used_when_not_generic(tmp_path, audio_files) -> None:
         assert "standup-notes.m4a" in row
         # An audio-only m4a must not be detected as a video.
         key = media_cache_key("t1", "m4a")
-        assert app._media_detected.get(key) == "audio"
+        assert app._media_state.media_detected.get(key) == "audio"
 
 
 async def test_play_pause_resume_and_no_repaint_while_paused(tmp_path, audio_files) -> None:
@@ -207,16 +207,16 @@ async def test_play_pause_resume_and_no_repaint_while_paused(tmp_path, audio_fil
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
         await _until(pilot, lambda: player.position() > 0)
         assert not player.paused
         assert app._audio_timer is not None
         assert _row_text(app, "a1", "opus").startswith("\u23f8")
 
         # Pause: position kept, timer stopped, no repaints.
-        await app._open_selected_media()
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: player.paused)
         assert app._audio_timer is None
         paused_row = _row_text(app, "a1", "opus")
@@ -228,7 +228,7 @@ async def test_play_pause_resume_and_no_repaint_while_paused(tmp_path, audio_fil
         assert abs(player.position() - position_at_pause) < 0.05
 
         # Resume.
-        await app._open_selected_media()
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: not player.paused)
         assert app._audio_timer is not None
         await _until(pilot, lambda: player.position() > position_at_pause)
@@ -242,9 +242,9 @@ async def test_left_right_seek_five_seconds(tmp_path, audio_files) -> None:
         await _open_audio(app, pilot, "long")
         _select(app, "a1", "long")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
         await _until(pilot, lambda: player.position() > 0.2)
         view = app.query_one("#conversation", ConversationView)
         view.focus()
@@ -272,15 +272,15 @@ async def test_escape_stops_and_reaps_but_keeps_selection(tmp_path, audio_files)
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
         view = app.query_one("#conversation", ConversationView)
         view.focus()
         await pilot.press("escape")
-        await _until(pilot, lambda: app._audio_player is None)
+        await _until(pilot, lambda: app._resources._audio_player is None)
         assert _reaped(player)
-        assert app._message_cursor_id == "a1"  # selection preserved
+        assert app._selection_state.message_cursor_id == "a1"  # selection preserved
         assert _row_text(app, "a1", "opus").startswith("\u25b6")
 
 
@@ -292,10 +292,10 @@ async def test_end_of_audio_returns_to_start_state(tmp_path, audio_files) -> Non
         await _open_audio(app, pilot, "short")
         _select(app, "a1", "short")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
-        await _until(pilot, lambda: app._audio_player is None, timeout=10.0)
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
+        await _until(pilot, lambda: app._resources._audio_player is None, timeout=10.0)
         assert _reaped(player)
         row = _row_text(app, "a1", "short")
         assert row.startswith("\u25b6")
@@ -309,27 +309,27 @@ async def test_one_player_at_a_time_both_ways(tmp_path, audio_files) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open_audio(app, pilot, "opus")
         key_video = media_cache_key("t1", "video")
-        await _until(pilot, lambda: key_video in app._media_ready)
+        await _until(pilot, lambda: key_video in app._media_state.media_ready)
 
         # Audio first, then video: starting the video stops the audio.
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        audio_player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        audio_player = app._resources._audio_player
         _select(app, "v1", "video")
         await pilot.pause(0.1)
-        await app._open_selected_media()
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: app._inline_player is not None)
-        assert app._audio_player is None
+        assert app._resources._audio_player is None
         assert _reaped(audio_player)
 
         # Video first, then audio: starting audio stops the video.
         video_player = app._inline_player
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
         assert app._inline_player is None
         assert video_player.stopped
 
@@ -347,13 +347,13 @@ async def test_scroll_away_stops_and_reaps(tmp_path, audio_files) -> None:
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
         view.scroll_to(y=0, animate=False, immediate=True)
-        await _until(pilot, lambda: app._audio_player is None)
+        await _until(pilot, lambda: app._resources._audio_player is None)
         assert _reaped(player)
 
 
@@ -365,11 +365,11 @@ async def test_chat_switch_reaps_the_child(tmp_path, audio_files) -> None:
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        player = app._audio_player
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        player = app._resources._audio_player
         await app._open_conversation("t2")
-        await _until(pilot, lambda: app._audio_player is None)
+        await _until(pilot, lambda: app._resources._audio_player is None)
         assert _reaped(player)
 
 
@@ -382,9 +382,9 @@ async def test_quit_reaps_the_child(tmp_path, audio_files) -> None:
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
-        await _until(pilot, lambda: app._audio_player is not None)
-        process = app._audio_player.clock.process
+        await app._controllers.viewer._open_selected_media()
+        await _until(pilot, lambda: app._resources._audio_player is not None)
+        process = app._resources._audio_player.clock.process
     assert process is not None
     assert process.poll() is not None  # reaped on quit
 
@@ -400,9 +400,9 @@ async def test_missing_mpv_shows_message_and_f5_still_works(
         await _open_audio(app, pilot, "opus")
         _select(app, "a1", "opus")
         await pilot.pause(0.1)
-        await app._open_selected_media()
+        await app._controllers.viewer._open_selected_media()
         await pilot.pause(0.2)
-        assert app._audio_player is None
+        assert app._resources._audio_player is None
         from textual.widgets import Static
 
         status_text = ""
@@ -413,4 +413,4 @@ async def test_missing_mpv_shows_message_and_f5_still_works(
         assert "mpv" in status_text
         # F5 still opens the save dialog.
         await app.action_save_attachment()
-        await _until(pilot, lambda: app._modal_depth > 0)
+        await _until(pilot, lambda: app._lifecycle.modal_depth > 0)

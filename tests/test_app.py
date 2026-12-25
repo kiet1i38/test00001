@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from unittest.mock import Mock
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
@@ -9,7 +11,7 @@ from rich.text import Text
 from textual.widgets import Input, Label, ListView, Static
 
 from m_tui.app import ConversationItem, ConversationView, MessageWidget, MessengerApp
-from m_tui.models import Conversation, Message
+from m_tui.models import Conversation, Message, ReplyTo
 
 
 class FakeBackend:
@@ -62,8 +64,7 @@ class FakeBackend:
             self.conversation_calls += 1
             await asyncio.sleep(0)
             return [
-                Conversation(item.id, item.title, item.preview)
-                for item in self.conversation_data
+                Conversation(item.id, item.title, item.preview) for item in self.conversation_data
             ]
 
     async def messages(self, thread_id: str) -> list[Message]:
@@ -190,7 +191,9 @@ async def test_failed_send_keeps_draft_and_retry_sends_literally() -> None:
         composer.value = draft
         await settle(pilot)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: "Draft kept" in static_text(app.query_one("#status", Static)))
+        await wait_until(
+            pilot, lambda: "Draft kept" in static_text(app.query_one("#status", Static))
+        )
 
         assert backend.sent == []
         assert composer.value == draft
@@ -274,7 +277,7 @@ async def test_stale_message_response_cannot_replace_new_chat() -> None:
 
         assert backend.message_calls == ["alpha", "beta"]
         assert app._selected_id == "beta"
-        assert app._rendered_thread_id == "beta"
+        assert app._conversation_state.rendered_thread_id == "beta"
         assert "hello [bold]world[/bold]" in log_text(app)
         assert "alpha message" not in log_text(app)
         assert backend.max_active == 1
@@ -291,13 +294,14 @@ async def test_send_finishing_after_navigation_does_not_clobber_new_draft() -> N
         composer = app.query_one("#composer", Input)
         composer.value = "beta draft"
         await settle(pilot)
+        composer.cursor_position = 3
         app.action_back()
         await app._open_conversation("alpha")
         composer.value = "alpha outgoing"
         await settle(pilot)
 
         backend.send_release.clear()
-        send_task = asyncio.create_task(app._send_current())
+        send_task = asyncio.create_task(app._controllers.send._send_current())
         await asyncio.wait_for(backend.send_started.wait(), timeout=1)
         beta_task = asyncio.create_task(app._open_conversation("beta"))
         await settle(pilot)
@@ -311,10 +315,25 @@ async def test_send_finishing_after_navigation_does_not_clobber_new_draft() -> N
 
         assert backend.sent == [("alpha", "alpha outgoing")]
         assert app._selected_id == "beta"
-        assert app._rendered_thread_id == "beta"
+        assert app._conversation_state.rendered_thread_id == "beta"
         assert composer.value == "beta draft"
         assert not composer.disabled
         assert backend.max_active == 1
+        assert app.focused is composer
+        assert composer.cursor_position == 3
+        await app._open_conversation("alpha")
+        await settle(pilot)
+        assert composer.value == ""
+        assert "alpha" not in app._composer_state.drafts
+        assert "alpha" not in app._composer_state.draft_cursors
+        assert "alpha" not in app._composer_state.reply_drafts
+        await pilot.press("enter")
+        await settle(pilot)
+        assert backend.sent == [("alpha", "alpha outgoing")]
+        await app._open_conversation("beta")
+        await settle(pilot)
+        assert composer.value == "beta draft"
+        assert composer.cursor_position == 3
 
 
 @pytest.mark.asyncio
@@ -399,7 +418,7 @@ async def test_return_to_same_chat_discards_first_load_and_late_paste(monkeypatc
         await settle(pilot)
         assert backend.message_calls == ["alpha", "alpha"]
         assert validated == ["alpha", "alpha"]
-        assert app._rendered_thread_id == "alpha"
+        assert app._conversation_state.rendered_thread_id == "alpha"
         assert "alpha message" in log_text(app)
         assert app.focused is app.query_one("#composer", Input)
         assert backend.max_active == 1
@@ -421,5 +440,175 @@ async def test_composer_across_responsive_breakpoints():
                 assert app.screen.has_class("tight") == (height <= 24)
                 assert composer.region.height > 0 and not composer.disabled
                 assert composer.value == "  [green]Việt Nam[/green]  "
+        await pilot.press("escape")
+        assert app._selected_id is None
+
+
+@pytest.mark.parametrize(
+    "staged, reply, edit",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (False, True, True),
+        (True, True, True),
+    ],
+)
+async def test_return_before_acknowledgement(tmp_path, staged, reply, edit):
+    files, replies = [], []
+
+    class Backend(FakeBackend):
+        async def send_attachment(self, thread_id, path, *, image):
+            files.append((thread_id, path))
+
+        async def reply(self, thread_id, message_id, text):
+            replies.append((thread_id, message_id))
+            await self.send(thread_id, text)
+
+    backend = Backend()
+    app = make_app(backend)
+    state = app._composer_state
+    async with app.run_test(size=(100, 30)) as pilot, asyncio.timeout(8):
+        await settle(pilot)
+        await app._open_conversation("alpha")
+        composer = app.query_one("#composer", Input)
+        path = tmp_path / "sample.txt"
+        if staged:
+            path.write_text("fixture")
+            assert app._resources._staging.stage_paths("alpha", [path])[0]
+        target = ("alpha", "a1", ReplyTo("Alice", "alpha message", "a1")) if reply else None
+        state.reply_target = target
+        composer.value = "outgoing"
+        backend.send_release.clear()
+        send = asyncio.create_task(app._controllers.send._send_current())
+        await backend.send_started.wait()
+        beta = asyncio.create_task(app._open_conversation("beta"))
+        await settle(pilot)
+        assert app._selected_id == "beta" and composer.disabled
+        alpha = asyncio.create_task(app._open_conversation("alpha"))
+        await settle(pilot)
+        assert app._selected_id == "alpha" and composer.disabled
+        assert composer.value == "outgoing"
+        assert state.reply_target == target
+        if edit:
+            # Simulate a replacement before delayed Changed messages are dispatched.
+            composer.value = "replacement"
+            composer.value = "outgoing"
+        backend.send_release.set()
+        await asyncio.gather(send, alpha, beta)
+        await settle(pilot)
+        assert backend.sent == [("alpha", "outgoing")]
+        assert backend.max_active == 1
+        assert replies == ([("alpha", "a1")] if reply else [])
+        assert files == ([("alpha", str(path))] if staged else [])
+        assert not app._resources._staging.has_items("alpha")
+        assert not composer.disabled
+        assert composer.value == ("outgoing" if edit else "")
+        assert state.reply_target == (target if edit else None)
+        assert ("alpha" in state.drafts) == edit
+        assert ("alpha" in state.draft_cursors) == edit
+        assert ("alpha" in state.reply_drafts) == (edit and reply)
+
+
+async def test_session_isolation_and_idempotent_shutdown(monkeypatch):
+    first, second = make_app(FakeBackend()), make_app(FakeBackend())
+    assert first._session.lock is first._resources._backend_lock
+    assert first._session.lock is not second._session.lock
+    assert first._media_state.media_images is not second._media_state.media_images
+    assert first._downloads.media_queue is not second._downloads.media_queue
+    assert first._composer_state.drafts is not second._composer_state.drafts
+    timer, cancel = Mock(), Mock()
+    first._timers.add(timer)
+    monkeypatch.setattr(first.workers, "cancel_all", cancel)
+    await first.on_unmount()
+    await first.on_unmount()
+    timer.stop.assert_called_once_with()
+    cancel.assert_called_once_with()
+    assert first.backend.close_calls == 1 and second.backend.close_calls == 0
+
+
+def test_required_controller_dependency():
+    from m_tui.controllers.send import SendController
+
+    with pytest.raises(TypeError, match="session"):
+        SendController()
+
+
+def test_reply_revision_and_cursor():
+    from m_tui.state.composer import ComposerState
+
+    state = ComposerState()
+    target = ("a", "1", ReplyTo("T", "first"))
+    state.save("a", "unchanged", 4, target)
+    sent = state.begin_send("a", 1, staged=False)
+    state.save("a", "unchanged", 1, target)
+    assert state.revisions["a"] == sent.revision
+    state.save("a", "unchanged", 1, None)
+    state.save("a", "unchanged", 1, target)
+    assert not state.acknowledge(sent)
+    assert state.reply_drafts["a"] == target
+
+
+async def test_switch_between_attachment_and_text():
+    started, release = asyncio.Event(), asyncio.Event()
+    uploads = []
+
+    class Backend(FakeBackend):
+        async def send_attachment(self, thread_id, path, *, image):
+            async with self._tracked("attachment"):
+                uploads.append((thread_id, path))
+                started.set()
+                await release.wait()
+
+    backend = Backend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 30)) as pilot, asyncio.timeout(8):
+        await settle(pilot)
+        await app._open_conversation("alpha")
+        staging = app._resources._staging
+        item, error = staging.stage_clipboard_image("alpha", b"fixture", "image/png")
+        assert item and not error
+        path = item.path
+        composer = app.query_one("#composer", Input)
+        app._controllers.clipboard._insert_clipboard_text("pending")
+        task = asyncio.create_task(app._controllers.send._send_current())
+        await started.wait()
+        switch = asyncio.create_task(app._open_conversation("beta"))
+        await settle(pilot)
+        assert app._selected_id == "beta"
+        release.set()
+        await asyncio.gather(task, switch)
+        assert uploads == [("alpha", str(path))]
+        assert backend.sent == [] and backend.max_active == 1
+        assert not staging.has_items("alpha")
+        assert not path.exists()
+        assert composer.value == ""
+        await app._open_conversation("alpha")
+        assert composer.value == "pending"
+
+
+async def test_shortcut_boundaries_and_real_keys():
+    backend = FakeBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(75, 23)) as pilot:
+        await settle(pilot)
+        await app._open_conversation("alpha")
+        actions = "F2 emoji | F3 image | F4 file | F5 save"
+        paste = "Ctrl+v/Alt+v paste | " if os.name == "nt" else ""
+        for width in (75, 76, 77):
+            for height in (23, 24, 25):
+                await pilot.resize_terminal(width, height)
+                await settle(pilot)
+                assert app.screen.has_class("tight") == (height <= 24)
+                assert app.screen.has_class("narrow") == (width < 76)
+                expected = (
+                    f"{actions}\nEnter send | Up select message | Esc inbox | Ctrl+r refresh | Ctrl+q quit"
+                    if width < 76
+                    else f"{actions} | Enter send | Up select message | Esc back\n{paste}Ctrl+r refresh | Ctrl+q quit"
+                )
+                assert app._controllers.status._shortcut_label() == expected
+        await pilot.press("x", "enter")
+        await wait_until(pilot, lambda: backend.sent == [("alpha", "x")])
+        await settle(pilot)
         await pilot.press("escape")
         assert app._selected_id is None

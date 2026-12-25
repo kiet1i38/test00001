@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from rich.text import Text
 from textual.geometry import Region
 
@@ -10,6 +12,7 @@ from m_tui.models import Message
 from m_tui.ui.widgets.conversation import ConversationView
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class LayoutRenderer:
     def _view_region(self, widget) -> Region:
         """Widget region in the conversation view's scroll content coordinates.

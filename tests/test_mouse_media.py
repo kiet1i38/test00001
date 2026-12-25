@@ -139,20 +139,20 @@ async def _open(app: MessengerApp, pilot, attachment_id: str, thread: str = "t1"
     await pilot.pause(0.1)
     await app._open_conversation(thread)
     key = media_cache_key(thread, attachment_id)
-    await _until(pilot, lambda: key in app._media_ready)
+    await _until(pilot, lambda: key in app._media_state.media_ready)
     await pilot.pause(0.15)
     return key
 
 
 def _widget(app: MessengerApp, message_id: str, attachment_id: str) -> MessageWidget:
-    return app._message_widgets[(message_id, attachment_id, 0)]
+    return app._resources._message_widgets[(message_id, attachment_id, 0)]
 
 
 def _select(app: MessengerApp, message_id: str, thread: str = "t1") -> None:
-    app._message_cursor_thread_id = thread
-    app._message_cursor_id = message_id
+    app._selection_state.message_cursor_thread_id = thread
+    app._selection_state.message_cursor_id = message_id
     app.query_one("#conversation", ConversationView).focus()
-    app._refresh_message_render(force=True)
+    app._controllers.messages._refresh_message_render(force=True)
 
 
 def _view(app: MessengerApp) -> ConversationView:
@@ -208,7 +208,7 @@ async def test_single_click_selects_only_double_click_enlarges(media_files) -> N
         # Single click: selection only, no viewer, no scroll, no resize.
         await pilot.click(image, offset=(2, 2))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
         assert not isinstance(app.screen, MediaViewer)
         assert view.scroll_offset == scroll_before
         assert widget.region.height == height_before
@@ -216,7 +216,7 @@ async def test_single_click_selects_only_double_click_enlarges(media_files) -> N
         # Double click: MediaViewer for exactly this item.
         await pilot.click(image, offset=(2, 2), times=2)
         await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
         assert view.scroll_offset == scroll_before
         assert widget.region.height == height_before
 
@@ -224,7 +224,7 @@ async def test_single_click_selects_only_double_click_enlarges(media_files) -> N
         await pilot.press("escape")
         await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
         await pilot.pause(0.1)
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
         assert view.scroll_offset == scroll_before
         assert app.query_one("#composer", Input).value == "draft keep me"
         assert app.focused is view
@@ -262,7 +262,7 @@ async def test_double_click_on_sender_line_does_not_enlarge(media_files) -> None
         )
         await pilot.click(sender, offset=(1, 0), times=2)
         await pilot.pause(0.3)
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
         assert not isinstance(app.screen, MediaViewer)
 
 
@@ -292,7 +292,7 @@ async def test_double_click_photo_in_narrow_terminal(media_files) -> None:
         await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         await pilot.press("q")
         await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
 
 
 # -- audio: label double-click plays, icon pauses, drag seeks -----------------
@@ -303,7 +303,7 @@ async def _start_audio_by_double_click(app, pilot, message_id: str, attachment_i
     hint = widget._hint_widget
     assert hint is not None and hint.display
     await pilot.click(hint, offset=(1, 0), times=2)
-    await _until(pilot, lambda: app._audio_player is not None)
+    await _until(pilot, lambda: app._resources._audio_player is not None)
     await pilot.pause(0.2)
     return widget
 
@@ -314,7 +314,7 @@ async def test_audio_double_click_label_plays_bar_keeps_row_height(media_files) 
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "voice")
-        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_duration)
+        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_state.media_duration)
         widget = _widget(app, "a1", "voice")
         hint = widget._hint_widget
         view = _view(app)
@@ -327,15 +327,15 @@ async def test_audio_double_click_label_plays_bar_keeps_row_height(media_files) 
         # while the row keeps its y and height.
         await pilot.click(hint, offset=(1, 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "a1"
-        assert app._audio_player is None
+        assert app._selection_state.message_cursor_id == "a1"
+        assert app._resources._audio_player is None
         assert widget.region.y == region_before.y
         assert widget.region.height == height_before
         hint_region = hint.region
 
         # Double click plays; the SeekBar replaces the text in the same row.
         await pilot.click(hint, offset=(1, 0), times=2)
-        await _until(pilot, lambda: app._audio_player is not None)
+        await _until(pilot, lambda: app._resources._audio_player is not None)
         await pilot.pause(0.3)
         assert widget._seek_bar_visible
         bar = widget._seek_bar
@@ -352,7 +352,7 @@ async def test_audio_double_click_label_plays_bar_keeps_row_height(media_files) 
         await pilot.click(bar, offset=(bar.region.width - 2, 0), times=2)
         await pilot.pause(0.3)
         assert not isinstance(app.screen, MediaViewer)
-        assert app._audio_player is not None and not app._audio_player.stopped
+        assert app._resources._audio_player is not None and not app._resources._audio_player.stopped
 
 
 async def test_audio_icon_toggles_pause_and_drag_seeks(media_files) -> None:
@@ -361,9 +361,9 @@ async def test_audio_icon_toggles_pause_and_drag_seeks(media_files) -> None:
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "voice")
-        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_duration)
+        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_state.media_duration)
         widget = await _start_audio_by_double_click(app, pilot, "a1", "voice")
-        player = app._audio_player
+        player = app._resources._audio_player
         bar = widget._seek_bar
         assert bar is not None and widget._seek_bar_visible
         view = _view(app)
@@ -406,7 +406,7 @@ async def test_audio_icon_toggles_pause_and_drag_seeks(media_files) -> None:
         assert not bar.dragging
         assert view.scroll_offset == scroll_before
         assert widget.region.height == height_before
-        assert app._message_cursor_id == "a1"
+        assert app._selection_state.message_cursor_id == "a1"
 
 
 async def test_audio_playback_repaints_only_its_row_without_layout(
@@ -417,7 +417,7 @@ async def test_audio_playback_repaints_only_its_row_without_layout(
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "voice")
-        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_duration)
+        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_state.media_duration)
         widget = await _start_audio_by_double_click(app, pilot, "a1", "voice")
         bar = widget._seek_bar
         assert bar is not None
@@ -455,7 +455,7 @@ async def test_audio_playback_repaints_only_its_row_without_layout(
 
         # Paused: no timer, no syncs, no repaints at all.
         await pilot.click(bar, offset=(0, 0))
-        await _until(pilot, lambda: app._audio_player.paused)
+        await _until(pilot, lambda: app._resources._audio_player.paused)
         syncs["n"] = 0
         repaints["n"] = 0
         layouts["n"] = 0
@@ -474,7 +474,7 @@ async def test_new_message_during_drag_keeps_drag_and_bar_position(media_files) 
     app = _app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "voice")
-        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_duration)
+        await _until(pilot, lambda: media_cache_key("t1", "voice") in app._media_state.media_duration)
         widget = _widget(app, "a1", "voice")
         view = _view(app)
         # Park the view with the audio row in the middle of the viewport,
@@ -506,7 +506,7 @@ async def test_new_message_during_drag_keeps_drag_and_bar_position(media_files) 
         )
 
         widget = await _start_audio_by_double_click(app, pilot, "a1", "voice")
-        player = app._audio_player
+        player = app._resources._audio_player
         bar = widget._seek_bar
         assert bar is not None and widget._seek_bar_visible
         region_before = bar.region
@@ -527,7 +527,7 @@ async def test_new_message_during_drag_keeps_drag_and_bar_position(media_files) 
 
         # A new message arrives mid-drag through the auto-refresh path.
         backend.message_data["t1"].append(_text("new1", "fresh message"))
-        await app._refresh_all()
+        await app._controllers.refresh._refresh_all()
         await pilot.pause(0.3)
 
         assert bar.dragging
@@ -551,7 +551,7 @@ async def test_inline_video_seek_bar_replaces_hint_and_drag_seeks(media_files) -
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "clip")
         await _until(
-            pilot, lambda: media_cache_key("t1", "clip") in app._media_poster_images
+            pilot, lambda: media_cache_key("t1", "clip") in app._media_state.media_poster_images
         )
         widget = _widget(app, "v1", "clip")
         view = _view(app)
@@ -601,7 +601,7 @@ async def test_gif_keeps_text_hint_and_gets_no_seek_bar(media_files) -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "anim")
         await _until(
-            pilot, lambda: media_cache_key("t1", "anim") in app._media_poster_images
+            pilot, lambda: media_cache_key("t1", "anim") in app._media_state.media_poster_images
         )
         widget = _widget(app, "g1", "anim")
         _select(app, "g1")
@@ -626,7 +626,7 @@ async def test_double_click_video_hands_over_position_and_resumes(media_files) -
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "clip")
         await _until(
-            pilot, lambda: media_cache_key("t1", "clip") in app._media_poster_images
+            pilot, lambda: media_cache_key("t1", "clip") in app._media_state.media_poster_images
         )
         widget = _widget(app, "v1", "clip")
         view = _view(app)
@@ -648,7 +648,7 @@ async def test_double_click_video_hands_over_position_and_resumes(media_files) -
         assert app._inline_player is None or app._inline_player.stopped
         assert abs(viewer._start_position - position_before) < 1.5
         assert view.scroll_offset == scroll_before
-        assert app._message_cursor_id == "v1"
+        assert app._selection_state.message_cursor_id == "v1"
 
         # Closing resumes inline from the returned position.
         await pilot.press("q")
@@ -659,7 +659,7 @@ async def test_double_click_video_hands_over_position_and_resumes(media_files) -
         assert not resumed.stopped
         assert resumed.position() >= position_before - 1.5
         assert view.scroll_offset == scroll_before
-        assert app._message_cursor_id == "v1"
+        assert app._selection_state.message_cursor_id == "v1"
         await pilot.press("escape")
         await _until(pilot, lambda: app._inline_player is None or app._inline_player.stopped)
 
@@ -681,7 +681,7 @@ async def test_click_outside_closes_viewer_without_side_effects(media_files) -> 
         await pilot.click(offset=(1, 1))
         await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "p1"
+        assert app._selection_state.message_cursor_id == "p1"
         assert view.scroll_offset == scroll_before
         assert app.query_one("#composer", Input).value == "draft keep me"
 
@@ -695,7 +695,7 @@ async def test_quit_with_viewer_open_is_fast_and_leaks_no_children(media_files) 
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "clip")
         await _until(
-            pilot, lambda: media_cache_key("t1", "clip") in app._media_poster_images
+            pilot, lambda: media_cache_key("t1", "clip") in app._media_state.media_poster_images
         )
         widget = _widget(app, "v1", "clip")
         await pilot.click(widget._image_widget, offset=(2, 2), times=2)
@@ -739,7 +739,7 @@ async def _start_inline_video(
 ):
     await _open(app, pilot, attachment_id)
     key = media_cache_key("t1", attachment_id)
-    await _until(pilot, lambda: key in app._media_poster_images)
+    await _until(pilot, lambda: key in app._media_state.media_poster_images)
     widget = _widget(app, message_id, attachment_id)
     _select(app, message_id)
     await pilot.pause(0.2)
@@ -788,7 +788,7 @@ async def test_double_click_gif_opens_viewer_without_seek_bar_and_click_outside_
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot, "anim")
         await _until(
-            pilot, lambda: media_cache_key("t1", "anim") in app._media_poster_images
+            pilot, lambda: media_cache_key("t1", "anim") in app._media_state.media_poster_images
         )
         widget = _widget(app, "g1", "anim")
         view = _view(app)
@@ -892,7 +892,7 @@ async def test_viewer_seek_bar_drag_then_click_outside_resumes_inline(
         await pilot.pause(0.2)
         assert abs(resumed.position() - expected) < 1.5
         assert view.scroll_offset == scroll_before
-        assert app._message_cursor_id == "v1"
+        assert app._selection_state.message_cursor_id == "v1"
 
         await pilot.press("escape")
         await _until(
@@ -940,7 +940,7 @@ async def test_paused_inline_video_viewer_and_inline_stay_paused_at_position(
         assert resumed.paused
         assert abs(resumed.position() - paused_position) <= 0.5
         assert view.scroll_offset == scroll_before
-        assert app._message_cursor_id == "v1"
+        assert app._selection_state.message_cursor_id == "v1"
 
         await pilot.press("escape")
         await _until(

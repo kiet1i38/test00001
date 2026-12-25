@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from PIL import Image as PILImage
@@ -19,13 +20,14 @@ if TYPE_CHECKING:
     from m_tui.rendering.messages import MessagesRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class SizeCacheController:
     conversation_state: ConversationState
-    history: HistoryController
+    history: HistoryController = field(init=False)
     history_paint: HistoryPaintController
     lifecycle: LifecycleState
     media_state: MediaState
-    messages: MessagesRenderer
+    messages: MessagesRenderer = field(init=False)
     resources: RuntimeResources
     ui: TextualPorts
 

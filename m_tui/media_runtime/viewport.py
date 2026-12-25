@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from m_tui.media import media_cache_key
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from m_tui.rendering.layout import LayoutRenderer
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class ViewportController:
     cache: CacheController
     conversation_state: ConversationState
@@ -38,11 +40,11 @@ class ViewportController:
     history_state: HistoryState
     layout: LayoutRenderer
     lifecycle: LifecycleState
-    media_layout: LayoutController
+    media_layout: LayoutController = field(init=False)
     media_state: MediaState
-    playback: PlaybackController
+    playback: PlaybackController = field(init=False)
     playback_state: PlaybackState
-    presentation: PresentationController
+    presentation: PresentationController = field(init=False)
     reply_thumbnails: ReplyThumbnailsController
     resources: RuntimeResources
     scroll: ScrollController
@@ -281,97 +283,15 @@ class ViewportController:
                 if not partly_visible:
                     self.playback._stop_audio()
 
-        def region_for(key):
-            widget = self.resources._message_widgets.get(key)
-            return self.layout._view_region(widget) if widget is not None else None
-
-        wanted_entries, active_entries, extended_top, extended_bottom = prioritize(
-            thread_id,
-            self.conversation_state.current_messages,
-            scroll_y,
-            viewport_height,
-            region_for,
+        active_entries, extended_top, extended_bottom, old_active_widgets = self._prioritize_rows(
+            thread_id, scroll_y, viewport_height
         )
-        old_active_widgets = set(self.viewport_state.media_active_widgets)
-        self.viewport_state.media_wanted = {item[5] for item in wanted_entries}
-        self.viewport_state.media_wanted_widgets = {item[6] for item in wanted_entries}
-        self.viewport_state.media_active = {item[5] for item in active_entries}
-        self.viewport_state.media_active_widgets = {item[6] for item in active_entries}
-        self.viewport_state.media_wanted_clock += 1
-        for cache_key in self._media_protected_keys():
-            self.media_state.media_last_wanted[cache_key] = self.viewport_state.media_wanted_clock
 
-        # A narrowed window drops a quoted pair to one picture and a widened
-        # one brings the second back, so only a width change rewrites specs.
-        width = self.media_layout._media_available_width()
-        if width != self.thumbnails.reply_thumb_width:
-            self.thumbnails.reply_thumb_width = width
-            for widget in self.resources._message_widgets.values():
-                if not widget._tile_mode:
-                    widget.set_reply_thumb(self.reply_thumbnails._reply_thumb_for(widget.message))
-            for group in self.resources._media_groups:
-                tile = group.tiles.get(group.tile_keys[0]) if group.tile_keys else None
-                if tile is not None:
-                    group.set_reply_thumb(self.reply_thumbnails._reply_thumb_for(tile.message))
+        hosts, thumb_keys = self._prioritize_replies(
+            scroll_y, viewport_height, extended_top, extended_bottom
+        )
 
-        # Reply thumbnails want work the way rows do: same extended window,
-        # same visible-first order, and the same work budget counted apart.
-        hosts = self.reply_thumbnails._reply_thumb_hosts()
-        thumb_entries: list[tuple[int, float, float, int, ReplyThumbHost]] = []
-        for order, host in enumerate(hosts):
-            spec = host._reply_thumb
-            strip = host._reply_thumb_strip
-            if spec is None or strip is None or strip.parent is None:
-                continue
-            region = self.layout._view_region(strip)
-            if region.height <= 0:
-                continue
-            if region.y >= extended_bottom or region.bottom <= extended_top:
-                continue
-            if region.y < viewport_bottom and region.bottom > scroll_y:
-                distance = 0.0
-            elif region.bottom <= scroll_y:
-                distance = float(scroll_y - region.bottom)
-            else:
-                distance = float(region.y - viewport_bottom)
-            center_distance = abs(region.y + region.height / 2 - (scroll_y + viewport_height / 2))
-            thumb_entries.append(
-                (0 if distance == 0 else 1, distance, center_distance, order, host)
-            )
-        thumb_entries.sort(key=lambda item: item[:4])
-        active_thumbs = thumb_entries[:_MEDIA_WORK_WINDOW]
-        # A strip counts as one host: every key of a visible host is active.
-        for host in hosts:
-            host._reply_thumb_visible = False
-        thumb_keys: list[str] = []
-        for item in active_thumbs:
-            host = item[4]
-            host._reply_thumb_visible = True
-            spec = host._reply_thumb
-            if spec is None:
-                continue
-            for thumb in spec.items:
-                if thumb.cache_key not in thumb_keys:
-                    thumb_keys.append(thumb.cache_key)
-        self.thumbnails.reply_thumb_active = set(thumb_keys)
-
-        # Queued but not-started work leaves with the wanted set. Remaining
-        # entries are reprioritized visible-first, then by distance.
-        self.downloads.media_queue[:] = [
-            entry
-            for entry in self.downloads.media_queue
-            if entry[0] == thread_id and self._media_key_wanted(entry[2])
-        ]
-        priority: dict[str, int] = {}
-        for index, item in enumerate(active_entries):
-            priority.setdefault(item[5], index)
-        for item in active_thumbs:
-            spec = item[4]._reply_thumb
-            if spec is None:
-                continue
-            for thumb in spec.items:
-                priority.setdefault(thumb.cache_key, len(priority))
-        self.downloads.media_queue.sort(key=lambda entry: priority.get(entry[2], len(priority)))
+        priority = self._prioritize_downloads(thread_id, active_entries, thumb_keys)
 
         affected_widgets = (
             old_active_widgets
@@ -420,3 +340,100 @@ class ViewportController:
         elif thread_id in self.history_state.history_hold:
             self.ui.call_after_refresh(self.history._apply_history_hold, thread_id)
         self.ui.call_after_refresh(self._remember_media_cell_sizes)
+
+    def _prioritize_rows(self, thread_id: str, scroll_y: int, viewport_height: int):
+        def region_for(key):
+            widget = self.resources._message_widgets.get(key)
+            return self.layout._view_region(widget) if widget is not None else None
+
+        wanted_entries, active_entries, extended_top, extended_bottom = prioritize(
+            thread_id,
+            self.conversation_state.current_messages,
+            scroll_y,
+            viewport_height,
+            region_for,
+        )
+        old_active_widgets = set(self.viewport_state.media_active_widgets)
+        self.viewport_state.media_wanted = {item[5] for item in wanted_entries}
+        self.viewport_state.media_wanted_widgets = {item[6] for item in wanted_entries}
+        self.viewport_state.media_active = {item[5] for item in active_entries}
+        self.viewport_state.media_active_widgets = {item[6] for item in active_entries}
+        self.viewport_state.media_wanted_clock += 1
+        for cache_key in self._media_protected_keys():
+            self.media_state.media_last_wanted[cache_key] = self.viewport_state.media_wanted_clock
+        return active_entries, extended_top, extended_bottom, old_active_widgets
+
+    def _prioritize_replies(self, scroll_y, viewport_height, extended_top, extended_bottom):
+        # A narrowed window drops a quoted pair to one picture and a widened
+        # one brings the second back, so only a width change rewrites specs.
+        width = self.media_layout._media_available_width()
+        if width != self.thumbnails.reply_thumb_width:
+            self.thumbnails.reply_thumb_width = width
+            for widget in self.resources._message_widgets.values():
+                if not widget._tile_mode:
+                    widget.set_reply_thumb(self.reply_thumbnails._reply_thumb_for(widget.message))
+            for group in self.resources._media_groups:
+                tile = group.tiles.get(group.tile_keys[0]) if group.tile_keys else None
+                if tile is not None:
+                    group.set_reply_thumb(self.reply_thumbnails._reply_thumb_for(tile.message))
+
+        # Reply thumbnails want work the way rows do: same extended window,
+        # same visible-first order, and the same work budget counted apart.
+        viewport_bottom = scroll_y + viewport_height
+        hosts = self.reply_thumbnails._reply_thumb_hosts()
+        thumb_entries: list[tuple[int, float, float, int, ReplyThumbHost]] = []
+        for order, host in enumerate(hosts):
+            spec = host._reply_thumb
+            strip = host._reply_thumb_strip
+            if spec is None or strip is None or strip.parent is None:
+                continue
+            region = self.layout._view_region(strip)
+            if region.height <= 0:
+                continue
+            if region.y >= extended_bottom or region.bottom <= extended_top:
+                continue
+            if region.y < viewport_bottom and region.bottom > scroll_y:
+                distance = 0.0
+            elif region.bottom <= scroll_y:
+                distance = float(scroll_y - region.bottom)
+            else:
+                distance = float(region.y - viewport_bottom)
+            center_distance = abs(region.y + region.height / 2 - (scroll_y + viewport_height / 2))
+            thumb_entries.append(
+                (0 if distance == 0 else 1, distance, center_distance, order, host)
+            )
+        thumb_entries.sort(key=lambda item: item[:4])
+        active_thumbs = thumb_entries[:_MEDIA_WORK_WINDOW]
+        # A strip counts as one host: every key of a visible host is active.
+        for host in hosts:
+            host._reply_thumb_visible = False
+        thumb_keys: list[str] = []
+        for item in active_thumbs:
+            host = item[4]
+            host._reply_thumb_visible = True
+            spec = host._reply_thumb
+            if spec is None:
+                continue
+            for thumb in spec.items:
+                if thumb.cache_key not in thumb_keys:
+                    thumb_keys.append(thumb.cache_key)
+        self.thumbnails.reply_thumb_active = set(thumb_keys)
+        return hosts, thumb_keys
+
+    def _prioritize_downloads(
+        self, thread_id: str, active_entries, thumb_keys: list[str]
+    ) -> dict[str, int]:
+        # Queued but not-started work leaves with the wanted set. Remaining
+        # entries are reprioritized visible-first, then by distance.
+        self.downloads.media_queue[:] = [
+            entry
+            for entry in self.downloads.media_queue
+            if entry[0] == thread_id and self._media_key_wanted(entry[2])
+        ]
+        priority: dict[str, int] = {}
+        for index, item in enumerate(active_entries):
+            priority.setdefault(item[5], index)
+        for key in thumb_keys:
+            priority.setdefault(key, len(priority))
+        self.downloads.media_queue.sort(key=lambda entry: priority.get(entry[2], len(priority)))
+        return priority

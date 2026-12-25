@@ -223,16 +223,16 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         await pilot.press("up")
         await pilot.press("up")
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "mv"
+        assert app._selection_state.message_cursor_id == "mv"
         assert before == [_images(app, i)[0] for i in ("mo", "mv")]
         scroll_before = view.scroll_y
         await pilot.press("o")
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
         await _until(pilot, lambda: player.widget.frames_displayed >= 2)
-        assert app._rendered_thread_id == "t1"
+        assert app._conversation_state.rendered_thread_id == "t1"
         assert composer.value == "draft"
-        assert app._message_cursor_id == "mv"
+        assert app._selection_state.message_cursor_id == "mv"
         assert app.focused is view
         assert player.widget.is_mounted
         assert abs(view.scroll_y - scroll_before) <= 1
@@ -246,7 +246,7 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         assert player.paused
         await pilot.press("escape")
         await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
-        assert app._message_cursor_id == "mo"
+        assert app._selection_state.message_cursor_id == "mo"
         assert app.focused is view
         await pilot.press("up")
         await pilot.press("o")

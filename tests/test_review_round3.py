@@ -98,7 +98,7 @@ async def wait_until(pilot, predicate, timeout: float = 5.0) -> None:
 async def open_thread(app: MessengerApp, pilot, thread_id: str) -> None:
     await settle(pilot)
     await app._open_conversation(thread_id)
-    await wait_until(pilot, lambda: app._rendered_thread_id == thread_id)
+    await wait_until(pilot, lambda: app._conversation_state.rendered_thread_id == thread_id)
     await settle(pilot)
 
 
@@ -169,7 +169,7 @@ def test_photo_viewer_loads_own_image_off_thread(tmp_path, monkeypatch):
     async def run_test():
         async with app.run_test(size=(100, 32)) as pilot:
             await open_thread(app, pilot, "design")
-            await wait_until(pilot, lambda: len(app._media_images) >= 1, timeout=10.0)
+            await wait_until(pilot, lambda: len(app._media_state.media_images) >= 1, timeout=10.0)
             await settle(pilot)
 
             # Find a photo message.
@@ -179,15 +179,15 @@ def test_photo_viewer_loads_own_image_off_thread(tmp_path, monkeypatch):
             ]
             assert photo_msgs
             target = photo_msgs[0]
-            cache_key = app._cache_key_for(target)
-            inline_img = app._media_images.get(cache_key)
+            cache_key = app._controllers.size_cache._cache_key_for(target)
+            inline_img = app._media_state.media_images.get(cache_key)
             assert inline_img is not None
 
             # Open the photo viewer — it should load its own larger image.
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = target.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = target.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render(force=True)
+            app._controllers.messages._refresh_message_render(force=True)
             await settle(pilot)
 
             await pilot.press("o")
@@ -221,15 +221,15 @@ def test_inline_image_memory_bound(tmp_path, monkeypatch):
                 png.save(buf, format="PNG")
                 store_in_cache("alice", f"att-{i}", buf.getvalue())
                 cache_key = media_cache_key("alice", f"att-{i}")
-                app._media_ready[cache_key] = Path(
+                app._media_state.media_ready[cache_key] = Path(
                     str(tmp_path / "m-tui" / "media" / cache_key)
                 )
-                app._media_detected[cache_key] = "image"
+                app._media_state.media_detected[cache_key] = "image"
                 # Trigger decode via the proper path (which calls LRU eviction).
-                await app._do_load_media_image(cache_key, app._media_ready[cache_key])
+                await app._controllers.decoder._do_load_media_image(cache_key, app._media_state.media_ready[cache_key])
 
-            assert len(app._media_images) < 50
-            assert sum(app._media_decoded_bytes.values()) <= 500_000
+            assert len(app._media_state.media_images) < 50
+            assert sum(app._media_state.media_decoded_bytes.values()) <= 500_000
 
     asyncio.run(run_test())
 
@@ -275,16 +275,16 @@ async def test_real_mp4_not_marked_failed(tmp_path, monkeypatch):
         cache_key = media_cache_key("design", att_id)
         await wait_until(
             pilot,
-            lambda: cache_key in app._media_ready or cache_key in app._media_failed,
+            lambda: cache_key in app._media_state.media_ready or cache_key in app._downloads.media_failed,
             timeout=15.0,
         )
         await settle(pilot, count=10)
 
         # The video must NOT be in the failed set.
-        assert cache_key not in app._media_failed, (
-            f"real MP4 was marked failed: {app._media_failed}"
+        assert cache_key not in app._downloads.media_failed, (
+            f"real MP4 was marked failed: {app._downloads.media_failed}"
         )
-        assert cache_key in app._media_ready
+        assert cache_key in app._media_state.media_ready
 
 
 @skip_no_ffmpeg
@@ -318,19 +318,19 @@ async def test_real_mp4_shows_poster_and_hint(tmp_path, monkeypatch):
         cache_key = media_cache_key("design", att_id)
         await wait_until(
             pilot,
-            lambda: cache_key in app._media_ready,
+            lambda: cache_key in app._media_state.media_ready,
             timeout=15.0,
         )
         # Wait for poster image to load.
         await wait_until(
             pilot,
-            lambda: cache_key in app._media_poster_images,
+            lambda: cache_key in app._media_state.media_poster_images,
             timeout=10.0,
         )
         await settle(pilot)
 
         # Check the hint text.
-        media_text, media_img, media_kind = app._media_display_for(
+        media_text, media_img, media_kind = app._controllers.presentation._media_display_for(
             next(m for m in app._current_messages if m.attachment_id == att_id)
         )
         assert media_text is not None
@@ -387,7 +387,7 @@ async def test_real_mp4_plays_fullscreen_with_f(tmp_path, monkeypatch):
             await open_thread(app, pilot, "design")
             cache_key = media_cache_key("design", att_id)
             await wait_until(
-                pilot, lambda: cache_key in app._media_ready, timeout=15.0
+                pilot, lambda: cache_key in app._media_state.media_ready, timeout=15.0
             )
             await settle(pilot)
 
@@ -395,10 +395,10 @@ async def test_real_mp4_plays_fullscreen_with_f(tmp_path, monkeypatch):
             video_msg = next(
                 m for m in app._current_messages if m.attachment_id == att_id
             )
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = video_msg.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = video_msg.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render(force=True)
+            app._controllers.messages._refresh_message_render(force=True)
             await settle(pilot)
 
             await pilot.press("f")
@@ -453,12 +453,12 @@ async def test_real_mp4_from_disk_cache(tmp_path, monkeypatch):
         await open_thread(app, pilot, "design")
         cache_key = media_cache_key("design", "att-cached-video")
         await wait_until(
-            pilot, lambda: cache_key in app._media_ready, timeout=10.0
+            pilot, lambda: cache_key in app._media_state.media_ready, timeout=10.0
         )
         await settle(pilot, count=10)
 
         assert not download_called, "disk cache should avoid RPC"
-        assert cache_key not in app._media_failed
+        assert cache_key not in app._downloads.media_failed
 
 
 async def test_video_without_ffmpeg_still_playable(tmp_path, monkeypatch):
@@ -472,7 +472,7 @@ async def test_video_without_ffmpeg_still_playable(tmp_path, monkeypatch):
 
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=10.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=10.0)
         await settle(pilot, count=10)
 
         # Find the video message.
@@ -482,11 +482,11 @@ async def test_video_without_ffmpeg_still_playable(tmp_path, monkeypatch):
         ]
         assert video_msgs
         for msg in video_msgs:
-            cache_key = app._cache_key_for(msg)
-            assert cache_key not in app._media_failed, (
+            cache_key = app._controllers.size_cache._cache_key_for(msg)
+            assert cache_key not in app._downloads.media_failed, (
                 f"video marked failed without ffmpeg: {cache_key}"
             )
-            media_text, _, _ = app._media_display_for(msg)
+            media_text, _, _ = app._controllers.presentation._media_display_for(msg)
             assert media_text is not None
             assert "press o to play" in media_text
 
@@ -536,7 +536,7 @@ async def test_returning_from_fullscreen_video_preserves_app_state(tmp_path, mon
             await open_thread(app, pilot, "design")
             cache_key = media_cache_key("design", att_id)
             await wait_until(
-                pilot, lambda: cache_key in app._media_ready, timeout=15.0
+                pilot, lambda: cache_key in app._media_state.media_ready, timeout=15.0
             )
             await settle(pilot)
 
@@ -548,19 +548,19 @@ async def test_returning_from_fullscreen_video_preserves_app_state(tmp_path, mon
             video_msg = next(
                 m for m in app._current_messages if m.attachment_id == att_id
             )
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = video_msg.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = video_msg.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render(force=True)
+            app._controllers.messages._refresh_message_render(force=True)
             await settle(pilot)
 
             # Capture state before.
             title_before = app.query_one("#chat-title", Static).content
             inbox_count_before = len(app.query("ConversationItem"))
-            widgets_before = dict(app._message_widgets)
+            widgets_before = dict(app._resources._message_widgets)
             draft_before = composer.value
             selected_before = app._selected_id
-            cursor_before = app._message_cursor_id
+            cursor_before = app._selection_state.message_cursor_id
             message_count_before = len(app._current_messages)
 
             # Play the video full screen.
@@ -570,10 +570,10 @@ async def test_returning_from_fullscreen_video_preserves_app_state(tmp_path, mon
             # Capture state after.
             title_after = app.query_one("#chat-title", Static).content
             inbox_count_after = len(app.query("ConversationItem"))
-            widgets_after = dict(app._message_widgets)
+            widgets_after = dict(app._resources._message_widgets)
             draft_after = composer.value
             selected_after = app._selected_id
-            cursor_after = app._message_cursor_id
+            cursor_after = app._selection_state.message_cursor_id
             message_count_after = len(app._current_messages)
 
             # All state must be preserved.
@@ -628,7 +628,7 @@ async def test_returning_from_video_nonzero_exit(tmp_path, monkeypatch):
             await open_thread(app, pilot, "design")
             cache_key = media_cache_key("design", att_id)
             await wait_until(
-                pilot, lambda: cache_key in app._media_ready, timeout=15.0
+                pilot, lambda: cache_key in app._media_state.media_ready, timeout=15.0
             )
             await settle(pilot)
 
@@ -639,10 +639,10 @@ async def test_returning_from_video_nonzero_exit(tmp_path, monkeypatch):
             video_msg = next(
                 m for m in app._current_messages if m.attachment_id == att_id
             )
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = video_msg.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = video_msg.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render(force=True)
+            app._controllers.messages._refresh_message_render(force=True)
             await settle(pilot)
 
             await pilot.press("f")
@@ -696,7 +696,7 @@ async def test_returning_from_video_oserror(tmp_path, monkeypatch):
             await open_thread(app, pilot, "design")
             cache_key = media_cache_key("design", att_id)
             await wait_until(
-                pilot, lambda: cache_key in app._media_ready, timeout=15.0
+                pilot, lambda: cache_key in app._media_state.media_ready, timeout=15.0
             )
             await settle(pilot)
 
@@ -707,10 +707,10 @@ async def test_returning_from_video_oserror(tmp_path, monkeypatch):
             video_msg = next(
                 m for m in app._current_messages if m.attachment_id == att_id
             )
-            app._message_cursor_thread_id = "design"
-            app._message_cursor_id = video_msg.id
+            app._selection_state.message_cursor_thread_id = "design"
+            app._selection_state.message_cursor_id = video_msg.id
             app.query_one("#conversation", ConversationView).focus()
-            app._refresh_message_render(force=True)
+            app._controllers.messages._refresh_message_render(force=True)
             await settle(pilot)
 
             await pilot.press("f")
@@ -762,11 +762,11 @@ async def test_scroll_anchor_when_image_above_loads(tmp_path, monkeypatch):
         view = app.query_one("#conversation", ConversationView)
         view.release_anchor()
         image_widget = next(
-            widget for widget in app._message_widgets.values()
+            widget for widget in app._resources._message_widgets.values()
             if widget.message.attachment_id == att_id
         )
         view.scroll_to(y=image_widget.virtual_region.y, animate=False)
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=10.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=10.0)
         await settle(pilot)
 
         # Scroll to the middle.
@@ -777,7 +777,7 @@ async def test_scroll_anchor_when_image_above_loads(tmp_path, monkeypatch):
         scroll_y = view.scroll_offset.y
         first_visible_y = None
         first_visible_key = None
-        for key, widget in app._message_widgets.items():
+        for key, widget in app._resources._message_widgets.items():
             wy = widget.virtual_region.y
             if wy >= scroll_y:
                 first_visible_y = wy - scroll_y
@@ -787,12 +787,12 @@ async def test_scroll_anchor_when_image_above_loads(tmp_path, monkeypatch):
         assert first_visible_key is not None
 
         # Trigger a re-render (simulating image load above).
-        app._refresh_message_render(force=True)
+        app._controllers.messages._refresh_message_render(force=True)
         await settle(pilot, count=10)
 
         # The first visible widget should still be at the same on-screen y.
         new_scroll_y = view.scroll_offset.y
-        new_widget = app._message_widgets.get(first_visible_key)
+        new_widget = app._resources._message_widgets.get(first_visible_key)
         assert new_widget is not None
         new_y = new_widget.virtual_region.y - new_scroll_y
         assert abs(new_y - first_visible_y) <= 2, (
@@ -819,17 +819,17 @@ async def test_scroll_stays_at_bottom_after_image_loads(tmp_path, monkeypatch):
         assert view.max_scroll_y > 0, "need scrollable content"
 
         scroll_calls: list[str] = []
-        orig_scroll_to_end = app._scroll_to_end
+        orig_scroll_to_end = app._controllers.scroll._scroll_to_end
         def spy_scroll_to_end(thread_id: str) -> None:
             scroll_calls.append(thread_id)
             orig_scroll_to_end(thread_id)
-        app._scroll_to_end = spy_scroll_to_end
+        app._controllers.scroll._scroll_to_end = spy_scroll_to_end
 
         # Case 1: scroll at the bottom -> was_at_bottom detected.
         view.scroll_y = view.max_scroll_y
         await settle(pilot)
         scroll_calls.clear()
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alice", app._current_messages, preserve_scroll=True, force=True
         )
         await settle(pilot, count=5)
@@ -845,7 +845,7 @@ async def test_scroll_stays_at_bottom_after_image_loads(tmp_path, monkeypatch):
         view.scroll_to(y=0, animate=False)
         await settle(pilot)
         scroll_calls.clear()
-        app._render_messages(
+        app._controllers.messages._render_messages(
             "alice", app._current_messages, preserve_scroll=True, force=True
         )
         await settle(pilot, count=5)
@@ -881,22 +881,22 @@ async def test_visible_selection_scrolled_up(tmp_path, monkeypatch):
 
         # Clear focus and selection.
         app.set_focus(None)
-        app._clear_message_selection()
+        app._controllers.selection._clear_message_selection()
         await settle(pilot)
 
         # Press Up — should select the lowest VISIBLE message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
         await settle(pilot)
 
-        selected_id = app._message_cursor_id
+        selected_id = app._selection_state.message_cursor_id
         assert selected_id is not None
 
         # The selected message must be visible on screen.
         scroll_y = view.scroll_offset.y
         view_height = view.content_region.height or view.size.height or 24
         selected_widget = None
-        for (key_id, _aid, _occ), widget in app._message_widgets.items():
+        for (key_id, _aid, _occ), widget in app._resources._message_widgets.items():
             if key_id == selected_id:
                 selected_widget = widget
                 break
@@ -908,7 +908,7 @@ async def test_visible_selection_scrolled_up(tmp_path, monkeypatch):
         )
 
         # It must be the LOWEST visible message (not the newest).
-        all_ids = app._selectable_message_ids()
+        all_ids = app._controllers.selection._selectable_message_ids()
         selected_idx = all_ids.index(selected_id)
         assert selected_idx < len(all_ids) - 1, (
             "selected the newest message instead of lowest visible"
@@ -939,7 +939,7 @@ async def test_unsend_cleanup_only_on_actual_unsent(tmp_path, monkeypatch):
     app = make_app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "alice")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=10.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=10.0)
         await settle(pilot)
 
         # Find the image message and its cache key.
@@ -950,8 +950,8 @@ async def test_unsend_cleanup_only_on_actual_unsent(tmp_path, monkeypatch):
         assert img_msgs
         target = img_msgs[-1]
         cache_key = media_cache_key("alice", target.attachment_id)
-        assert cache_key in app._media_ready
-        cached_path = app._media_ready[cache_key]
+        assert cache_key in app._media_state.media_ready
+        cached_path = app._media_state.media_ready[cache_key]
         assert cached_path.exists()
 
         # Simulate the message dropping out of the loaded window
@@ -986,7 +986,7 @@ async def test_unsend_cleanup_on_actual_unsent(tmp_path, monkeypatch):
     app = make_app(backend)
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "alice")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=10.0)
+        await wait_until(pilot, lambda: len(app._media_state.media_ready) >= 1, timeout=10.0)
         await settle(pilot)
 
         img_msgs = [
@@ -996,16 +996,16 @@ async def test_unsend_cleanup_on_actual_unsent(tmp_path, monkeypatch):
         assert img_msgs
         target = img_msgs[-1]
         cache_key = media_cache_key("alice", target.attachment_id)
-        cached_path = app._media_ready[cache_key]
+        cached_path = app._media_state.media_ready[cache_key]
 
         # Actually unsend the message.
         await backend.unsend("alice", target.id)
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
 
         # Cache must be deleted.
         assert not cached_path.exists(), "cache not deleted on actual unsent"
-        assert cache_key not in app._media_ready
+        assert cache_key not in app._media_state.media_ready
 
 
 async def test_unsend_during_inflight_download(tmp_path, monkeypatch):
@@ -1051,11 +1051,11 @@ async def test_unsend_during_inflight_download(tmp_path, monkeypatch):
         # Unsend while download is in flight.
         await backend.unsend("alice", target.id)
         download_release.set()
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot, count=10)
 
         # The late download result must NOT bring the file back.
-        assert cache_key not in app._media_ready, (
+        assert cache_key not in app._media_state.media_ready, (
             "late download result resurrected the cache"
         )
 
@@ -1135,11 +1135,11 @@ async def test_reaction_line_has_gap_before_count(tmp_path, monkeypatch):
         messages = await backend.messages("alice")
         target = messages[0]
         await backend.react("alice", target.id, "\u2764")
-        await app._refresh_all(manual=True)
+        await app._controllers.refresh._refresh_all(manual=True)
         await settle(pilot)
 
         # Find the reactions Static and check its content.
-        for widget in app._message_widgets.values():
+        for widget in app._resources._message_widgets.values():
             for child in widget.children:
                 if isinstance(child, Static) and child.has_class("reactions"):
                     content = child.content
@@ -1207,18 +1207,18 @@ async def test_click_empty_space_then_up_selects_newest(tmp_path, monkeypatch):
 
         # First Up selects the newest message.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id is not None)
-        assert app._message_cursor_id == messages[-1].id, (
-            f"expected newest {messages[-1].id}, got {app._message_cursor_id}"
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is not None)
+        assert app._selection_state.message_cursor_id == messages[-1].id, (
+            f"expected newest {messages[-1].id}, got {app._selection_state.message_cursor_id}"
         )
 
         # Next Up moves one further up.
         await pilot.press("up")
-        await wait_until(pilot, lambda: app._message_cursor_id == messages[-2].id)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id == messages[-2].id)
 
         # Esc returns to composer.
         await pilot.press("escape")
-        await wait_until(pilot, lambda: app._message_cursor_id is None)
+        await wait_until(pilot, lambda: app._selection_state.message_cursor_id is None)
         assert app.focused is app.query_one("#composer", Input)
 
 
@@ -1250,7 +1250,7 @@ async def test_click_empty_space_then_down_focuses_composer(tmp_path, monkeypatc
         # Down with nothing selected focuses the composer, does NOT select.
         await pilot.press("down")
         await settle(pilot)
-        assert app._message_cursor_id is None, "Down must not select a message"
+        assert app._selection_state.message_cursor_id is None, "Down must not select a message"
         assert app.focused is composer, f"expected composer focus, got {app.focused}"
         assert composer.value == "hello draft", "draft must be kept"
 
@@ -1280,7 +1280,7 @@ async def test_attachment_picker_no_raw_ids(tmp_path, monkeypatch):
         await settle(pilot)
 
         await pilot.press("f5")
-        await wait_until(pilot, lambda: app._modal_depth > 0)
+        await wait_until(pilot, lambda: app._lifecycle.modal_depth > 0)
         await settle(pilot)
 
         from m_tui.app import AttachmentPicker, AttachmentItem

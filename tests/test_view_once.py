@@ -177,7 +177,7 @@ def _shortcuts(app: MessengerApp) -> str:
 
 def _row_text(app: MessengerApp, message_id: str) -> str:
     """The sender line a plain message row currently shows, "" before layout."""
-    widget = app._message_widgets.get((message_id, "", 0))
+    widget = app._resources._message_widgets.get((message_id, "", 0))
     lines = [child for child in widget.query(".message-line")] if widget else []
     return _plain(lines[0]) if lines else ""
 
@@ -194,14 +194,14 @@ def _reply_bar(app: MessengerApp) -> str:
 async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await pilot.pause(0.05)
     await app._open_conversation(thread)
-    await _until(pilot, lambda: app._rendered_thread_id == thread)
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == thread)
 
 
 async def _select_latest(app: MessengerApp, pilot) -> str:
     messages = app._current_messages
     target = messages[-1].id
     await pilot.press("up")
-    await _until(pilot, lambda: app._message_cursor_id == target)
+    await _until(pilot, lambda: app._selection_state.message_cursor_id == target)
     return target
 
 
@@ -659,7 +659,7 @@ async def test_the_reply_quote_uses_the_displayed_label() -> None:
         await _select_latest(app, pilot)
 
         await pilot.press("r")
-        await _until(pilot, lambda: app._reply_target is not None)
+        await _until(pilot, lambda: app._composer_state.reply_target is not None)
         await pilot.pause(0.05)
 
         assert _reply_bar(app).endswith(VIEW_ONCE_PHOTO_PRESS_LABEL)
@@ -773,7 +773,7 @@ async def test_view_once_video_confirm_and_blocked() -> None:
         assert backend.calls == []
 
         await pilot.press("up")
-        await _until(pilot, lambda: app._message_cursor_id == "m1")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "m1")
         await _press_o(app, pilot)
         await pilot.pause(0.05)
         assert _status(app) == view_once_flow.MESSENGER_ONLY_VIDEO_TEXT
@@ -793,11 +793,11 @@ async def test_shortcuts_offer_o_open_once_only_while_available() -> None:
     async with app.run_test(size=(100, 32)) as pilot:
         await _open(app, pilot)
         await pilot.press("up")
-        await _until(pilot, lambda: app._message_cursor_id == "m2")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "m2")
         assert "o open once" not in _shortcuts(app)
 
         await pilot.press("up")
-        await _until(pilot, lambda: app._message_cursor_id == "m1")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "m1")
         assert "o open once" in _shortcuts(app)
 
 

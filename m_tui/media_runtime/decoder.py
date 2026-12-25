@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -38,18 +39,19 @@ def _shrink_image(image: PILImage.Image, box: tuple[int, int]) -> PILImage.Image
     return small
 
 
+@dataclass(kw_only=True, eq=False, repr=False)
 class DecoderController:
     cache: CacheController
     conversation_state: ConversationState
     downloads: DownloadsState
     lifecycle: LifecycleState
     media_state: MediaState
-    presentation: PresentationController
+    presentation: PresentationController = field(init=False)
     resources: RuntimeResources
     size_cache: SizeCacheController
-    status: StatusController
+    status: StatusController = field(init=False)
     ui: TextualPorts
-    viewport: ViewportController
+    viewport: ViewportController = field(init=False)
     viewport_state: ViewportState
 
     def _load_media_image_off_thread(

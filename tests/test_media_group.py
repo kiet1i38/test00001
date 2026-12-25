@@ -101,7 +101,7 @@ async def _until(pilot, predicate, timeout: float = 15.0) -> None:
 async def _open(app: MessengerApp, pilot, thread: str = "t1") -> None:
     await pilot.pause(0.1)
     await app._open_conversation(thread)
-    await _until(pilot, lambda: app._rendered_thread_id == thread)
+    await _until(pilot, lambda: app._conversation_state.rendered_thread_id == thread)
 
 
 async def _settle_media(pilot, app: MessengerApp) -> None:
@@ -115,17 +115,17 @@ async def _settle_media(pilot, app: MessengerApp) -> None:
 
     def drained() -> bool:
         return (
-            not app._media_queue
-            and not app._media_loading
-            and not app._media_image_loading
-            and not app._media_revalidating
+            not app._downloads.media_queue
+            and not app._downloads.media_loading
+            and not app._media_state.media_image_loading
+            and not app._media_state.media_revalidating
         )
 
     def pictures_done() -> bool:
         viewport = view.scrollable_content_region
         visible = [
             w
-            for w in app._message_widgets.values()
+            for w in app._resources._message_widgets.values()
             if w.message.attachment_id and w.region.overlaps(viewport)
         ]
         return all(
@@ -155,7 +155,7 @@ def _units(app: MessengerApp):
 
 
 def _select_tile(app: MessengerApp, key: tuple[str, str, int]) -> None:
-    widget = app._message_widgets[key]
+    widget = app._resources._message_widgets[key]
     app._handle_message_click(key, widget._album_index)
 
 
@@ -277,10 +277,10 @@ async def test_tiles_share_row_and_wrap(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        assert len(app._media_groups) == 1
-        group = app._media_groups[0]
+        assert len(app._resources._media_groups) == 1
+        group = app._resources._media_groups[0]
         assert len(group.tile_keys) == 4
-        regions = [app._message_widgets[k].region for k in group.tile_keys]
+        regions = [app._resources._message_widgets[k].region for k in group.tile_keys]
         # 125 columns wide: two 34-column tiles per row -> rows of 2 + 2.
         assert regions[0].y == regions[1].y, "first two tiles share a row"
         assert regions[0].x < regions[1].x, "tiles flow left to right"
@@ -297,8 +297,8 @@ async def test_tiles_wrap_on_narrow_window(tmp_path) -> None:
     async with app.run_test(size=(60, 30)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
-        regions = [app._message_widgets[k].region for k in group.tile_keys]
+        group = app._resources._media_groups[0]
+        regions = [app._resources._message_widgets[k].region for k in group.tile_keys]
         # 60 columns wide: one tile per row.
         ys = [r.y for r in regions]
         assert len(set(ys)) == 4, f"expected one tile per row, got {ys}"
@@ -312,8 +312,8 @@ async def test_group_of_one_looks_like_today(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        assert app._media_groups == []
-        widget = app._message_widgets[("m1", "a1", 0)]
+        assert app._resources._media_groups == []
+        widget = app._resources._message_widgets[("m1", "a1", 0)]
         assert not widget._tile_mode
         assert widget.parent is app.query_one("#conversation", ConversationView)
         # Single photos keep the 16-row cap, not the 12-row tile height.
@@ -328,14 +328,14 @@ async def test_counter_line(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         assert group.counter_text() == "3 photos"
         _select_tile(app, group.tile_keys[1])
         await pilot.pause(0.3)
         assert group.counter_text() == "2/3"
         # No "[1/4]" style indicator inside tiles anymore.
         for key in group.tile_keys:
-            tile = app._message_widgets[key]
+            tile = app._resources._message_widgets[key]
             assert not any(
                 child.has_class("album-indicator") for child in tile.children
             )
@@ -347,14 +347,14 @@ async def test_one_sender_line_per_group(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         headers = [
             child for child in group.children if child.has_class("group-header")
         ]
         assert len(headers) == 1
         assert "Ann" in headers[0].content.plain
         for key in group.tile_keys:
-            tile = app._message_widgets[key]
+            tile = app._resources._message_widgets[key]
             assert not any(
                 child.has_class("message-line") for child in tile.children
             )
@@ -382,38 +382,38 @@ async def test_left_right_move_between_tiles_stopping_at_ends(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         _select_tile(app, group.tile_keys[0])
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "alb"
-        assert app._album_cursor["alb"] == 0
+        assert app._selection_state.message_cursor_id == "alb"
+        assert app._selection_state.album_cursor["alb"] == 0
 
-        app._move_album_selection(-1)  # left at the start: stays
+        app._controllers.selection._move_album_selection(-1)  # left at the start: stays
         await pilot.pause(0.2)
-        assert app._album_cursor["alb"] == 0
+        assert app._selection_state.album_cursor["alb"] == 0
 
-        app._move_album_selection(1)
+        app._controllers.selection._move_album_selection(1)
         await pilot.pause(0.2)
-        assert app._album_cursor["alb"] == 1
+        assert app._selection_state.album_cursor["alb"] == 1
         selected = [
             k for k in group.tile_keys
-            if app._message_widgets[k].has_class("-tile-selected")
+            if app._resources._message_widgets[k].has_class("-tile-selected")
         ]
         assert selected == [group.tile_keys[1]], "only the selected tile is highlighted"
         # The accent border must not change the tile's size.
-        sizes = {k: app._message_widgets[k].region.size for k in group.tile_keys}
-        app._move_album_selection(-1)
+        sizes = {k: app._resources._message_widgets[k].region.size for k in group.tile_keys}
+        app._controllers.selection._move_album_selection(-1)
         await pilot.pause(0.2)
-        assert app._album_cursor["alb"] == 0
-        assert {k: app._message_widgets[k].region.size for k in group.tile_keys} == sizes
-        app._move_album_selection(1)
+        assert app._selection_state.album_cursor["alb"] == 0
+        assert {k: app._resources._message_widgets[k].region.size for k in group.tile_keys} == sizes
+        app._controllers.selection._move_album_selection(1)
         await pilot.pause(0.2)
 
-        app._move_album_selection(1)
+        app._controllers.selection._move_album_selection(1)
         await pilot.pause(0.2)
-        app._move_album_selection(1)  # right at the end: stays
+        app._controllers.selection._move_album_selection(1)  # right at the end: stays
         await pilot.pause(0.2)
-        assert app._album_cursor["alb"] == 2
+        assert app._selection_state.album_cursor["alb"] == 2
 
 
 async def test_left_right_in_separate_id_group_moves_cursor_id(tmp_path) -> None:
@@ -421,18 +421,18 @@ async def test_left_right_in_separate_id_group_moves_cursor_id(tmp_path) -> None
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        chain = app._media_groups[1]
+        chain = app._resources._media_groups[1]
         assert [k[0] for k in chain.tile_keys] == ["b1", "b2"]
         _select_tile(app, chain.tile_keys[0])
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "b1"
-        app._move_album_selection(1)
+        assert app._selection_state.message_cursor_id == "b1"
+        app._controllers.selection._move_album_selection(1)
         await pilot.pause(0.2)
         # The cursor id is the selected tile's OWN message id.
-        assert app._message_cursor_id == "b2"
-        app._move_album_selection(1)  # end: stays
+        assert app._selection_state.message_cursor_id == "b2"
+        app._controllers.selection._move_album_selection(1)  # end: stays
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "b2"
+        assert app._selection_state.message_cursor_id == "b2"
 
 
 async def test_up_down_skip_tiles_and_enter_first_or_last(tmp_path) -> None:
@@ -440,53 +440,53 @@ async def test_up_down_skip_tiles_and_enter_first_or_last(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        album, chain = app._media_groups
+        album, chain = app._resources._media_groups
 
         # Stand on the text message between the groups.
         _select_tile(app, ("t1", "", 0))
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "t1"
+        assert app._selection_state.message_cursor_id == "t1"
 
         # Down enters the chain group from above: first tile.
-        app._move_message_selection(1)
+        app._controllers.selection._move_message_selection(1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "b1"
+        assert app._selection_state.message_cursor_id == "b1"
 
         # Down again leaves the group for the next message (skips b2).
-        app._move_message_selection(1)
+        app._controllers.selection._move_message_selection(1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "t2"
+        assert app._selection_state.message_cursor_id == "t2"
 
         # Up re-enters the chain from below: last tile.
-        app._move_message_selection(-1)
+        app._controllers.selection._move_message_selection(-1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "b2"
+        assert app._selection_state.message_cursor_id == "b2"
 
         # Up again skips b1 and lands on the text message.
-        app._move_message_selection(-1)
+        app._controllers.selection._move_message_selection(-1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "t1"
+        assert app._selection_state.message_cursor_id == "t1"
 
         # Up enters the album from below: last tile.
-        app._move_message_selection(-1)
+        app._controllers.selection._move_message_selection(-1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "alb"
-        assert app._album_cursor["alb"] == 2
+        assert app._selection_state.message_cursor_id == "alb"
+        assert app._selection_state.album_cursor["alb"] == 2
 
         # Down enters the album from above: first tile.
-        app._move_message_selection(1)
+        app._controllers.selection._move_message_selection(1)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "t1"
-        app._move_message_selection(-1)
+        assert app._selection_state.message_cursor_id == "t1"
+        app._controllers.selection._move_message_selection(-1)
         await pilot.pause(0.2)
-        assert app._album_cursor["alb"] == 2
-        app._move_message_selection(1)
+        assert app._selection_state.album_cursor["alb"] == 2
+        app._controllers.selection._move_message_selection(1)
         await pilot.pause(0.2)
-        app._move_message_selection(-1)
+        app._controllers.selection._move_message_selection(-1)
         await pilot.pause(0.2)
         # From t1 moving up enters the album from below (last tile) again.
-        assert app._message_cursor_id == "alb"
-        assert app._album_cursor["alb"] == 2
+        assert app._selection_state.message_cursor_id == "alb"
+        assert app._selection_state.album_cursor["alb"] == 2
 
 
 async def test_mouse_click_selects_tile_under_pointer(tmp_path) -> None:
@@ -494,14 +494,14 @@ async def test_mouse_click_selects_tile_under_pointer(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        chain = app._media_groups[1]
+        chain = app._resources._media_groups[1]
         key = chain.tile_keys[1]
         _select_tile(app, key)
         await pilot.pause(0.2)
-        assert app._message_cursor_id == "b2"
+        assert app._selection_state.message_cursor_id == "b2"
         selected = [
             k for k in chain.tile_keys
-            if app._message_widgets[k].has_class("-tile-selected")
+            if app._resources._message_widgets[k].has_class("-tile-selected")
         ]
         assert selected == [key]
 
@@ -514,21 +514,21 @@ async def test_actions_hit_selected_tiles_message_id(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        chain = app._media_groups[1]
+        chain = app._resources._media_groups[1]
         _select_tile(app, chain.tile_keys[1])  # b2
         await pilot.pause(0.2)
 
         # react
-        await app._perform_message_action("t1", app._message_cursor_id, "react", "👍")
+        await app._controllers.message_actions._perform_message_action("t1", app._selection_state.message_cursor_id, "react", "👍")
         await pilot.pause(0.3)
         assert backend.reacts == [("b2", "👍")]
 
         # reply
-        await app._begin_reply()
+        await app._controllers.message_actions._begin_reply()
         await pilot.pause(0.2)
-        assert app._reply_target is not None
-        assert app._reply_target[1] == "b2"
-        app._clear_reply_target()
+        assert app._composer_state.reply_target is not None
+        assert app._composer_state.reply_target[1] == "b2"
+        app._controllers.composer._clear_reply_target()
 
         # unsend (own message only: make b2 ours)
         for message in backend.message_data:
@@ -539,7 +539,7 @@ async def test_actions_hit_selected_tiles_message_id(tmp_path) -> None:
         await pilot.pause(0.3)
         _select_tile(app, chain.tile_keys[1])
         await pilot.pause(0.2)
-        await app._perform_message_action("t1", app._message_cursor_id, "unsend")
+        await app._controllers.message_actions._perform_message_action("t1", app._selection_state.message_cursor_id, "unsend")
         await pilot.pause(0.3)
         assert backend.unsends == ["b2"]
 
@@ -549,7 +549,7 @@ async def test_save_key_hits_selected_tiles_attachment(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        chain = app._media_groups[1]
+        chain = app._resources._media_groups[1]
         _select_tile(app, chain.tile_keys[1])  # b2
         await pilot.pause(0.2)
         # F5 with a selection saves that tile's attachment directly.
@@ -558,7 +558,7 @@ async def test_save_key_hits_selected_tiles_attachment(tmp_path) -> None:
         async def fake_open(thread_id, attachment_id):
             saved.append(attachment_id)
 
-        app._open_save_destination = fake_open
+        app._controllers.attachments._open_save_destination = fake_open
         await app.action_save_attachment()
         await pilot.pause(0.2)
         assert saved == ["b2"]
@@ -598,11 +598,11 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         assert len(group.tile_keys) == 4
         _select_tile(app, group.tile_keys[0])  # p1
-        await _until(pilot, lambda: app._message_widgets[group.tile_keys[0]]._selected)
-        await app._open_selected_media()
+        await _until(pilot, lambda: app._resources._message_widgets[group.tile_keys[0]]._selected)
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         viewer = app.screen
         hint = viewer.query_one("#viewer-hint")
@@ -613,7 +613,7 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
 
         await pilot.press("right")
         await _until(pilot, lambda: hint_has("2/3"))
-        assert app._media_viewer_widget == group.tile_keys[1]
+        assert app._playback_state.media_viewer_widget == group.tile_keys[1]
 
         await pilot.press("right")
         await _until(pilot, lambda: hint_has("3/3"))
@@ -629,7 +629,7 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
         # Closing leaves the viewed tile selected.
         await pilot.press("escape")
         await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
-        await _until(pilot, lambda: app._message_cursor_id == "p2")
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "p2")
 
 
 # -- inline video in a tile ---------------------------------------------------
@@ -664,48 +664,48 @@ async def test_inline_video_in_tile_keeps_layout(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         assert len(group.tile_keys) == 3
         # Wait until every tile (including the video poster) has its picture
         # so the layout is stable before measuring.
         await _until(
             pilot,
             lambda: all(
-                app._message_widgets[k]._image_widget is not None
+                app._resources._message_widgets[k]._image_widget is not None
                 for k in group.tile_keys
             ),
         )
         await pilot.pause(0.15)
-        regions_before = {k: app._message_widgets[k].region for k in group.tile_keys}
+        regions_before = {k: app._resources._message_widgets[k].region for k in group.tile_keys}
         group_region_before = group.region
 
         _select_tile(app, group.tile_keys[1])  # the video tile
-        await _until(pilot, lambda: app._message_widgets[group.tile_keys[1]]._selected)
-        await app._open_selected_media()
+        await _until(pilot, lambda: app._resources._message_widgets[group.tile_keys[1]]._selected)
+        await app._controllers.viewer._open_selected_media()
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
         await _until(pilot, lambda: player.position() > 0)
         # The player plays inside the tile box at the same size.
-        tile = app._message_widgets[group.tile_keys[1]]
+        tile = app._resources._message_widgets[group.tile_keys[1]]
         assert player.widget.cell_width == tile._media_cell_size[0]
         assert player.widget.cell_height == tile._media_cell_size[1]
         # No layout move when playback starts.
-        assert {k: app._message_widgets[k].region for k in group.tile_keys} == regions_before
+        assert {k: app._resources._message_widgets[k].region for k in group.tile_keys} == regions_before
         assert group.region == group_region_before
 
         # Playing survives selection moves inside the group.
-        app._move_album_selection(-1)
-        await _until(pilot, lambda: app._message_cursor_id == "p1")
+        app._controllers.selection._move_album_selection(-1)
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "p1")
         assert app._inline_player is player and not player.stopped
-        app._move_album_selection(1)
-        await _until(pilot, lambda: app._message_cursor_id == "v1")
+        app._controllers.selection._move_album_selection(1)
+        await _until(pilot, lambda: app._selection_state.message_cursor_id == "v1")
         assert app._inline_player is player and not player.stopped
 
         # No layout move when playback stops.
         app._stop_inline()
         await _until(pilot, lambda: app._inline_player is None)
         await pilot.pause(0.15)
-        assert {k: app._message_widgets[k].region for k in group.tile_keys} == regions_before
+        assert {k: app._resources._message_widgets[k].region for k in group.tile_keys} == regions_before
 
 
 # -- unsend of the middle tile ------------------------------------------------
@@ -721,7 +721,7 @@ async def test_unsend_of_middle_tile_keeps_other_tiles_mounted(tmp_path) -> None
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         assert len(group.tile_keys) == 3
 
         # Unsend the middle tile's message.  The unsent message stays in the
@@ -736,19 +736,19 @@ async def test_unsend_of_middle_tile_keeps_other_tiles_mounted(tmp_path) -> None
         await app._load_messages("t1", preserve_scroll=True)
         await pilot.pause(0.6)
 
-        assert app._media_groups == []
-        assert ("m2", "a2", 0) not in app._message_widgets
+        assert app._resources._media_groups == []
+        assert ("m2", "a2", 0) not in app._resources._message_widgets
         for key in (("m1", "a1", 0), ("m3", "a3", 0)):
-            widget = app._message_widgets.get(key)
+            widget = app._resources._message_widgets.get(key)
             assert widget is not None
             assert not widget._tile_mode
         # The unsent message shows its placeholder text.
-        unsent_widget = app._message_widgets[("m2", "", 0)]
+        unsent_widget = app._resources._message_widgets[("m2", "", 0)]
         assert unsent_widget.message.unsent
         # The remaining photos still render their pictures.
         await _settle_media(pilot, app)
         for key in (("m1", "a1", 0), ("m3", "a3", 0)):
-            assert app._message_widgets[key]._image_widget is not None
+            assert app._resources._message_widgets[key]._image_widget is not None
 
 
 # -- incoming messages do not remount tiles -----------------------------------
@@ -764,10 +764,10 @@ async def test_incoming_message_does_not_remount_existing_tiles(tmp_path) -> Non
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
-        widgets_before = {k: app._message_widgets[k] for k in group.tile_keys}
+        group = app._resources._media_groups[0]
+        widgets_before = {k: app._resources._message_widgets[k] for k in group.tile_keys}
         images_before = {
-            k: app._message_widgets[k]._image_widget for k in group.tile_keys
+            k: app._resources._message_widgets[k]._image_widget for k in group.tile_keys
         }
 
         # A new photo arrives within the window: the group extends.
@@ -779,10 +779,10 @@ async def test_incoming_message_does_not_remount_existing_tiles(tmp_path) -> Non
 
         assert [k[0] for k in group.tile_keys] == ["p1", "p2", "p3"]
         for key, widget in widgets_before.items():
-            assert app._message_widgets.get(key) is widget, "tile widget remounted"
+            assert app._resources._message_widgets.get(key) is widget, "tile widget remounted"
         for key, image in images_before.items():
             if image is not None:
-                assert app._message_widgets[key]._image_widget is image, (
+                assert app._resources._message_widgets[key]._image_widget is image, (
                     "tile picture remounted"
                 )
 
@@ -791,7 +791,7 @@ async def test_incoming_message_does_not_remount_existing_tiles(tmp_path) -> Non
         await app._load_messages("t1", preserve_scroll=True)
         await pilot.pause(0.4)
         for key, widget in widgets_before.items():
-            assert app._message_widgets.get(key) is widget
+            assert app._resources._message_widgets.get(key) is widget
 
 
 # -- culling across many groups ------------------------------------------------
@@ -837,7 +837,7 @@ async def test_80_photos_in_groups_idle_and_scroll_stability(tmp_path, monkeypat
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        assert len(app._media_groups) == groups
+        assert len(app._resources._media_groups) == groups
 
         # Wait until decode activity settles (extended-window loads finish),
         # then confirm idle produces no further decodes.
@@ -868,7 +868,7 @@ async def test_80_photos_in_groups_idle_and_scroll_stability(tmp_path, monkeypat
             await pilot.pause()  # Measure the row after the requested scroll is rendered.
             ref = [
                 w
-                for w in app._message_widgets.values()
+                for w in app._resources._message_widgets.values()
                 if w.region.y >= viewport.y + 2 and w.region.y < viewport.bottom - 2
             ]
             if not ref:
@@ -883,7 +883,7 @@ async def test_80_photos_in_groups_idle_and_scroll_stability(tmp_path, monkeypat
                 bad.append((steps, y1 - y0))
             visible = [
                 w
-                for w in app._message_widgets.values()
+                for w in app._resources._message_widgets.values()
                 if w.message.attachment_id and w.region.overlaps(viewport)
             ]
             missing += any(w._image_widget is None for w in visible)
@@ -910,7 +910,7 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
         viewport = view.scrollable_content_region
         ref = next(
             w
-            for w in app._message_widgets.values()
+            for w in app._resources._message_widgets.values()
             if viewport.y + 2 <= w.region.y < viewport.bottom - 2
         )
         y0 = ref.region.y
@@ -925,15 +925,15 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
                 tmp_path / f"old{index}.jpg"
             )
         backend.message_data = older + backend.message_data
-        app._capture_history_hold("t1")
+        app._controllers.history._capture_history_hold("t1")
         await app._load_messages("t1", preserve_scroll=True)
         await _until(
             pilot,
-            lambda: bool(app._media_groups)
-            and [k[0] for k in app._media_groups[0].tile_keys][:2] == ["old1", "old2"],
+            lambda: bool(app._resources._media_groups)
+            and [k[0] for k in app._resources._media_groups[0].tile_keys][:2] == ["old1", "old2"],
         )
         # The group now starts with the older photos.
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         assert [k[0] for k in group.tile_keys][:2] == ["old1", "old2"]
         assert abs(ref.region.y - y0) <= 1, (
             f"read row moved from {y0} to {ref.region.y}"
@@ -956,13 +956,13 @@ async def test_selected_tile_border_rows_render_correctly(tmp_path) -> None:
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)
         await _settle_media(pilot, app)
-        group = app._media_groups[0]
+        group = app._resources._media_groups[0]
         key = group.tile_keys[0]
         _select_tile(app, key)
-        await _until(pilot, lambda: app._message_widgets[key]._selected)
+        await _until(pilot, lambda: app._resources._message_widgets[key]._selected)
         await pilot.pause(0.2)
 
-        tile = app._message_widgets[key]
+        tile = app._resources._message_widgets[key]
         region = tile.region
         strips = app.screen._compositor.render_strips()
         # Find the strip for each row of the tile and check the border chars
