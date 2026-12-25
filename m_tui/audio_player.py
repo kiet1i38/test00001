@@ -41,6 +41,7 @@ class AudioPlayer:
             self.path,
             audio_output=audio_output,
             parent_death_signal=parent_death_signal,
+            duration=self.duration,
         )
 
     def matches(self, thread_id: str, message_id: str, cache_key: str) -> bool:
@@ -67,3 +68,7 @@ class AudioPlayer:
     def seek(self, delta: float) -> float:
         """Seek relative seconds (clamped at 0); returns the new position."""
         return self.clock.seek(delta)
+
+    def seek_to(self, position: float) -> float:
+        """Seek to an absolute position; returns the clamped target."""
+        return self.clock.seek_to(position)

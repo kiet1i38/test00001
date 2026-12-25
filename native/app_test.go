@@ -44,6 +44,7 @@ func (f *routerTestLightspeed) PostHandlePublishResponse(_ *table.LSTable) {
 type routerTestEncryptedCall struct {
 	threadID int64
 	text     string
+	token    string
 }
 
 type routerTestEncrypted struct {
@@ -277,8 +278,8 @@ func (f *routerTestConfirmedEncrypted) SetGroup(threadID int64, group bool) {
 	f.groupCalls = append(f.groupCalls, routerTestGroupCall{threadID: threadID, group: group})
 }
 
-func (f *routerTestConfirmedEncrypted) SendText(_ context.Context, threadID int64, text string) (string, error) {
-	f.textCalls = append(f.textCalls, routerTestEncryptedCall{threadID: threadID, text: text})
+func (f *routerTestConfirmedEncrypted) SendText(_ context.Context, threadID int64, text, summonToken string) (string, error) {
+	f.textCalls = append(f.textCalls, routerTestEncryptedCall{threadID: threadID, text: text, token: summonToken})
 	return f.textID, f.textErr
 }
 

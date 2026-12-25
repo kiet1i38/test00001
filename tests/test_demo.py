@@ -97,7 +97,9 @@ async def test_reply_uses_stable_target_and_bounded_preview(backend):
     assert reply.id
     assert reply.id != original.id
     assert reply.from_me
-    assert reply.reply_to == ReplyTo(sender=original.sender, text=original.text[:120])
+    assert reply.reply_to == ReplyTo(
+        sender=original.sender, text=original.text[:120], id=original.id
+    )
 
 
 async def test_reaction_add_change_and_remove(backend):

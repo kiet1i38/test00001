@@ -86,7 +86,7 @@ def process_running(pid: int) -> bool:
         return pid in win32process.EnumProcesses()
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return stat.rsplit(")", 1)[1].strip().split()[0] != "Z"
 

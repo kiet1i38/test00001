@@ -41,6 +41,7 @@ type encryptedClient struct {
 	onMessage          func(threadID, senderID int64, messageID, text string, timestampMS int64)
 	onMessageWithMedia func(threadID, senderID int64, messageID, text string, timestampMS int64, media *mediaRef)
 	onEvent            encryptedEventHandler
+	onUndecryptable    func(threadID int64)
 	suppressDebugLog   bool
 	cancel             context.CancelFunc
 	runCtx             context.Context
@@ -367,11 +368,14 @@ func (ec *encryptedClient) isClosed() bool {
 }
 
 func (ec *encryptedClient) Send(ctx context.Context, threadID int64, text string) error {
-	_, err := ec.SendText(ctx, threadID, text)
+	_, err := ec.SendText(ctx, threadID, text, "")
 	return err
 }
 
-func (ec *encryptedClient) SendText(ctx context.Context, threadID int64, text string) (string, error) {
+// SendText sends one encrypted text message and returns its confirmed ID. The
+// summon token is the app layer's token for a Meta AI prompt and empty
+// otherwise; it only annotates the message, the text is sent as typed.
+func (ec *encryptedClient) SendText(ctx context.Context, threadID int64, text, summonToken string) (string, error) {
 	if ec == nil {
 		return "", errors.New("send on nil encrypted client")
 	}
@@ -397,7 +401,7 @@ func (ec *encryptedClient) SendText(ctx context.Context, threadID int64, text st
 	resp, err := client.SendFBMessage(
 		opCtx,
 		threadJID,
-		newEncryptedTextMessage(text),
+		newEncryptedTextMessage(text, summonToken),
 		&waMsgApplication.MessageApplication_Metadata{},
 		whatsmeow.SendRequestExtra{ID: messageID},
 	)
@@ -411,35 +415,40 @@ func (ec *encryptedClient) SendText(ctx context.Context, threadID int64, text st
 }
 
 func (ec *encryptedClient) SendAttachment(ctx context.Context, threadID int64, path string, image bool) (string, error) {
+	receipt, err := ec.sendAttachmentWithMedia(ctx, threadID, path, image)
+	return receipt.messageID, err
+}
+
+func (ec *encryptedClient) sendAttachmentWithMedia(ctx context.Context, threadID int64, path string, image bool) (encryptedMediaSendReceipt, error) {
 	if ec == nil {
-		return "", errors.New("send attachment on nil encrypted client")
+		return encryptedMediaSendReceipt{}, errors.New("send attachment on nil encrypted client")
 	}
 	if ctx == nil {
-		return "", errors.New("send encrypted attachment with nil context")
+		return encryptedMediaSendReceipt{}, errors.New("send encrypted attachment with nil context")
 	}
 	if path == "" {
-		return "", errors.New("send encrypted attachment with empty path")
+		return encryptedMediaSendReceipt{}, errors.New("send encrypted attachment with empty path")
 	}
 	threadJID, err := ec.threadJID(threadID)
 	if err != nil {
-		return "", err
+		return encryptedMediaSendReceipt{}, err
 	}
 	opCtx, client, done, err := ec.beginOperation(ctx)
 	if err != nil {
-		return "", err
+		return encryptedMediaSendReceipt{}, err
 	}
 	defer done()
 	if err = encryptedConnectionReady(client); err != nil {
-		return "", err
+		return encryptedMediaSendReceipt{}, err
 	}
-	messageID, err := sendEncryptedMedia(opCtx, client, threadJID, path, image)
+	receipt, err := sendEncryptedMediaWithRef(opCtx, client, threadJID, path, image)
 	if err != nil {
-		return "", fmt.Errorf("send encrypted attachment: %w", err)
+		return encryptedMediaSendReceipt{}, fmt.Errorf("send encrypted attachment: %w", err)
 	}
-	if messageID == "" {
-		return "", errors.New("send encrypted attachment returned an empty message ID")
+	if receipt.messageID == "" {
+		return encryptedMediaSendReceipt{}, errors.New("send encrypted attachment returned an empty message ID")
 	}
-	return messageID, nil
+	return receipt, nil
 }
 
 func (ec *encryptedClient) HasAttachment(threadID int64, messageID string) bool {
@@ -569,6 +578,21 @@ func (ec *encryptedClient) reconcileEncryptedThreadLocked(threadID int64, desire
 }
 
 func (ec *encryptedClient) handleEvent(rawEvent any) {
+	if undecryptable, ok := rawEvent.(*events.UndecryptableMessage); ok && undecryptable != nil && ec != nil {
+		if !ec.suppressDebugLog {
+			writeUndecryptableDebugLog(undecryptable)
+			if ec.onUndecryptable != nil {
+				chatJID := undecryptable.Info.Chat
+				if !undecryptable.Info.MsgMetaInfo.TargetChat.IsEmpty() {
+					chatJID = undecryptable.Info.MsgMetaInfo.TargetChat
+				}
+				if threadID, err := encryptedNumericID(chatJID.User, "thread"); err == nil {
+					ec.onUndecryptable(threadID)
+				}
+			}
+		}
+		return
+	}
 	evt, ok := rawEvent.(*events.FBMessage)
 	if !ok || evt == nil || ec == nil {
 		return
@@ -622,11 +646,15 @@ func (ec *encryptedClient) acceptEvent(evt *events.FBMessage) (encryptedIncoming
 		return encryptedIncomingMessage{}, nil, err
 	}
 	defer done()
-	converted, media, err := convertEncryptedIncomingMessage(evt)
+	source := "live"
+	if ec.suppressDebugLog {
+		source = "history"
+	}
+	converted, media, err := convertEncryptedIncomingMessageWithSource(evt, source)
 	if err != nil {
 		return encryptedIncomingMessage{}, nil, err
 	}
-	ec.rememberEncryptedThread(evt.Info.Chat)
+	ec.rememberEncryptedThread(encryptedEffectiveChatJID(evt, converted.senderID))
 	if media != nil {
 		ec.storeEncryptedAttachment(converted.threadID, converted.messageID, media)
 	}
@@ -714,10 +742,19 @@ func (ec *encryptedClient) storeEncryptedAttachment(threadID int64, messageID st
 	if ec.attachments == nil {
 		ec.attachments = make(map[encryptedAttachmentKey]*mediaRef)
 	}
-	if _, exists := ec.attachments[key]; !exists {
+	cloned := *ref
+	cloned.width, cloned.height = validatedAttachmentDimensions(cloned.width, cloned.height)
+	if previous, exists := ec.attachments[key]; exists {
+		cloned.width, cloned.height = mergeAttachmentDimensions(
+			previous.width, previous.height, cloned.width, cloned.height,
+		)
+		if cloned.advertisedSize == 0 {
+			cloned.advertisedSize = previous.advertisedSize
+		}
+	} else {
 		ec.attachmentOrder = append(ec.attachmentOrder, key)
 	}
-	ec.attachments[key] = ref
+	ec.attachments[key] = &cloned
 	ec.boundEncryptedAttachmentsLocked()
 }
 

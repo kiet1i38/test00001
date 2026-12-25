@@ -88,7 +88,7 @@ func TestEncryptedActionRemoteJIDRules(t *testing.T) {
 		}
 	}
 
-	quoted := reactionFixEvent(direct, "2", "reply", newEncryptedTextMessage("reply"))
+	quoted := reactionFixEvent(direct, "2", "reply", newEncryptedTextMessage("reply", ""))
 	quoted.FBApplication = &waMsgApplication.MessageApplication{Metadata: &waMsgApplication.MessageApplication_Metadata{
 		QuotedMessage: &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
 			StanzaID: proto.String("target"), RemoteJID: proto.String("1@msgr"),

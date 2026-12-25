@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -34,7 +33,7 @@ func TestEncryptedClientSetGroupPreservesLearnedJIDAndRejectsConflicts(t *testin
 	if learned.Server != waTypes.MessengerServer {
 		t.Fatalf("SetGroup overrode learned JID: %#v", learned)
 	}
-	if _, err = ec.SendText(context.Background(), 23456, "must not send"); err == nil {
+	if _, err = ec.SendText(context.Background(), 23456, "must not send", ""); err == nil {
 		t.Fatal("SendText unexpectedly accepted a conflicting thread JID")
 	}
 
@@ -131,7 +130,7 @@ func TestEncryptedClientHandleEventStoresMediaWithSameMessageID(t *testing.T) {
 	}
 }
 
-func TestEncryptedClientIgnoresViewOnceMedia(t *testing.T) {
+func TestEncryptedClientLabelsViewOnceMedia(t *testing.T) {
 	image := makeTestImageMessage(t, "image/png", 400, 400, 1024).GetPayload().GetContent().GetImageMessage()
 	message := encryptedTestConsumer(&waConsumerApplication.ConsumerApplication_Content{
 		Content: &waConsumerApplication.ConsumerApplication_Content_ViewOnceMessage{
@@ -143,20 +142,35 @@ func TestEncryptedClientIgnoresViewOnceMedia(t *testing.T) {
 		},
 	})
 	evt := encryptedTestEvent(message)
-	if _, media, err := convertEncryptedIncomingMessage(evt); !errors.Is(err, errViewOnceEncryptedMessage) || media != nil {
-		t.Fatalf("view-once conversion = media %#v, error %v; want ignored", media, err)
+	converted, media, err := convertEncryptedIncomingMessage(evt)
+	if err != nil {
+		t.Fatalf("view-once conversion returned error: %v", err)
+	}
+	if media != nil {
+		t.Fatalf("view-once conversion returned media: %#v", media)
+	}
+	if converted.text != "[View-once photo: open in Messenger]" {
+		t.Fatalf("view-once text = %q", converted.text)
 	}
 
 	calls := 0
+	gotText := ""
 	ec := &encryptedClient{onMessage: func(threadID, senderID int64, messageID, text string, timestampMS int64) {
 		calls++
+		gotText = text
 	}}
 	ec.handleEvent(evt)
-	if calls != 0 {
-		t.Fatalf("view-once message triggered %d callbacks", calls)
+	if calls != 1 {
+		t.Fatalf("view-once message triggered %d callbacks; want 1", calls)
+	}
+	if gotText != "[View-once photo: open in Messenger]" {
+		t.Fatalf("view-once callback text = %q", gotText)
 	}
 	if ec.HasAttachment(12345, evt.Info.ID) {
 		t.Fatal("view-once media was stored")
+	}
+	if _, err := ec.DownloadAttachment(context.Background(), 12345, evt.Info.ID); err == nil {
+		t.Fatal("view-once media download unexpectedly succeeded")
 	}
 }
 
@@ -205,7 +219,7 @@ func TestEncryptedClientCloseFromMessageCallbackDoesNotDeadlock(t *testing.T) {
 		ec.Close()
 		close(done)
 	}}
-	go ec.handleEvent(encryptedTestEvent(newEncryptedTextMessage("hello")))
+	go ec.handleEvent(encryptedTestEvent(newEncryptedTextMessage("hello", "")))
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

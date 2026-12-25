@@ -158,7 +158,10 @@ async def test_save_rejects_existing_destination_and_missing_parent(tmp_path: Pa
         await pilot.press("enter")
         await pilot.pause()
         assert not app.result_received
-        assert "already exists" in static_text(app, "#transfer-error")
+        assert "That name is taken" in static_text(app, "#transfer-error")
+        assert app.screen.query_one("#path", Input).value == str(
+            tmp_path / "existing (2).txt"
+        )
 
     async with running_screen(TransferDialog("save", "Alice")) as (app, pilot):
         await set_path(app, pilot, str(tmp_path / "missing" / "new.txt"))

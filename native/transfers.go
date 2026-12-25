@@ -18,6 +18,15 @@ type encryptedAttachmentSender interface {
 	SendAttachment(ctx context.Context, threadID int64, path string, image bool) (string, error)
 }
 
+type encryptedAttachmentMediaSender interface {
+	SetGroup(threadID int64, group bool)
+	sendAttachmentWithMedia(ctx context.Context, threadID int64, path string, image bool) (encryptedMediaSendReceipt, error)
+}
+
+type encryptedAttachmentMediaStore interface {
+	storeEncryptedAttachment(threadID int64, messageID string, ref *mediaRef)
+}
+
 type encryptedAttachmentDownloader interface {
 	HasAttachment(threadID int64, messageID string) bool
 	DownloadAttachment(ctx context.Context, threadID int64, messageID string) ([]byte, error)
@@ -131,17 +140,34 @@ func (a *app) attachEncrypted(ctx context.Context, state transferAppState, path 
 		}
 		return errors.New(encryptedErr)
 	}
-	sender, ok := state.encrypted.(encryptedAttachmentSender)
-	if !ok {
+
+	var messageID string
+	var media *mediaRef
+	var err error
+	if sender, ok := state.encrypted.(encryptedAttachmentMediaSender); ok {
+		sender.SetGroup(thread.id, group)
+		var receipt encryptedMediaSendReceipt
+		receipt, err = sender.sendAttachmentWithMedia(ctx, thread.id, path, image)
+		messageID, media = receipt.messageID, receipt.media
+	} else if sender, ok := state.encrypted.(encryptedAttachmentSender); ok {
+		sender.SetGroup(thread.id, group)
+		messageID, err = sender.SendAttachment(ctx, thread.id, path, image)
+	} else {
 		return errors.New("encrypted transport does not support attachment sending; the attachment was not sent")
 	}
-
-	sender.SetGroup(thread.id, group)
-	messageID, err := sender.SendAttachment(ctx, thread.id, path, image)
 	if err != nil {
 		return errors.New(a.safeNetworkError(err, "encrypted attachment send failed and delivery is unconfirmed; check the conversation before retrying"))
 	}
-	return a.cacheOutgoingAttachment(thread.id, messageID, path, image)
+	if err = a.cacheOutgoingAttachment(thread.id, messageID, path, image); err != nil {
+		return err
+	}
+	if media != nil {
+		a.cache.updateEncryptedAttachment(thread.id, messageID, media)
+		if store, ok := state.encrypted.(encryptedAttachmentMediaStore); ok {
+			store.storeEncryptedAttachment(thread.id, messageID, media)
+		}
+	}
+	return nil
 }
 
 func (a *app) attachRegular(ctx context.Context, state transferAppState, path string, image bool) error {
@@ -254,9 +280,7 @@ func (a *app) download(ctx context.Context, threadID int64, attachmentID, path s
 	}
 
 	var data []byte
-	if strings.HasPrefix(attachmentID, previewPrefix) {
-		data, err = downloadPreview(ctx, a.cache.previewURL(state.thread.id, attachmentID))
-	} else if state.thread.encrypted {
+	if state.thread.encrypted {
 		data, err = a.downloadEncrypted(ctx, state, attachmentID)
 	} else {
 		data, err = a.downloadRegular(ctx, state, attachmentID)

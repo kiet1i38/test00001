@@ -3,10 +3,78 @@ package main
 import (
 	"errors"
 	"os"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+var (
+	winUserOnce sync.Once
+	winUserSID  *windows.SID
+	winUserErr  error
+
+	winFileDACLOnce sync.Once
+	winFileSD       *windows.SECURITY_DESCRIPTOR
+	winFileDACL     *windows.ACL
+	winFileDACLErr  error
+
+	winDirDACLOnce sync.Once
+	winDirSD       *windows.SECURITY_DESCRIPTOR
+	winDirDACL     *windows.ACL
+	winDirDACLErr  error
+)
+
+func currentWindowsUserSID() (*windows.SID, error) {
+	winUserOnce.Do(func() {
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			winUserErr = err
+			return
+		}
+		winUserSID, winUserErr = user.User.Sid.Copy()
+	})
+	return winUserSID, winUserErr
+}
+
+func cachedPrivateDACL(dir bool) (*windows.ACL, error) {
+	sid, err := currentWindowsUserSID()
+	if err != nil {
+		return nil, err
+	}
+	if dir {
+		winDirDACLOnce.Do(func() {
+			sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + sid.String() + ")")
+			if err != nil {
+				winDirDACLErr = err
+				return
+			}
+			acl, _, err := sd.DACL()
+			if err != nil {
+				winDirDACLErr = err
+				return
+			}
+			winDirSD = sd
+			winDirDACL = acl
+		})
+		return winDirDACL, winDirDACLErr
+	}
+	winFileDACLOnce.Do(func() {
+		sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + sid.String() + ")")
+		if err != nil {
+			winFileDACLErr = err
+			return
+		}
+		acl, _, err := sd.DACL()
+		if err != nil {
+			winFileDACLErr = err
+			return
+		}
+		winFileSD = sd
+		winFileDACL = acl
+	})
+	return winFileDACL, winFileDACLErr
+}
 
 func configHome() (string, error) {
 	if path := os.Getenv("XDG_CONFIG_HOME"); path != "" {
@@ -21,19 +89,7 @@ func configHome() (string, error) {
 // Windows file modes only reflect the read-only attribute. Protect the
 // directory and let newly created children inherit the current user's ACL.
 func restrictPath(path string, mode os.FileMode) error {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return err
-	}
-	flags := ""
-	if mode == 0700 {
-		flags = "OICI"
-	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;" + flags + ";FA;;;" + user.User.Sid.String() + ")")
-	if err != nil {
-		return err
-	}
-	acl, _, err := sd.DACL()
+	acl, err := cachedPrivateDACL(mode == 0700)
 	if err != nil {
 		return err
 	}
@@ -53,8 +109,8 @@ func isPrivate(path string, info os.FileInfo, mode os.FileMode) bool {
 	if windows.GetAce(acl, 0, &ace) != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 		return false
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	return err == nil && user.User.Sid.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart)))
+	sid, err := currentWindowsUserSID()
+	return err == nil && sid.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart)))
 }
 
 const cookiePermissionHint = "run 'm-tui login' to recreate the file with a private Windows ACL"

@@ -19,7 +19,15 @@ from .models import (
     Reaction,
     ReplyTo,
     RestoreResult,
+    ViewOnceImage,
 )
+from .view_once import (
+    REPLAY_PHOTO_LABEL,
+    REPLAY_PHOTO_OPENED_LABEL,
+    VIEW_ONCE_PHOTO_LABEL,
+    VIEW_ONCE_PHOTO_OPENED_LABEL,
+)
+from .staging import sniff_view_once_kind_bytes
 
 YOU = "You"
 
@@ -148,6 +156,27 @@ def _sniff_image(data: bytes) -> str | None:
     return None
 
 
+def _view_once_sent_label(mode: str, kind: str) -> str:
+    """Text row shown for a sent view-once item, mirroring the helper."""
+    if mode == "replay":
+        return "[Replay video sent]" if kind == "video" else "[Replay photo sent]"
+    return "[View-once video sent]" if kind == "video" else "[View-once photo sent]"
+
+
+def _image_dimensions(data: bytes) -> tuple[int, int]:
+    """Read demo image dimensions without trusting the input file."""
+    try:
+        from PIL import Image as PILImage
+
+        with PILImage.open(io.BytesIO(data)) as image:
+            width, height = image.size
+    except (ImportError, OSError, ValueError):
+        return 0, 0
+    if not (1 <= width <= 20000 and 1 <= height <= 20000):
+        return 0, 0
+    return width, height
+
+
 @dataclass
 class _Thread:
     conversation: Conversation
@@ -159,6 +188,8 @@ class _Thread:
     _message_counter: int = 0
     history_page: int = 0
     pin_required: bool = False
+    # Openings left per view-once message; absent means untouched.
+    view_once_openings: dict[str, int] = field(default_factory=dict)
 
     def next_attachment_id(self) -> str:
         self._attachment_counter += 1
@@ -285,6 +316,16 @@ def _seed_threads() -> dict[str, _Thread]:
                 ],
             ],
         ),
+        # View-once photos live in their own chat so they never shift the
+        # media rows of the design thread, where the demo pictures are.
+        (
+            Conversation("viewonce", "Nadia", "[View-once photo: open in Messenger]"),
+            [
+                ("Nadia", "I sent you the studio shots, one is view-once only."),
+                (YOU, "Got it, opening it here."),
+            ],
+            [],
+        ),
     ]
     threads: dict[str, _Thread] = {}
     for conversation, messages, older_pages in seeds:
@@ -323,18 +364,20 @@ def _seed_threads() -> dict[str, _Thread]:
     png_data = _get_sample_png()
     photo_id = design.next_attachment_id()
     design.attachments[photo_id] = png_data
+    photo_message_id = design.next_message_id()
     design.messages.append(
         Message(
             sender="Marta",
             text="Shared a photo: mockup.png",
             attachment_id=photo_id,
-            id=design.next_message_id(),
+            id=photo_message_id,
             from_me=False,
             attachment_kind="image",
             attachment_size=len(png_data),
+            attachment_width=1200,
+            attachment_height=800,
         )
     )
-
     mp4_data = _get_sample_mp4()
     if mp4_data is not None:
         mp4_id = design.next_attachment_id()
@@ -348,6 +391,8 @@ def _seed_threads() -> dict[str, _Thread]:
                 from_me=False,
                 attachment_kind="video",
                 attachment_size=len(mp4_data),
+                attachment_width=640,
+                attachment_height=360,
             )
         )
 
@@ -363,9 +408,67 @@ def _seed_threads() -> dict[str, _Thread]:
             from_me=False,
             attachment_kind="video",
             attachment_size=len(gif_data),
+            attachment_width=64,
+            attachment_height=48,
         )
     )
     design.conversation.preview = "Shared an animation: flow.gif"
+
+    # Two view-once photos: one single opening and one that allows a replay.
+    # The picture never has an attachment id, so it can only leave the helper
+    # through open_view_once.
+    viewonce = threads["viewonce"]
+    viewonce.messages.append(
+        Message(
+            sender="Nadia",
+            text=VIEW_ONCE_PHOTO_LABEL,
+            id=viewonce.next_message_id(),
+            from_me=False,
+            view_once="available",
+        )
+    )
+    viewonce.messages.append(
+        Message(
+            sender="Nadia",
+            text=REPLAY_PHOTO_LABEL,
+            id=viewonce.next_message_id(),
+            from_me=False,
+            view_once="available",
+        )
+    )
+    viewonce.conversation.preview = REPLAY_PHOTO_LABEL
+
+    # Reply-thumbnail demo: photo + reply at the start of the dave thread,
+    # so design-thread rows never push the photo out of the prefetch range.
+    dave = threads["dave"]
+    dave_png_data = _get_sample_png()
+    dave_photo_att_id = dave.next_attachment_id()
+    dave.attachments[dave_photo_att_id] = dave_png_data
+    dave_photo_msg_id = dave.next_message_id()
+    dave_photo = Message(
+        sender="Dave K",
+        text="Shared a photo: ride.png",
+        attachment_id=dave_photo_att_id,
+        id=dave_photo_msg_id,
+        from_me=False,
+        attachment_kind="image",
+        attachment_size=len(dave_png_data),
+        attachment_width=1200,
+        attachment_height=800,
+    )
+    dave_reply = Message(
+        sender=YOU,
+        text="Great shot! Same route next week?",
+        id=dave.next_message_id(),
+        from_me=True,
+        reply_to=ReplyTo(
+            sender="Dave K",
+            text="Shared a photo: ride.png",
+            id=dave_photo_msg_id,
+        ),
+    )
+    dave.messages.insert(0, dave_reply)
+    dave.messages.insert(0, dave_photo)
     return threads
 
 
@@ -382,6 +485,7 @@ class DemoBackend:
         self._total_attachment_bytes = 0
         self._restore_attempts = 0
         self._history_pin_verified = False
+        self.view_once_sent: list[tuple[str, str, str]] = []
 
     def _ensure_running(self) -> None:
         if self._closed or not self._started:
@@ -461,7 +565,7 @@ class DemoBackend:
                 text=text,
                 id=thread.next_message_id(),
                 from_me=True,
-                reply_to=ReplyTo(sender=target.sender, text=preview[:120]),
+                reply_to=ReplyTo(sender=target.sender, text=preview[:120], id=target.id),
             )
         )
         thread.conversation.preview = text
@@ -498,6 +602,8 @@ class DemoBackend:
         target.attachment_id = ""
         target.attachment_kind = ""
         target.attachment_size = 0
+        target.attachment_width = 0
+        target.attachment_height = 0
         target.text = ""
         target.reply_to = None
         target.reactions = []
@@ -506,7 +612,37 @@ class DemoBackend:
         if thread.messages and thread.messages[-1] is target:
             thread.conversation.preview = "Message unsent"
 
-    async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
+    async def open_view_once(self, thread_id: str, message_id: str) -> ViewOnceImage:
+        self._ensure_running()
+        thread = self._thread(thread_id)
+        target = self._action_target(thread, message_id)
+        if target.view_once == "opened":
+            raise BackendError("Already opened.")
+        replay = target.text == REPLAY_PHOTO_LABEL
+        if target.view_once != "available" or not (
+            replay or target.text == VIEW_ONCE_PHOTO_LABEL
+        ):
+            raise BackendError(
+                "This photo can no longer be opened here. Open it in Messenger."
+            )
+        # A replay photo may be opened twice; a plain one only once.
+        default_left = 2 if replay else 1
+        left = thread.view_once_openings.get(target.id, default_left) - 1
+        thread.view_once_openings[target.id] = left
+        if left <= 0:
+            target.view_once = "opened"
+            target.text = (
+                REPLAY_PHOTO_OPENED_LABEL if replay else VIEW_ONCE_PHOTO_OPENED_LABEL
+            )
+            if thread.messages and thread.messages[-1] is target:
+                thread.conversation.preview = target.text
+        return ViewOnceImage(
+            image=_get_sample_png(), mime="image/png", replays_left=max(0, left)
+        )
+
+    async def send_attachment(
+        self, thread_id: str, path: str, *, image: bool, view_once: str = ""
+    ) -> None:
         self._ensure_running()
         thread = self._thread(thread_id)
 
@@ -531,6 +667,31 @@ class DemoBackend:
 
         data = file_path.read_bytes()
 
+        if view_once:
+            if view_once not in ("once", "replay"):
+                raise AttachmentError(
+                    f"invalid view-once mode {view_once!r}; expected once or replay"
+                )
+            kind = sniff_view_once_kind_bytes(data[:512])
+            if not kind:
+                raise AttachmentError(
+                    "view once works for JPEG, PNG, WebP and MP4 files only"
+                )
+            if not thread.conversation.encrypted:
+                raise AttachmentError("view once works only in encrypted chats")
+            label = _view_once_sent_label(view_once, kind)
+            thread.messages.append(
+                Message(
+                    sender=YOU,
+                    text=label,
+                    id=thread.next_message_id(),
+                    from_me=True,
+                )
+            )
+            thread.conversation.preview = label
+            self.view_once_sent.append((thread_id, view_once, kind))
+            return
+
         if image:
             kind = _sniff_image(data)
             if kind is None:
@@ -544,6 +705,7 @@ class DemoBackend:
             description = f"Shared a file: {file_path.name}"
             attachment_kind = "file"
 
+        attachment_width, attachment_height = _image_dimensions(data) if image else (0, 0)
         attachment_id = thread.next_attachment_id()
         thread.attachments[attachment_id] = data
         self._total_attachment_bytes += size
@@ -556,6 +718,8 @@ class DemoBackend:
                 from_me=True,
                 attachment_kind=attachment_kind,
                 attachment_size=size,
+                attachment_width=attachment_width,
+                attachment_height=attachment_height,
             )
         )
         thread.conversation.preview = description

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import os
 from pathlib import Path
@@ -11,14 +12,17 @@ from unittest import mock
 import pytest
 from PIL import Image as PILImage
 from rich.text import Text
+from textual import events
 from textual.widgets import Input, Static
 
 from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.demo import DemoBackend
+from m_tui.media_group import compute_media_groups
 from m_tui.media import (
     build_mpv_args,
     load_display_image,
     load_image_safely,
+    media_cache_key,
     write_mpv_input_conf,
 )
 from m_tui.models import Message
@@ -358,3 +362,305 @@ async def test_sender_text_spacing_preserved(tmp_path, monkeypatch):
                         f"spacing lost: {plain!r}"
                     )
                 break
+
+
+# -- Interaction review fixes ----------------------------------------------
+
+
+def review_static_text(app: MessengerApp, selector: str) -> str:
+    content = app.query_one(selector, Static).content
+    return content.plain if isinstance(content, Text) else str(content)
+
+
+async def add_review_fillers(
+    backend: DemoBackend, app: MessengerApp, pilot, count: int = 40
+) -> None:
+    for index in range(count):
+        await backend.send("alice", f"filler {index}")
+    await app._refresh_all(manual=True)
+    app._history_exhausted.add("alice")
+    await settle(pilot)
+
+
+async def select_latest_for_review(app: MessengerApp, pilot) -> str:
+    await pilot.press("up")
+    await wait_until(pilot, lambda: app._message_cursor_id is not None)
+    return app._message_cursor_id
+
+
+@pytest.mark.parametrize("key", ["home", "pageup"])
+async def test_user_scroll_up_clears_offscreen_selection(key: str) -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await open_thread(app, pilot, "alice")
+        await add_review_fillers(backend, app, pilot)
+        selected_id = await select_latest_for_review(app, pilot)
+        view = app.query_one("#conversation", ConversationView)
+
+        await pilot.press(key)
+        await pilot.pause(1.3)
+        await settle(pilot)
+
+        assert app._message_cursor_id is None, selected_id
+        assert app._message_cursor_thread_id is None
+        assert app.focused is view
+        shortcuts = review_static_text(app, "#shortcuts")
+        assert "Up select message" in shortcuts
+        assert "r reply" not in shortcuts
+
+
+@pytest.mark.parametrize("key", ["end", "pagedown"])
+async def test_user_scroll_down_clears_offscreen_selection(key: str) -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await open_thread(app, pilot, "alice")
+        await add_review_fillers(backend, app, pilot)
+        view = app.query_one("#conversation", ConversationView)
+        view.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        selected_id = await select_latest_for_review(app, pilot)
+
+        await pilot.press(key)
+        await pilot.pause(1.3)
+        await settle(pilot)
+
+        assert app._message_cursor_id is None, selected_id
+        assert app.focused is view
+        assert "Up select message" in review_static_text(app, "#shortcuts")
+
+
+@pytest.mark.parametrize("gesture", ["wheel", "scrollbar"])
+async def test_wheel_and_scrollbar_clear_offscreen_selection(gesture: str) -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await open_thread(app, pilot, "alice")
+        await add_review_fillers(backend, app, pilot)
+        selected_id = await select_latest_for_review(app, pilot)
+        view = app.query_one("#conversation", ConversationView)
+
+        if gesture == "wheel":
+            app.scroll_sensitivity_y = view.max_scroll_y + view.content_region.height + 1
+            x = view.region.x + 2
+            y = view.region.y + 2
+            widget, _ = app.screen.get_widget_at(x, y)
+            app.screen._forward_event(
+                events.MouseScrollUp(
+                    widget, x, y, 0, -1, 0, False, False, False, x, y
+                )
+            )
+        else:
+            from textual.scrollbar import ScrollTo
+
+            view.post_message(ScrollTo(y=0, animate=False))
+        await pilot.pause(0.4)
+        await settle(pilot)
+
+        assert app._message_cursor_id is None, selected_id
+        assert app.focused is view
+
+
+async def test_programmatic_scroll_and_partial_row_keep_selection() -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await open_thread(app, pilot, "alice")
+        await add_review_fillers(backend, app, pilot)
+        selected_id = await select_latest_for_review(app, pilot)
+        view = app.query_one("#conversation", ConversationView)
+
+        # A programmatic scroll is not a user gesture, even immediately after Up.
+        view.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        assert app._message_cursor_id == selected_id
+
+        entries = app._compute_widget_keys(app._current_messages)
+        units = compute_media_groups(entries)
+        selected = app._selected_entry(entries, units)
+        assert selected is not None
+        widget = app._message_widgets[entries[selected[1]][1]]
+        region = app._view_region(widget)
+        # Leave exactly one row visible: partial visibility still counts.
+        from textual.scrollbar import ScrollTo
+
+        view.post_message(ScrollTo(y=max(0, region.bottom - 1), animate=False))
+        await pilot.pause(0.3)
+        await settle(pilot)
+        assert app._message_cursor_id == selected_id
+
+
+async def test_refresh_status_and_shortcuts_follow_composer_focus() -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(110, 30)) as pilot:
+        await open_thread(app, pilot, "alice")
+        composer = app.query_one("#composer", Input)
+        composer.focus()
+        await settle(pilot)
+
+        shortcuts = review_static_text(app, "#shortcuts")
+        assert "Enter send" in shortcuts
+        assert "/ search" not in shortcuts
+
+        await pilot.press("/")
+        await settle(pilot)
+        assert app.focused is composer
+        assert composer.value == "/"
+
+        composer.value = ""
+        await pilot.press("ctrl+r")
+        await pilot.pause(0.3)
+        await settle(pilot)
+        status = review_static_text(app, "#status")
+        assert "Enter sends" in status
+        assert "Enter opens a chat" not in status
+
+
+async def test_photo_viewer_close_clears_only_finished_progress_status() -> None:
+    backend = DemoBackend()
+    app = make_app(backend)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await open_thread(app, pilot, "alice")
+        app._set_status("Loading full-size photo...", tone="busy", priority=1, force=True)
+        await app._media_viewer_closed("alice", "missing", None)
+        assert review_static_text(app, "#status") == ""
+
+        app._set_status("Newer status", tone="ok", priority=2, force=True)
+        await app._media_viewer_closed("alice", "missing", None)
+        assert review_static_text(app, "#status") == "Newer status"
+
+
+class AlbumBackend(DemoBackend):
+    def __init__(self, messages: list[Message]) -> None:
+        super().__init__()
+        self.album = messages
+
+    async def messages(self, thread_id: str) -> list[Message]:
+        if thread_id == "alice":
+            return copy.deepcopy(self.album)
+        return await super().messages(thread_id)
+
+
+class FakeInlinePlayer:
+    def __init__(self, app: MessengerApp, message: Message) -> None:
+        self.thread_id = "alice"
+        self.message_id = str(message.id)
+        self.cache_key = media_cache_key("alice", str(message.attachment_id))
+        self.message_widget = app._message_widget_for(message)
+        assert self.message_widget is not None
+        self.widget = self.message_widget
+        self.hint_text = "Playing video"
+        self.stopped = False
+        self.paused = False
+        self.seekable = True
+        self.loop = False
+        self.duration = 60.0
+        self.position_value = 20.0
+        self.seeks: list[float] = []
+
+    def matches(self, thread_id: str, message_id: str, cache_key: str) -> bool:
+        return (
+            self.thread_id == str(thread_id)
+            and self.message_id == str(message_id)
+            and self.cache_key == str(cache_key)
+        )
+
+    def position(self) -> float:
+        return self.position_value
+
+    def seek_to(self, position: float) -> float:
+        self.position_value = max(0.0, min(self.duration, position))
+        self.seeks.append(self.position_value)
+        return self.position_value
+
+    def stop(self, restore: bool = True) -> None:
+        self.stopped = True
+
+
+def album_messages() -> list[Message]:
+    return [
+        Message("Alice", "photo one", id="album", attachment_id="photo-1", attachment_kind="image"),
+        Message("Alice", "photo two", id="album", attachment_id="photo-2", attachment_kind="image"),
+        Message("Alice", "video", id="album", attachment_id="video", attachment_kind="video"),
+    ]
+
+
+async def start_album_video(app: MessengerApp, pilot, monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(app, "_eligible_for_auto_download", lambda message: False)
+    monkeypatch.setattr(app, "_schedule_media_cull", lambda: None)
+    await open_thread(app, pilot, "alice")
+    video_path = tmp_path / "video.mp4"
+    video_path.write_bytes(b"fake video")
+    video_key = media_cache_key("alice", "video")
+    app._media_ready[video_key] = video_path
+    app._media_detected[video_key] = "video"
+    played: list[str] = []
+
+    async def fake_play(
+        thread_id: str,
+        message_id: str,
+        path: Path,
+        loop: bool,
+        *,
+        start_position: float = 0.0,
+        message: Message | None = None,
+    ) -> None:
+        assert message is not None
+        played.append(str(message.attachment_id))
+        app._inline_player = FakeInlinePlayer(app, message)
+        app._update_shortcuts()
+
+    monkeypatch.setattr(app, "_play_video", fake_play)
+    await select_latest_for_review(app, pilot)
+    await pilot.press("right", "right")
+    await settle(pilot)
+    assert app._album_cursor["album"] == 2
+    await pilot.press("o")
+    await wait_until(pilot, lambda: bool(played))
+    await settle(pilot)
+    return played, app._inline_player
+
+
+async def test_album_active_attachment_drives_player_hints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    app = make_app(AlbumBackend(album_messages()))
+    async with app.run_test(size=(110, 36)) as pilot:
+        played, player = await start_album_video(app, pilot, monkeypatch, tmp_path)
+        assert played == ["video"]
+        assert isinstance(player, FakeInlinePlayer)
+        message = app._message_for_cursor()
+        assert message is not None and message.attachment_id == "video"
+        shortcuts = review_static_text(app, "#shortcuts")
+        assert "o pause" in shortcuts
+        assert "Left/Right seek" in shortcuts
+        assert "Left/Right photos" not in shortcuts
+
+
+async def test_album_left_right_seek_active_video(tmp_path: Path, monkeypatch) -> None:
+    app = make_app(AlbumBackend(album_messages()))
+    async with app.run_test(size=(110, 36)) as pilot:
+        _played, player = await start_album_video(app, pilot, monkeypatch, tmp_path)
+        assert isinstance(player, FakeInlinePlayer)
+
+        await pilot.press("left")
+        await pilot.press("right")
+        await settle(pilot)
+
+        assert player.seeks == [15.0, 20.0]
+        assert app._album_cursor["album"] == 2
+
+
+async def test_album_video_playback_survives_refresh(tmp_path: Path, monkeypatch) -> None:
+    app = make_app(AlbumBackend(album_messages()))
+    async with app.run_test(size=(110, 36)) as pilot:
+        _played, player = await start_album_video(app, pilot, monkeypatch, tmp_path)
+        assert isinstance(player, FakeInlinePlayer)
+
+        await app._load_messages("alice")
+        await settle(pilot)
+
+        assert app._inline_player is player
+        assert not player.stopped

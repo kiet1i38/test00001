@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
@@ -68,8 +69,18 @@ const (
 )
 
 type cachedAttachmentMetadata struct {
-	Kind string `json:"kind,omitempty"`
-	Size int64  `json:"size,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	Width  int64  `json:"width,omitempty"`
+	Height int64  `json:"height,omitempty"`
+}
+
+func mergeAttachmentDimensions(previousWidth, previousHeight, width, height int64) (int64, int64) {
+	width, height = validatedAttachmentDimensions(width, height)
+	if width != 0 {
+		return width, height
+	}
+	return validatedAttachmentDimensions(previousWidth, previousHeight)
 }
 
 type cachedMessage struct {
@@ -89,6 +100,10 @@ type cachedMessage struct {
 	replyTo            string
 	reactions          map[int64]cachedReaction
 	unsent             bool
+	// editTimestamp is the timestamp of the newest encrypted edit applied to
+	// this message. It is session state, not persisted, and only guards
+	// against a stale edit overwriting a newer one.
+	editTimestamp int64
 }
 
 func cloneCachedReactions(reactions map[int64]cachedReaction) map[int64]cachedReaction {
@@ -180,10 +195,13 @@ type historyIngestState struct {
 }
 
 type messageCache struct {
-	mu        sync.RWMutex
-	persistMu sync.Mutex
-	store     *cacheStore
-	warnOnce  sync.Once
+	mu            sync.RWMutex
+	persistMu     sync.Mutex
+	store         *cacheStore
+	warnOnce      sync.Once
+	changeVersion atomic.Uint64
+	batchDepth    int
+	batchDirty    bool
 
 	historyThreads      map[int64]bool
 	activeHistoryIngest *historyIngestState
@@ -204,9 +222,38 @@ type messageCache struct {
 	encryptedAttachmentOrder []encryptedAttachmentKey
 	pendingReactions         map[pendingReactionKey]pendingReaction
 	pendingReactionOrder     []pendingReactionKey
+	xmaRecords               map[messageRef]*xmaMessageRecord
+	xmaRecordOrder           []messageRef
+	catchupMarkers           map[int64]catchupMarker
 	sequence                 uint64
 	now                      func() time.Time
 }
+
+// catchupMarker tracks the state of a thread's one-time history catch-up.
+type catchupMarker struct {
+	version    int64
+	nextBefore int64
+	pagesDone  int
+}
+
+// xmaMessageRecord holds per-message XMA link info for the session. It
+// persists after the message is stored so re-ingested rows re-derive the
+// same enriched text. For messages that arrived with empty text before
+// their XMA row, the minimal row data is kept so the message can be
+// created once the XMA arrives.
+type xmaMessageRecord struct {
+	title string
+	url   string
+	// Row data captured when an empty-text message arrived before its XMA.
+	hasRow    bool
+	senderID  int64
+	offlineID string
+	timestamp int64
+	primary   int64
+	secondary int64
+}
+
+const maxXMARecords = 256
 
 func newMessageCache() *messageCache {
 	return &messageCache{
@@ -222,6 +269,8 @@ func newMessageCache() *messageCache {
 		participantNicknames: make(map[cachedParticipantNicknameKey]string),
 		encryptedAttachments: make(map[encryptedAttachmentKey]cachedEncryptedAttachment),
 		pendingReactions:     make(map[pendingReactionKey]pendingReaction),
+		xmaRecords:           make(map[messageRef]*xmaMessageRecord),
+		catchupMarkers:       make(map[int64]catchupMarker),
 		now:                  time.Now,
 	}
 }
@@ -255,6 +304,9 @@ func (c *messageCache) reset(selfID int64) {
 	c.encryptedAttachmentOrder = nil
 	c.pendingReactions = make(map[pendingReactionKey]pendingReaction)
 	c.pendingReactionOrder = nil
+	c.xmaRecords = make(map[messageRef]*xmaMessageRecord)
+	c.xmaRecordOrder = nil
+	c.catchupMarkers = make(map[int64]catchupMarker)
 	c.sequence = 0
 }
 
@@ -450,33 +502,31 @@ func (c *messageCache) ingestInternal(tbl *table.LSTable, historyThreadID int64)
 		}
 	}
 
-	cards := c.regularSharesLocked(tbl, attachmentsByMessage)
-	body := func(threadID int64, id, text string) string {
-		card, ok := cards[messageRef{threadID: c.mappedThreadIDLocked(threadID), id: id}]
-		if !ok {
-			return text
-		}
-		return withShare(text, card.title, card.link)
-	}
+	// Process XMA link info after thread mapping is finalized so
+	// mappedThreadIDLocked gives the same thread ID as the message loop.
+	c.processXMALinksLocked(tbl)
+
 	for _, msg := range tbl.LSUpsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSInsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
 		attachments := attachmentsByMessage[messageRef{threadID: c.mappedThreadIDLocked(msg.ThreadKey), id: msg.MessageId}]
 		c.putLightspeedMessageLocked(msg.ThreadKey, msg.MessageId, msg.OfflineThreadingId, msg.SenderId,
-			body(msg.ThreadKey, msg.MessageId, msg.Text), msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
+			msg.Text, msg.TimestampMs, msg.PrimarySortKey, msg.SecondarySortKey, msg.IsUnsent, attachments)
 	}
 	for _, edit := range tbl.LSEditMessage {
 		if threadID, ok := c.messageThreads[edit.MessageID]; ok {
 			if msg := c.messagesByThread[threadID][edit.MessageID]; msg != nil && !msg.unsent {
-				msg.text = edit.Text
+				// Re-derive text: new user text + any XMA link/title lines.
+				ref := messageRef{threadID: threadID, id: edit.MessageID}
+				msg.text = c.deriveXMATextLocked(ref, edit.Text)
 			}
 		}
 	}
@@ -544,10 +594,57 @@ func (c *messageCache) ingestInternal(tbl *table.LSTable, historyThreadID int64)
 			thread.activity = preservedThread.activity
 		}
 	}
+	c.applyRegularLargePreviewsLocked(tbl)
 	c.activeHistoryIngest = nil
 	c.boundThreadsLocked()
 	c.mu.Unlock()
 	c.flush()
+}
+
+func (c *messageCache) applyRegularLargePreviewsLocked(tbl *table.LSTable) {
+	for key, preview := range regularLargePreviews(tbl) {
+		if preview.width == 0 {
+			continue
+		}
+		threadID := c.mappedThreadIDLocked(key.threadID)
+		msg := c.messagesByThread[threadID][key.messageID]
+		var metadata cachedAttachmentMetadata
+		hasMetadata := false
+		if msg != nil {
+			metadata, hasMetadata = msg.attachmentMetadata[key.attachmentID]
+		}
+		var currentWidth, currentHeight int64
+		liveFound := false
+		for cachedKey, attachment := range c.attachmentsByID {
+			if cachedKey.threadID != threadID || cachedKey.attachmentID != key.attachmentID || attachment.MessageID != key.messageID {
+				continue
+			}
+			if !liveFound {
+				currentWidth, currentHeight = attachment.Width, attachment.Height
+				liveFound = true
+			}
+		}
+		if !liveFound && hasMetadata {
+			currentWidth, currentHeight = metadata.Width, metadata.Height
+		} else if liveFound && currentWidth == 0 && hasMetadata {
+			currentWidth, currentHeight = metadata.Width, metadata.Height
+		}
+		if !liveFound && !hasMetadata {
+			continue
+		}
+		width, height := regularPreferredPreviewDimensions(currentWidth, currentHeight, preview)
+		for cachedKey, attachment := range c.attachmentsByID {
+			if cachedKey.threadID != threadID || cachedKey.attachmentID != key.attachmentID || attachment.MessageID != key.messageID {
+				continue
+			}
+			attachment.Width, attachment.Height = width, height
+			c.attachmentsByID[cachedKey] = attachment
+		}
+		if hasMetadata {
+			metadata.Width, metadata.Height = width, height
+			msg.attachmentMetadata[key.attachmentID] = metadata
+		}
+	}
 }
 
 func (c *messageCache) putContactLocked(id int64, name string) {
@@ -684,9 +781,16 @@ func (c *messageCache) migrateThreadLocked(oldID, newID int64) {
 		c.historyThreads[newID] = true
 		delete(c.historyThreads, oldID)
 	}
+	if marker, ok := c.catchupMarkers[oldID]; ok {
+		if _, exists := c.catchupMarkers[newID]; !exists {
+			c.catchupMarkers[newID] = marker
+		}
+		delete(c.catchupMarkers, oldID)
+	}
 	c.migrateParticipantNicknamesLocked(oldID, newID)
 	c.migrateEncryptedAttachmentsLocked(oldID, newID)
 	c.migratePendingReactionsLocked(oldID, newID)
+	c.migrateXMARecordsLocked(oldID, newID)
 	if thread := c.threads[oldID]; thread != nil {
 		delete(c.threads, oldID)
 		thread.id = newID
@@ -722,7 +826,9 @@ func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlin
 	if thread == nil || thread.encrypted {
 		return
 	}
+	ref := messageRef{threadID: threadID, id: id}
 	if unsent {
+		c.clearXMARecordLocked(ref)
 		if c.activeHistoryIngest != nil && c.activeHistoryIngest.threadID == threadID {
 			c.unsentMessageLocked(threadID, senderID, id, timestamp)
 		} else {
@@ -730,16 +836,203 @@ func (c *messageCache) putLightspeedMessageLocked(lightspeedID int64, id, offlin
 		}
 		return
 	}
-	if text == "" && len(attachments) == 0 {
+
+	record := c.xmaRecords[ref]
+
+	// Derive the display text from the raw row text plus any XMA record.
+	derived := c.deriveXMATextLocked(ref, text)
+
+	if derived == "" && len(attachments) == 0 {
+		// Empty message with no attachments. If we have an XMA record with
+		// row data, the message was already created. Otherwise, capture the
+		// row data so the message can be created when the XMA arrives.
+		if record == nil || !record.hasRow {
+			c.captureXMARowLocked(ref, senderID, offlineID, timestamp, primary, secondary)
+		}
 		return
 	}
 	if c.activeHistoryIngest != nil && c.activeHistoryIngest.threadID == threadID && c.messagesByThread[threadID][id] != nil {
 		return
 	}
-	c.putMessageLocked(threadID, id, offlineID, senderID, text, timestamp, primary, secondary, false, false, false, len(attachments) > 0)
+	c.putMessageLocked(threadID, id, offlineID, senderID, derived, timestamp, primary, secondary, false, false, false, len(attachments) > 0)
 	if len(attachments) > 0 {
 		c.setRegularAttachmentsLocked(threadID, id, attachments)
 	}
+	// Mark that we have row data now.
+	if record != nil {
+		record.hasRow = true
+		record.senderID = senderID
+		record.offlineID = offlineID
+		record.timestamp = timestamp
+		record.primary = primary
+		record.secondary = secondary
+	}
+}
+
+// deriveXMATextLocked computes the display text for a message row by
+// combining the raw text with any stored XMA record. Called with the cache
+// lock held.
+func (c *messageCache) deriveXMATextLocked(ref messageRef, rawText string) string {
+	record := c.xmaRecords[ref]
+	if record != nil && (record.title != "" || record.url != "") {
+		return buildXMLinkShareText(rawText, record.url, record.title)
+	}
+	return rawText
+}
+
+// captureXMARowLocked stores minimal row data in the XMA record for an
+// empty-text message that arrived before its XMA row. Called with the cache
+// lock held.
+func (c *messageCache) captureXMARowLocked(ref messageRef, senderID int64, offlineID string, timestamp, primary, secondary int64) {
+	record := c.xmaRecords[ref]
+	if record == nil {
+		record = &xmaMessageRecord{}
+		c.putXMARecordLocked(ref, record)
+	}
+	record.hasRow = true
+	record.senderID = senderID
+	record.offlineID = offlineID
+	record.timestamp = timestamp
+	record.primary = primary
+	record.secondary = secondary
+}
+
+// putXMARecordLocked stores an XMA record. Only orphan records (those without
+// a cached message) are bounded, so a cached message keeps its link metadata
+// for as long as it stays cached. Called with the cache lock held.
+func (c *messageCache) putXMARecordLocked(ref messageRef, record *xmaMessageRecord) {
+	if c.xmaRecords == nil {
+		c.xmaRecords = make(map[messageRef]*xmaMessageRecord)
+	}
+	if _, exists := c.xmaRecords[ref]; !exists {
+		c.xmaRecordOrder = append(c.xmaRecordOrder, ref)
+	}
+	c.xmaRecords[ref] = record
+	if c.messagesByThread[ref.threadID][ref.id] != nil {
+		return
+	}
+	orphans := 0
+	for _, key := range c.xmaRecordOrder {
+		if c.messagesByThread[key.threadID][key.id] != nil {
+			continue
+		}
+		orphans++
+		if orphans > maxXMARecords {
+			break
+		}
+	}
+	for orphans > maxXMARecords {
+		evicted := false
+		for i, key := range c.xmaRecordOrder {
+			if c.messagesByThread[key.threadID][key.id] != nil {
+				continue
+			}
+			c.xmaRecordOrder = append(c.xmaRecordOrder[:i], c.xmaRecordOrder[i+1:]...)
+			delete(c.xmaRecords, key)
+			evicted = true
+			break
+		}
+		if !evicted {
+			break
+		}
+		orphans--
+	}
+}
+
+// clearXMARecordLocked removes an XMA record. Called with the cache lock held.
+func (c *messageCache) clearXMARecordLocked(ref messageRef) {
+	if c.xmaRecords == nil {
+		return
+	}
+	delete(c.xmaRecords, ref)
+	for i := 0; i < len(c.xmaRecordOrder); i++ {
+		if c.xmaRecordOrder[i] == ref {
+			c.xmaRecordOrder = append(c.xmaRecordOrder[:i], c.xmaRecordOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
+// processXMALinksLocked extracts XMA link info from the table, stores it in
+// persistent per-message records, updates existing messages, and creates
+// messages for empty-text rows that were captured earlier. Called with the
+// cache lock held, after thread mapping is finalized.
+func (c *messageCache) processXMALinksLocked(tbl *table.LSTable) {
+	xmaLinks := regularXMALinks(tbl)
+	if len(xmaLinks) == 0 {
+		return
+	}
+	for ref, info := range xmaLinks {
+		mappedRef := messageRef{threadID: c.mappedThreadIDLocked(ref.threadID), id: ref.id}
+		record := c.xmaRecords[mappedRef]
+		if record == nil {
+			record = &xmaMessageRecord{}
+			c.putXMARecordLocked(mappedRef, record)
+		}
+		// Keep the link lines that the stored text was derived from so the
+		// user's own lines survive this update.
+		prev := *record
+		if info.title != "" {
+			record.title = info.title
+		}
+		if info.url != "" {
+			record.url = info.url
+		}
+
+		msg := c.messagesByThread[mappedRef.threadID][mappedRef.id]
+		if msg != nil {
+			if msg.unsent {
+				continue
+			}
+			// Message exists - re-derive its text from the raw user text
+			// (the part before any link/title lines) plus the record.
+			rawText := rawUserText(msg.text, &prev)
+			derived := buildXMLinkShareText(rawText, record.url, record.title)
+			if derived != msg.text {
+				msg.text = derived
+			}
+			continue
+		}
+
+		// Message doesn't exist yet. If we captured row data from an earlier
+		// empty-text message, create it now.
+		if record.hasRow && (record.title != "" || record.url != "") {
+			thread := c.threads[mappedRef.threadID]
+			if thread == nil || thread.encrypted {
+				continue
+			}
+			derived := buildXMLinkShareText("", record.url, record.title)
+			if derived == "" {
+				continue
+			}
+			c.putMessageLocked(mappedRef.threadID, mappedRef.id, record.offlineID,
+				record.senderID, derived, record.timestamp, record.primary,
+				record.secondary, false, false, false, false)
+		}
+	}
+}
+
+// rawUserText extracts the user's original text from a stored message text
+// that may have XMA link/title lines appended. It strips lines matching the
+// record's URL or title from the end.
+func rawUserText(storedText string, record *xmaMessageRecord) string {
+	if record == nil {
+		return storedText
+	}
+	lines := strings.Split(storedText, "\n")
+	for len(lines) > 0 {
+		last := lines[len(lines)-1]
+		if record.url != "" && (last == record.url || last == record.url+"/" || strings.TrimSuffix(last, "/") == strings.TrimSuffix(record.url, "/")) {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		if record.title != "" && last == record.title {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		break
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (c *messageCache) compactEncryptedAttachmentOrderLocked() {
@@ -802,12 +1095,26 @@ func (c *messageCache) putEncryptedAttachmentLocked(threadID int64, messageID st
 		return
 	}
 	key := encryptedAttachmentKey{threadID: threadID, messageID: messageID}
+	if msg := c.messagesByThread[threadID][messageID]; msg != nil {
+		if _, sentViewOnce := parseViewOnceSentLabel(msg.text); sentViewOnce {
+			c.deleteEncryptedAttachmentLocked(key)
+			return
+		}
+	}
 	if c.encryptedAttachments == nil {
 		c.encryptedAttachments = make(map[encryptedAttachmentKey]cachedEncryptedAttachment)
 	}
-	if _, exists := c.encryptedAttachments[key]; !exists {
+	if previous, exists := c.encryptedAttachments[key]; exists {
+		attachment.width, attachment.height = mergeAttachmentDimensions(
+			previous.width, previous.height, attachment.width, attachment.height,
+		)
+		if attachment.advertisedSize == 0 {
+			attachment.advertisedSize = previous.advertisedSize
+		}
+	} else {
 		c.encryptedAttachmentOrder = append(c.encryptedAttachmentOrder, key)
 	}
+	attachment.width, attachment.height = validatedAttachmentDimensions(attachment.width, attachment.height)
 	attachment.integral = append([]byte(nil), attachment.integral...)
 	c.encryptedAttachments[key] = attachment
 	c.boundEncryptedAttachmentsLocked()
@@ -828,8 +1135,11 @@ func (c *messageCache) mergeRecoveredAttachment(key encryptedAttachmentKey, reco
 	if !ok {
 		return nil
 	}
-	// Already has both IDs; nothing to recover.
-	if existing.objectID != "" && existing.serverMediaType != "" {
+	// Already has both IDs and no newer dimensions to recover.
+	existingWidth, existingHeight := validatedAttachmentDimensions(existing.width, existing.height)
+	recoveredWidth, recoveredHeight := validatedAttachmentDimensions(recovered.width, recovered.height)
+	if existing.objectID != "" && existing.serverMediaType != "" &&
+		(recoveredWidth == 0 || existingWidth == recoveredWidth && existingHeight == recoveredHeight) {
 		return nil
 	}
 	if c.messagesByThread[key.threadID][key.messageID] == nil {
@@ -848,9 +1158,14 @@ func (c *messageCache) mergeRecoveredAttachment(key encryptedAttachmentKey, reco
 		integral:        recovered.integral,
 		mediaType:       recovered.mediaType,
 		advertisedSize:  recovered.advertisedSize,
+		width:           recoveredWidth,
+		height:          recoveredHeight,
 		objectID:        recovered.objectID,
 		serverMediaType: recovered.serverMediaType,
 	}
+	merged.width, merged.height = mergeAttachmentDimensions(
+		existingWidth, existingHeight, merged.width, merged.height,
+	)
 
 	// If the existing ref already has IDs but the recovered one does not enhance them,
 	// keep the existing IDs.
@@ -986,6 +1301,9 @@ func (c *messageCache) putEncryptedMessageWithReply(threadID, senderID int64, id
 		// original author is known. A different author proves it was forged.
 		c.removeMessageLocked(threadID, id)
 	}
+	if existing := c.messagesByThread[threadID][id]; existing != nil {
+		text = preserveViewOnceOpenedText(existing, text)
+	}
 	if timestamp <= 0 {
 		timestamp = c.now().UnixMilli()
 	}
@@ -998,8 +1316,10 @@ func (c *messageCache) putEncryptedMessageWithReply(threadID, senderID int64, id
 	}
 	if timestamp > thread.activity {
 		thread.activity = timestamp
-		thread.snippet = text
-		thread.snippetSender = senderID
+		if !viewOnceSnippetWouldReopen(thread.snippet, text) {
+			thread.snippet = text
+			thread.snippetSender = senderID
+		}
 	}
 	fromMe := c.selfID != 0 && senderID == c.selfID
 	rekeyed := fromMe && c.rekeyLocalEncryptedLocked(threadID, id, text, timestamp)
@@ -1010,19 +1330,36 @@ func (c *messageCache) putEncryptedMessageWithReply(threadID, senderID int64, id
 	if stored := c.messagesByThread[threadID][id]; stored != nil && replyTo != "" {
 		stored.replyTo = replyTo
 	}
-	if hasAttachment {
-		c.putEncryptedAttachmentLocked(threadID, id, attachment)
+	if stored := c.messagesByThread[threadID][id]; hasAttachment && stored != nil {
+		if _, sentViewOnce := parseViewOnceSentLabel(stored.text); !sentViewOnce {
+			c.putEncryptedAttachmentLocked(threadID, id, attachment)
+		}
 	}
 	c.boundThreadsLocked()
 	c.mu.Unlock()
 	c.flush()
 }
 
+func (c *messageCache) clearViewOnceSentAttachmentsLocked(threadID int64, msg *cachedMessage) {
+	if msg == nil {
+		return
+	}
+	if _, sentViewOnce := parseViewOnceSentLabel(msg.text); !sentViewOnce {
+		return
+	}
+	for _, attachmentID := range msg.attachmentIDs {
+		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
+	}
+	msg.attachmentIDs = nil
+	msg.attachmentMetadata = nil
+	c.deleteEncryptedAttachmentLocked(encryptedAttachmentKey{threadID: threadID, messageID: msg.id})
+}
+
 func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string, timestamp int64) bool {
 	messages := c.messagesByThread[threadID]
 	var candidate *cachedMessage
 	for _, msg := range messages {
-		if !msg.local || !msg.fromMe || msg.text != text {
+		if !msg.local || !msg.fromMe || !viewOnceOutgoingTextMatchesRekey(msg.text, text) {
 			continue
 		}
 		delta := msg.timestamp - timestamp
@@ -1036,19 +1373,34 @@ func (c *messageCache) rekeyLocalEncryptedLocked(threadID int64, id, text string
 	if candidate == nil {
 		return false
 	}
+	text = preserveViewOnceOpenedText(candidate, text)
 	if candidate.id == id {
+		candidate.text = text
+		c.clearViewOnceSentAttachmentsLocked(threadID, candidate)
 		candidate.local = false
 		candidate.timestamp = timestamp
 		candidate.primary = timestamp
 		return true
 	}
 	if existing := messages[id]; existing != nil {
-		c.rekeyPendingReactionsLocked(threadID, candidate.id, id)
-		c.removeMessageLocked(threadID, candidate.id)
+		text = preserveViewOnceOpenedText(existing, text)
+		text = preserveViewOnceOpenedText(candidate, text)
+		oldText := existing.text
+		existing.text = text
+		c.clearViewOnceSentAttachmentsLocked(threadID, existing)
+		c.clearViewOnceSentAttachmentsLocked(threadID, candidate)
 		existing.local = false
 		existing.fromMe = true
+		if thread := c.threads[threadID]; thread != nil && thread.snippet == oldText && existing.timestamp >= thread.activity {
+			thread.snippet = text
+			thread.snippetSender = existing.senderID
+		}
+		c.rekeyPendingReactionsLocked(threadID, candidate.id, id)
+		c.removeMessageLocked(threadID, candidate.id)
 		return true
 	}
+	candidate.text = text
+	c.clearViewOnceSentAttachmentsLocked(threadID, candidate)
 	delete(messages, candidate.id)
 	delete(c.messageThreads, candidate.id)
 	if candidate.offlineID != "" {
@@ -1091,6 +1443,7 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 	if primary == 0 {
 		primary = timestamp
 	}
+	text = preserveViewOnceOpenedText(previous, text)
 	c.sequence++
 	msg := &cachedMessage{
 		id: id, offlineID: offlineID, threadID: threadID, senderID: senderID, text: text,
@@ -1113,6 +1466,7 @@ func (c *messageCache) putMessageLocked(threadID int64, id, offlineID string, se
 		msg.replyTo = previous.replyTo
 		msg.reactions = cloneCachedReactions(previous.reactions)
 	}
+	c.clearViewOnceSentAttachmentsLocked(threadID, msg)
 	c.messagesByThread[threadID][id] = msg
 	c.messageThreads[id] = threadID
 	if offlineID != "" {
@@ -1168,6 +1522,7 @@ func (c *messageCache) setRegularAttachmentsLocked(threadID int64, messageID str
 	if msg == nil {
 		return
 	}
+	previousMetadata := msg.attachmentMetadata
 	for _, attachmentID := range msg.attachmentIDs {
 		c.deleteRegularAttachmentLocked(cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID})
 	}
@@ -1197,7 +1552,6 @@ func (c *messageCache) setRegularAttachmentsLocked(threadID int64, messageID str
 		}
 		attachment.ThreadID = threadID
 		attachment.MessageID = messageID
-		c.attachmentsByID[key] = cloneRegularAttachment(attachment)
 		msg.attachmentIDs = append(msg.attachmentIDs, attachmentID)
 		if msg.attachmentMetadata == nil {
 			msg.attachmentMetadata = make(map[string]cachedAttachmentMetadata)
@@ -1206,8 +1560,14 @@ func (c *messageCache) setRegularAttachmentsLocked(threadID int64, messageID str
 		if size < 0 {
 			size = 0
 		}
+		width, height := validatedAttachmentDimensions(attachment.Width, attachment.Height)
+		if previous, ok := previousMetadata[attachmentID]; ok {
+			width, height = mergeAttachmentDimensions(previous.Width, previous.Height, width, height)
+		}
+		attachment.Width, attachment.Height = width, height
+		c.attachmentsByID[key] = cloneRegularAttachment(attachment)
 		msg.attachmentMetadata[attachmentID] = cachedAttachmentMetadata{
-			Kind: regularAttachmentKindFor(attachment), Size: size,
+			Kind: regularAttachmentKindFor(attachment), Size: size, Width: width, Height: height,
 		}
 	}
 	c.boundRegularAttachmentsLocked()
@@ -1335,6 +1695,7 @@ func (c *messageCache) replaceOptimisticLocked(offlineID, newID string) {
 
 func (c *messageCache) removeMessageLocked(threadID int64, id string) {
 	c.deletePendingReactionsForTargetLocked(threadID, id)
+	c.clearXMARecordLocked(messageRef{threadID: threadID, id: id})
 	messages := c.messagesByThread[threadID]
 	msg := messages[id]
 	if msg == nil {
@@ -1498,6 +1859,27 @@ func (c *messageCache) migratePendingReactionsLocked(oldID, newID int64) {
 		}
 	}
 	c.compactPendingReactionOrderLocked()
+}
+
+func (c *messageCache) migrateXMARecordsLocked(oldID, newID int64) {
+	if oldID == newID {
+		return
+	}
+	for ref, record := range c.xmaRecords {
+		if ref.threadID != oldID {
+			continue
+		}
+		delete(c.xmaRecords, ref)
+		migrated := messageRef{threadID: newID, id: ref.id}
+		if _, exists := c.xmaRecords[migrated]; !exists {
+			c.xmaRecords[migrated] = record
+		}
+	}
+	for i, ref := range c.xmaRecordOrder {
+		if ref.threadID == oldID {
+			c.xmaRecordOrder[i].threadID = newID
+		}
+	}
 }
 
 func (c *messageCache) rekeyPendingReactionsLocked(threadID int64, oldID, newID string) {
@@ -1732,12 +2114,59 @@ func (c *messageCache) applyEncryptedRevokeMode(threadID, authorID int64, target
 	return true
 }
 
+// applyEncryptedEdit replaces the text of an already cached encrypted message
+// in place, so a streaming or corrected AI answer keeps its message ID, its
+// position and its reactions. The envelope sender must match the author:
+// otherwise any participant could rewrite somebody else's message. Edits also
+// carry their own timestamp, and an older edit never overwrites a newer one.
+func (c *messageCache) applyEncryptedEdit(threadID, senderID int64, targetID, text string, timestampMS int64) bool {
+	if c == nil || threadID <= 0 || senderID <= 0 || targetID == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	c.mu.Lock()
+	thread := c.threads[threadID]
+	if thread == nil || !thread.encrypted {
+		c.mu.Unlock()
+		return false
+	}
+	msg := c.messagesByThread[threadID][targetID]
+	if msg == nil || msg.unsent {
+		c.mu.Unlock()
+		return false
+	}
+	if msg.senderID != senderID {
+		c.mu.Unlock()
+		return false
+	}
+	if timestampMS > 0 && msg.editTimestamp > 0 && timestampMS < msg.editTimestamp {
+		c.mu.Unlock()
+		return false
+	}
+	// An AI reply that arrived under a person's envelope keeps its attribution
+	// prefix when the edit text would otherwise drop it.
+	if (strings.HasPrefix(msg.text, "Meta AI: ") || msg.text == metaAIReplyFallbackLabel) &&
+		senderID != metaAIMessengerID && !strings.HasPrefix(text, "Meta AI: ") {
+		text = "Meta AI: " + text
+	}
+	msg.text = text
+	if timestampMS > 0 {
+		msg.editTimestamp = timestampMS
+	}
+	if msg.timestamp >= thread.activity {
+		thread.snippet = msg.text
+	}
+	c.mu.Unlock()
+	c.flush()
+	return true
+}
+
 func (c *messageCache) unsentMessageLocked(threadID, authorID int64, targetID string, timestamp int64) {
 	c.unsentMessageLockedMode(threadID, authorID, targetID, timestamp, false)
 }
 
 func (c *messageCache) unsentMessageLockedMode(threadID, authorID int64, targetID string, timestamp int64, protectThread bool) {
 	c.deletePendingReactionsForTargetLocked(threadID, targetID)
+	c.clearXMARecordLocked(messageRef{threadID: threadID, id: targetID})
 	messages := c.messagesByThread[threadID]
 	msg := messages[targetID]
 	created := msg == nil
@@ -1786,6 +2215,12 @@ func (c *messageCache) deleteThreadLocked(lightspeedID int64) {
 	delete(c.historyThreads, lightspeedID)
 	c.deletePendingReactionsForThreadLocked(id)
 	c.deletePendingReactionsForThreadLocked(lightspeedID)
+	// Clear XMA records for this thread.
+	for ref := range c.xmaRecords {
+		if ref.threadID == id || ref.threadID == lightspeedID {
+			c.clearXMARecordLocked(ref)
+		}
+	}
 	delete(c.threads, id)
 	delete(c.threads, lightspeedID)
 	c.deleteParticipantNicknamesLocked(id)
@@ -1962,6 +2397,11 @@ func (c *messageCache) senderNameLocked(senderID int64, fromMe bool) string {
 	if name := c.contacts[senderID]; name != "" {
 		return name
 	}
+	// Meta AI writes from its own Messenger account. Show its name even when
+	// no contact row has been loaded yet.
+	if senderID == metaAIMessengerID {
+		return metaAIName
+	}
 	if senderID == 0 {
 		return "Messenger"
 	}
@@ -1997,6 +2437,94 @@ func (c *messageCache) otherParticipantNicknameLocked(thread *cachedThread) stri
 	return selectedName
 }
 
+// blankSnippetPreviewLocked derives a conversation preview for a thread whose
+// stored snippet is blank from the newest cached message that has something to
+// show. It makes one linear pass over the thread's messages, breaking ties the
+// same way messageLess orders them, and modifies no state. Called with the
+// cache lock held.
+func (c *messageCache) blankSnippetPreviewLocked(threadID int64) (string, int64, bool) {
+	var best *cachedMessage
+	var bestText string
+	for _, msg := range c.messagesByThread[threadID] {
+		text := c.messagePreviewTextLocked(threadID, msg)
+		if text == "" {
+			continue
+		}
+		if best == nil || messageLess(best, msg) {
+			best, bestText = msg, text
+		}
+	}
+	if best == nil {
+		return "", 0, false
+	}
+	return bestText, best.senderID, true
+}
+
+// messagePreviewTextLocked returns the text a cached message contributes to a
+// conversation preview: the unsent label, the stored text (view-once labels
+// are already stored as text), or the attachment label the message list
+// shows. It returns "" when the message has nothing to show. Called with the
+// cache lock held.
+func (c *messageCache) messagePreviewTextLocked(threadID int64, msg *cachedMessage) string {
+	if msg.unsent {
+		return unsentMessageText
+	}
+	if msg.text != "" {
+		return msg.text
+	}
+	for _, attachmentID := range msg.attachmentIDs {
+		if attachment, live := c.attachmentsByID[cachedRegularAttachmentKey{threadID: threadID, attachmentID: attachmentID}]; live {
+			return regularAttachmentMessageText("", attachment)
+		}
+		if _, ok := msg.attachmentMetadata[attachmentID]; ok {
+			return "Shared an attachment"
+		}
+	}
+	if len(msg.attachmentIDs) > 0 {
+		return "Shared an attachment"
+	}
+	return ""
+}
+
+// snippetPrefixNamesLocked returns every name form a leading snippet prefix
+// may duplicate: the sender's display name, their nickname in this chat, and
+// whole leading or trailing runs of words of their full name (names can be
+// Vietnamese, multiple words, given name last). Called with the cache lock
+// held.
+func (c *messageCache) snippetPrefixNamesLocked(threadID, senderID int64, displayName string) []string {
+	names := []string{displayName}
+	if nickname := c.participantNicknames[cachedParticipantNicknameKey{threadID: threadID, contactID: senderID}]; nickname != "" {
+		names = append(names, nickname)
+	}
+	fullName := c.contacts[senderID]
+	if fullName == "" {
+		fullName = displayName
+	}
+	words := strings.Fields(fullName)
+	for i := 1; i < len(words); i++ {
+		names = append(names, strings.Join(words[:i], " "), strings.Join(words[i:], " "))
+	}
+	return names
+}
+
+// stripDoubledSnippetPrefix removes one leading "<name>: " from snippet when
+// the name equals, case-insensitively, one of the given sender name forms.
+// Anything else, such as "Note: buy milk", is kept. The stored snippet is
+// never modified; only the displayed preview changes.
+func stripDoubledSnippetPrefix(snippet string, names []string) string {
+	index := strings.Index(snippet, ": ")
+	if index <= 0 || index+2 >= len(snippet) {
+		return snippet
+	}
+	prefix := snippet[:index]
+	for _, name := range names {
+		if name != "" && strings.EqualFold(prefix, name) {
+			return snippet[index+2:]
+		}
+	}
+	return snippet
+}
+
 func (c *messageCache) conversations() []conversation {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -2029,8 +2557,24 @@ func (c *messageCache) conversations() []conversation {
 			title = "Conversation " + strconv.FormatInt(thread.id, 10)
 		}
 		preview := thread.snippet
-		if preview != "" && thread.snippetSender != 0 {
-			preview = c.senderNameLocked(thread.snippetSender, false) + ": " + preview
+		previewSender := thread.snippetSender
+		if preview == "" {
+			// Blank snippet (messages were only loaded from history):
+			// derive the preview from the newest cached message at read
+			// time. Thread state and order are not modified.
+			if text, senderID, ok := c.blankSnippetPreviewLocked(thread.id); ok {
+				preview, previewSender = text, senderID
+			}
+		}
+		if preview != "" && previewSender != 0 {
+			name := c.senderNameLocked(previewSender, false)
+			if thread.snippet != "" {
+				// Server snippets often already start with the sender's
+				// name; drop one duplicated leading "<name>: " so the
+				// preview does not show the name twice.
+				preview = stripDoubledSnippetPrefix(preview, c.snippetPrefixNamesLocked(thread.id, previewSender, name))
+			}
+			preview = name + ": " + preview
 		}
 		item := conversation{
 			ID: strconv.FormatInt(thread.id, 10), Title: title, Preview: preview, Encrypted: thread.encrypted,
@@ -2071,7 +2615,7 @@ func (c *messageCache) replyPreviewLocked(threadID int64, msg *cachedMessage) *m
 	}
 	target := c.messagesByThread[threadID][msg.replyTo]
 	if target == nil {
-		return &messageReplyTo{Sender: "Unknown", Text: unavailableMessageText}
+		return &messageReplyTo{ID: msg.replyTo, Sender: "Unknown", Text: unavailableMessageText}
 	}
 	fromMe := target.fromMe || (c.selfID != 0 && target.senderID == c.selfID)
 	text := target.text
@@ -2084,6 +2628,7 @@ func (c *messageCache) replyPreviewLocked(threadID int64, msg *cachedMessage) *m
 		text = unavailableMessageText
 	}
 	return &messageReplyTo{
+		ID:     msg.replyTo,
 		Sender: c.senderNameInThreadLocked(threadID, target.senderID, fromMe),
 		Text:   truncateReplyPreview(text),
 	}
@@ -2138,6 +2683,9 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 			Unsent:      msg.unsent,
 			TimestampMs: msg.timestamp,
 		}
+		if thread := c.threads[id]; thread != nil && thread.encrypted {
+			base.ViewOnce = viewOnceOpenedStateForText(msg.text)
+		}
 		if msg.unsent {
 			base.Text = unsentMessageText
 			pending = append(pending, pendingMessage{item: base, messageID: msg.id})
@@ -2145,10 +2693,13 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 		}
 		base.ReplyTo = c.replyPreviewLocked(id, msg)
 		base.Reactions = c.reactionsLocked(msg)
-		if attachment, ok := c.encryptedAttachments[encryptedAttachmentKey{threadID: id, messageID: msg.id}]; ok {
-			base.AttachmentID = msg.id
-			base.AttachmentKind = encryptedAttachmentKind(attachment.mediaType, attachment.image)
-			base.AttachmentSize = encryptedAttachmentSize(attachment.advertisedSize)
+		if _, sentViewOnce := parseViewOnceSentLabel(msg.text); !sentViewOnce {
+			if attachment, ok := c.encryptedAttachments[encryptedAttachmentKey{threadID: id, messageID: msg.id}]; ok {
+				base.AttachmentID = msg.id
+				base.AttachmentKind = encryptedAttachmentKind(attachment.mediaType, attachment.image)
+				base.AttachmentSize = encryptedAttachmentSize(attachment.advertisedSize)
+				base.AttachmentWidth, base.AttachmentHeight = validatedAttachmentDimensions(attachment.width, attachment.height)
+			}
 		}
 		emittedAttachment := false
 		for _, attachmentID := range msg.attachmentIDs {
@@ -2166,12 +2717,16 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 				if item.AttachmentSize == 0 {
 					item.AttachmentSize = metadata.Size
 				}
+				item.AttachmentWidth, item.AttachmentHeight = mergeAttachmentDimensions(
+					metadata.Width, metadata.Height, attachment.Width, attachment.Height,
+				)
 			} else {
 				if item.Text == "" {
 					item.Text = "Shared an attachment"
 				}
 				item.AttachmentKind = normalizeAttachmentKind(metadata.Kind)
 				item.AttachmentSize = metadata.Size
+				item.AttachmentWidth, item.AttachmentHeight = validatedAttachmentDimensions(metadata.Width, metadata.Height)
 			}
 			if item.AttachmentSize < 0 {
 				item.AttachmentSize = 0
@@ -2193,18 +2748,15 @@ func (c *messageCache) messagesWithAttachmentChecker(id int64, hasAttachment fun
 	items := make([]message, 0, len(pending))
 	for _, pending := range pending {
 		item := pending.item
-		if !item.Unsent && hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
+		_, sentViewOnce := parseViewOnceSentLabel(item.Text)
+		if !item.Unsent && !sentViewOnce && hasAttachment != nil && item.AttachmentID == "" && hasAttachment(pending.messageID) {
 			item.AttachmentID = pending.messageID
-		}
-		if !item.Unsent && item.AttachmentID == "" && item.ID != "" {
-			if image := providerImage(item.Text); image != "" {
-				item.AttachmentID = previewID(item.ID, image)
-				item.AttachmentKind = "image"
-			}
 		}
 		if item.Unsent || item.AttachmentID == "" {
 			item.AttachmentKind = ""
 			item.AttachmentSize = 0
+			item.AttachmentWidth = 0
+			item.AttachmentHeight = 0
 		} else if item.AttachmentKind == "" {
 			item.AttachmentKind = "file"
 		}
@@ -2220,4 +2772,43 @@ func (c *messageCache) currentTimestamp() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.now().UnixMilli()
+}
+
+// catchupMarkerFor returns the stored catch-up marker for a thread.
+// Returns a zero marker if none exists (meaning catch-up is needed).
+func (c *messageCache) catchupMarkerFor(threadID int64) catchupMarker {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.catchupMarkers[threadID]
+}
+
+// setCatchupMarker stores the catch-up marker for a thread and flushes.
+func (c *messageCache) setCatchupMarker(threadID int64, marker catchupMarker) {
+	if c == nil || threadID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.catchupMarkers == nil {
+		c.catchupMarkers = make(map[int64]catchupMarker)
+	}
+	c.catchupMarkers[threadID] = marker
+	c.mu.Unlock()
+	c.flush()
+}
+
+// storedMessageCount returns the number of stored messages for a thread.
+func (c *messageCache) storedMessageCount(threadID int64) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.messagesByThread[threadID])
+}
+
+// oldestStoredTimestamp returns the timestamp of the oldest stored message
+// for a thread, or 0 if no messages are stored.
+func (c *messageCache) oldestStoredTimestamp(threadID int64) int64 {
+	oldest, ok := c.oldestMessage(threadID)
+	if !ok {
+		return 0
+	}
+	return oldest.timestamp
 }

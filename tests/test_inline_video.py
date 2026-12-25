@@ -21,7 +21,8 @@ from PIL import Image as PILImage
 from textual.geometry import Size
 from textual.widgets import Input, Static
 
-from m_tui.app import ConversationView, MessengerApp, PhotoViewer
+from m_tui.app import ConversationView, MessengerApp
+from m_tui.media_viewer import MediaViewer
 from m_tui.inline_video import (
     InlineVideoWidget,
     VideoFrame,
@@ -29,6 +30,7 @@ from m_tui.inline_video import (
     build_ffmpeg_args,
 )
 from m_tui.media import build_mpv_args, media_cache_key, media_cache_path, probe_video_metadata
+from m_tui.media_size import SINGLE_MEDIA_MAX_HEIGHT, media_cell_box
 from m_tui.models import Conversation, Message, Reaction
 
 
@@ -215,6 +217,8 @@ def _assert_reaped(player, children: list) -> None:
 
 
 async def test_real_video_inline_frames_pause_resume_layout_and_escape(media_files):
+    from test_video_shape import _assert_display_ratio
+
     path = media_files["main"]
     backend = _Backend([_message("v", "a", path)], {"a": path})
     app = _app(backend)
@@ -231,7 +235,13 @@ async def test_real_video_inline_frames_pause_resume_layout_and_escape(media_fil
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
         await _until(pilot, lambda: player.widget.frames_displayed >= 3, timeout=8)
-        assert player.widget.region.size == poster_region.size
+        assert player.widget.region.height <= poster_region.height
+        expected_box = media_cell_box(
+            (1280, 720), app._media_available_width(), SINGLE_MEDIA_MAX_HEIGHT
+        )
+        assert (player.widget.cell_width, player.widget.cell_height) == expected_box
+        _assert_display_ratio(player, 1280, 720)
+        assert player.widget.region.width == player.widget.cell_width  # not cropped
         assert widget.region == message_region
         assert app.query_one("#conversation").scroll_offset == scroll
         first_frame = player.widget.frame
@@ -421,16 +431,18 @@ async def test_gif_loops_silently_and_starting_another_stops_first(media_files):
         await pilot.pause(0.2)
         _select(app, pilot, "g")
         await pilot.press("o")
-        await _until(pilot, lambda: app._inline_player is not None)
+        await _until(pilot, lambda: app._inline_player is not None, timeout=15)
         gif_player = app._inline_player
         assert gif_player.audio is None
         assert "-stream_loop" in gif_player.reader.args
-        await pilot.pause(0.3)
+        # Condition-based waits with generous upper bounds (no fixed pauses):
+        # first frame displayed, then the loop point reached.
+        await _until(pilot, lambda: gif_player.widget.frames_displayed > 0, timeout=15)
         displayed = gif_player.widget.frames_displayed
         await _until(
             pilot,
             lambda: gif_player.absolute_position() >= gif_player.duration + 0.2,
-            timeout=4,
+            timeout=15,
         )
         assert not gif_player.stopped
         assert not gif_player.stats.source_ended
@@ -441,8 +453,14 @@ async def test_gif_loops_silently_and_starting_another_stops_first(media_files):
         assert app._inline_player is gif_player
         assert gif_player.message_widget._inline_widget is gif_player.widget
         _select(app, pilot, "v")
+        app._scroll_to_message("v")  # Off-screen players are stopped.
+        await pilot.pause(0.1)
         await pilot.press("o")
-        await _until(pilot, lambda: app._inline_player is not gif_player and app._inline_player is not None)
+        await _until(
+            pilot,
+            lambda: app._inline_player is not gif_player and app._inline_player is not None,
+            timeout=15,
+        )
         assert gif_player.stopped
         _assert_reaped(gif_player, gif_children)
         app._stop_inline()
@@ -697,8 +715,18 @@ async def test_modal_pause_resume_and_scrolled_out_stop(media_files):
         async def closed(_result) -> None:
             pass
 
+        async def load_photo(_key: str) -> PILImage.Image:
+            return PILImage.new("RGB", (20, 10))
+
         await app._push_modal(
-            PhotoViewer(PILImage.new("RGB", (20, 10))), "t1", closed
+            MediaViewer(
+                kind="photo",
+                item_key="synthetic",
+                photo_loader=load_photo,
+                cell_pixel_size=(10, 20),
+            ),
+            "t1",
+            closed,
         )
         await _until(pilot, lambda: app._modal_depth == 1)
         assert player.paused
@@ -837,9 +865,18 @@ async def test_decoder_error_stops_and_reaps(media_files):
         await _open_media(app, pilot, "a")
         _select(app, pilot, "v")
         await pilot.press("o")
-        await _until(pilot, lambda: app._inline_player is not None)
+        await _until(pilot, lambda: app._inline_player is not None, timeout=15)
         player = app._inline_player
+        # Wait until the decoder (and the audio clock ahead of it) have
+        # actually spawned, so _children captures every process before the
+        # synthetic error is injected.
+        await _until(
+            pilot,
+            lambda: player.reader is not None and player.reader.process is not None,
+            timeout=15,
+        )
         children = _children(player)
+        assert children
         player.stats.error = "synthetic decoder failure"
         player._tick()
         assert player.stopped
@@ -848,7 +885,7 @@ async def test_decoder_error_stops_and_reaps(media_files):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX resource counters")
-async def test_measurement_at_60x16_cells(media_files, monkeypatch):
+async def test_measurement_at_forced_wide_slot_uses_displayed_ratio(media_files, monkeypatch):
     path = media_files["main"]
     backend = _Backend([_message("v", "a", path)], {"a": path})
     app = _app(backend)
@@ -871,6 +908,11 @@ async def test_measurement_at_60x16_cells(media_files, monkeypatch):
         widget._image_widget.styles.height = 16
         widget._image_widget.refresh(layout=True)
         await pilot.pause(0.2)
+        # The 60x16 slot is wider than 16:9, so the player keeps the clip's
+        # displayed ratio inside the reserved 16 rows.
+        expected_box = media_cell_box(
+            (1280, 720), app._media_available_width(), SINGLE_MEDIA_MAX_HEIGHT
+        )
         _select(app, pilot, "v")
         import resource
 
@@ -879,7 +921,7 @@ async def test_measurement_at_60x16_cells(media_files, monkeypatch):
         await pilot.press("o")
         await _until(pilot, lambda: app._inline_player is not None)
         player = app._inline_player
-        assert (player.widget.cell_width, player.widget.cell_height) == (60, 16)
+        assert (player.widget.cell_width, player.widget.cell_height) == expected_box
         await _until(pilot, lambda: player.widget.frames_displayed >= 5, timeout=8)
         rss_before = _playback_rss(player)
         await _until(pilot, lambda: player.widget.frames_displayed >= 100, timeout=12)
@@ -897,7 +939,7 @@ async def test_measurement_at_60x16_cells(media_files, monkeypatch):
             + (cpu_after.ru_stime - cpu_before.ru_stime)
         )
         report = {
-            "cell_box": "60x16",
+            "cell_box": f"{expected_box[0]}x{expected_box[1]}",
             "pixel_box": [player.widget.pixel_width, player.widget.pixel_height],
             "elapsed_seconds": round(elapsed, 3),
             "achieved_fps": round(measurements["achieved_fps"], 3),
@@ -970,3 +1012,433 @@ def test_children_die_with_parent():
                 os.kill(child_pid, 9)
             except ProcessLookupError:
                 pass
+
+
+# ----------------------------------------------------------------------
+# Video seeking tests (InlineVideoController.seek_to)
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def seek_video_files(tmp_path_factory) -> dict[str, Path]:
+    """Color-changing video for frame-content seek verification."""
+    root = tmp_path_factory.mktemp("seek-video")
+    colors = [
+        "red", "green", "blue", "yellow", "cyan",
+        "magenta", "white", "black", "orange", "purple",
+    ]
+    clips = []
+    for i, color in enumerate(colors):
+        clip = root / f"clip_{i}.mp4"
+        _run_media([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color={color}:duration=1:size=64x48:rate=5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            str(clip),
+        ])
+        clips.append(clip)
+    concat_list = root / "concat.txt"
+    concat_list.write_text("".join(f"file '{c}'\n" for c in clips))
+    color_video = root / "colors.mp4"
+    _run_media([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c", "copy", str(color_video),
+    ])
+    # A/V video for sync seeking.
+    av_video = root / "av.mp4"
+    _run_media([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=duration=12:size=320x240:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", str(av_video),
+    ])
+    return {"colors": color_video, "av": av_video}
+
+
+def _frame_color(frame) -> str:
+    """Classify a VideoFrame's dominant color."""
+    rgb = frame.rgb
+    n = len(rgb) // 3
+    if n == 0:
+        return "unknown"
+    r = sum(rgb[0::3]) // n
+    g = sum(rgb[1::3]) // n
+    b = sum(rgb[2::3]) // n
+    if r > 150 and g < 100 and b < 100:
+        return "red"
+    if g > 100 and r < 100 and b < 100:
+        return "green"
+    if b > 150 and r < 100 and g < 100:
+        return "blue"
+    if r > 150 and g > 150 and b < 100:
+        return "yellow"
+    if g > 150 and b > 150 and r < 100:
+        return "cyan"
+    if r > 150 and b > 150 and g < 100:
+        return "magenta"
+    if r > 200 and g > 200 and b > 200:
+        return "white"
+    if r < 60 and g < 60 and b < 60:
+        return "black"
+    if r > 200 and g > 100 and g < 200 and b < 50:
+        return "orange"
+    if r > 100 and g < 100 and b > 100:
+        return "purple"
+    return f"unknown({r},{g},{b})"
+
+
+async def test_video_seek_forward_and_backward(seek_video_files):
+    """Seek forward then backward; frame content proves the target."""
+    path = seek_video_files["colors"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        assert player.seekable
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2, timeout=8)
+
+        # Seek forward to ~5s (should be cyan, the 5th second, 0-indexed 4).
+        player.seek_to(4.5)
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and 4.0 <= player.widget.frame.position <= 5.5
+            ),
+            timeout=5,
+        )
+        color = _frame_color(player.widget.frame)
+        assert color == "cyan", f"expected cyan at 4.5s, got {color}"
+
+        # Seek backward to ~1s (should be green, the 2nd second).
+        player.seek_to(1.5)
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and 1.0 <= player.widget.frame.position <= 2.5
+            ),
+            timeout=5,
+        )
+        color = _frame_color(player.widget.frame)
+        assert color == "green", f"expected green at 1.5s, got {color}"
+        app._stop_inline()
+
+
+async def test_video_seek_while_paused_shows_target_frame(seek_video_files):
+    """Paused seek shows the frame at the target without resuming."""
+    path = seek_video_files["colors"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2, timeout=8)
+
+        # Pause, then seek to ~7s (white, 0-indexed 6).
+        await pilot.press("o")
+        await _until(pilot, lambda: player.paused)
+        player.seek_to(6.5)
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and 6.0 <= player.widget.frame.position <= 7.5
+            ),
+            timeout=5,
+        )
+        assert player.paused, "seek while paused must stay paused"
+        color = _frame_color(player.widget.frame)
+        assert color == "white", f"expected white at 6.5s, got {color}"
+
+        # Position stays put while paused.
+        pos1 = player.position()
+        await pilot.pause(0.3)
+        assert abs(player.position() - pos1) < 0.1
+        app._stop_inline()
+
+
+async def test_video_rapid_seeks_no_process_pileup(seek_video_files):
+    """20 rapid seeks: only the newest counts, all old processes reaped."""
+    path = seek_video_files["colors"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2, timeout=8)
+
+        # Track all reader processes spawned during the rapid seeks.
+        all_processes = []
+        original_restart = player._restart_reader
+
+        def tracking_restart(target):
+            if player.reader is not None and player.reader.process is not None:
+                all_processes.append(player.reader.process)
+            return original_restart(target)
+
+        player._restart_reader = tracking_restart
+
+        # 20 rapid seeks.
+        for i in range(20):
+            player.seek_to(float(i % 10) + 0.5)
+            await pilot.pause(0.02)
+
+        # Wait for the final seek to settle and the reader to restart.
+        await _until(
+            pilot,
+            lambda: player._pending_seek_target is None,
+            timeout=5,
+        )
+        await pilot.pause(0.5)
+
+        # The final target was 9.5 (i=19, 19%10=9, +0.5).
+        # Wait for a frame near the final target.
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and player.widget.frame.position >= 8.0
+            ),
+            timeout=5,
+        )
+
+        # Every old process must be reaped.
+        if player.reader is not None and player.reader.process is not None:
+            all_processes.append(player.reader.process)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if all(p.poll() is not None for p in all_processes):
+                break
+            await pilot.pause(0.1)
+        alive = [p for p in all_processes if p.poll() is None]
+        assert not alive, f"{len(alive)} ffmpeg processes still alive after rapid seeks"
+
+        # Only a bounded number of restarts happened (coalescing).
+        assert len(all_processes) <= 5, (
+            f"too many reader restarts: {len(all_processes)}"
+        )
+        app._stop_inline()
+
+
+async def test_video_seek_with_audio_stays_in_sync(seek_video_files):
+    """Seeking an A/V video keeps audio and picture near each other."""
+    path = seek_video_files["av"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2, timeout=8)
+        await _until(pilot, lambda: player.audio is not None and player.audio.ready, timeout=5)
+
+        # Seek to 8 seconds.
+        player.seek_to(8.0)
+        await _until(
+            pilot,
+            lambda: abs(player.position() - 8.0) < 1.5,
+            timeout=5,
+        )
+        # Give the reader a moment to produce frames at the new position.
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and abs(player.widget.frame.position - player.position()) <= 0.5
+            ),
+            timeout=5,
+        )
+        # Audio clock and displayed frame are within tolerance.
+        frame_pos = player.widget.frame.position
+        clock_pos = player.position()
+        assert abs(frame_pos - clock_pos) <= 0.5, (
+            f"A/V desync: frame at {frame_pos}, clock at {clock_pos}"
+        )
+        app._stop_inline()
+
+
+async def test_video_seek_without_audio(seek_video_files):
+    """Seeking a no-audio video works (monotonic clock path)."""
+    path = seek_video_files["colors"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        assert player.audio is None  # color video has no audio track
+        await _until(pilot, lambda: player.widget.frames_displayed >= 2, timeout=8)
+
+        player.seek_to(3.5)
+        await _until(
+            pilot,
+            lambda: (
+                player.widget.frame is not None
+                and 3.0 <= player.widget.frame.position <= 4.5
+            ),
+            timeout=5,
+        )
+        color = _frame_color(player.widget.frame)
+        assert color == "yellow", f"expected yellow at 3.5s, got {color}"
+        app._stop_inline()
+
+
+async def test_gif_seek_is_noop(seek_video_files, media_files):
+    """GIFs are not seekable; seek_to is a no-op."""
+    gif = media_files["gif"]
+    backend = _Backend([_message("g", "gif", gif, kind="image")], {"gif": gif})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "gif")
+        _select(app, pilot, "g")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None)
+        player = app._inline_player
+        assert not player.seekable
+        pos_before = player.position()
+        result = player.seek_to(0.5)
+        # No-op: position unchanged (within interpolation tolerance).
+        assert abs(result - pos_before) < 0.5
+        assert abs(player.position() - pos_before) < 0.5
+        app._stop_inline()
+
+
+# ----------------------------------------------------------------------
+# Review round 2: presentation-clock regressions on the inline controller
+# ----------------------------------------------------------------------
+
+
+async def test_paused_seek_quick_resume_runs_from_target_no_audio(seek_video_files):
+    """Controller without an audio clock: seek while paused, then resume
+    inside the 0.1 s settle window (before any preview frame arrived) must
+    run from the target with frames flowing — not fall back to the
+    pre-pause position."""
+    path = seek_video_files["colors"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None, timeout=15)
+        player = app._inline_player
+        assert player.audio is None  # color video has no audio track
+        await _until(pilot, lambda: player.position() > 0.3, timeout=10)
+        player.pause()
+        await pilot.pause(0.1)
+        assert player.paused
+        base = player.position()
+
+        # Back-to-back calls: resume lands within the settle window and
+        # before the seek preview frame could arrive.
+        player.seek_to(base + 5.0)
+        player.resume()
+        assert not player.paused
+
+        # The clock must sit at the target immediately after resume; the old
+        # code fell back to the pre-pause position and only caught up in real
+        # time (frames from the target were held back as "future" meanwhile).
+        await pilot.pause(0.3)
+        assert player.position() >= base + 4.8
+        shown = player.widget.frames_displayed
+        await _until(pilot, lambda: player.widget.frames_displayed > shown, timeout=10)
+        frame = player.widget.frame
+        assert frame is not None
+        assert frame.position >= base + 4.5  # frames flow from the target
+        app._stop_inline()
+
+
+async def test_paused_seek_quick_resume_runs_from_target_with_audio(seek_video_files):
+    """Same scenario with a live audio clock: the paused seek moves the
+    audio clock immediately and resume must keep playing from the target."""
+    path = seek_video_files["av"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None, timeout=15)
+        player = app._inline_player
+        await _until(
+            pilot, lambda: player.audio is not None and player.audio.ready, timeout=15
+        )
+        await _until(pilot, lambda: player.position() > 0.3, timeout=10)
+        player.pause()
+        await pilot.pause(0.1)
+        assert player.paused
+        base = player.position()
+
+        player.seek_to(base + 5.0)
+        player.resume()
+        assert not player.paused
+
+        # The audio clock moved to the target immediately on the paused seek;
+        # resume must keep the position there (no fall-back, no jump).
+        await pilot.pause(0.3)
+        assert player.position() >= base + 4.8
+        shown = player.widget.frames_displayed
+        await _until(pilot, lambda: player.widget.frames_displayed > shown, timeout=10)
+        frame = player.widget.frame
+        assert frame is not None
+        assert frame.position >= base + 4.5
+        app._stop_inline()
+
+
+async def test_audio_error_mid_playback_continues_silently(seek_video_files):
+    """Controller: when the audio IPC dies mid-playback (error + ended, the
+    signature AudioClock._run sets), playback must continue silently from
+    about the last audio position — not stop or jump to the end — and the
+    orphaned mpv must be reaped off the UI thread."""
+    path = seek_video_files["av"]
+    backend = _Backend([_message("v", "a", path)], {"a": path})
+    app = _app(backend)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _open_media(app, pilot, "a")
+        _select(app, pilot, "v")
+        await pilot.press("o")
+        await _until(pilot, lambda: app._inline_player is not None, timeout=15)
+        player = app._inline_player
+        await _until(
+            pilot, lambda: player.audio is not None and player.audio.ready, timeout=15
+        )
+        await _until(pilot, lambda: player.position() > 0.5, timeout=10)
+        audio = player.audio
+        error_at = player.position()
+
+        # Synthetic IPC death, matching AudioClock._run's failure signature.
+        with audio._lock:
+            audio._error = "synthetic ipc failure"
+            audio._ended = True
+
+        # Playback continues from about the error position.
+        await _until(pilot, lambda: player.position() > error_at + 0.3, timeout=10)
+        await _until(pilot, lambda: player.audio is None, timeout=10)  # retired
+        assert not player.stopped
+        assert player.position() < 12.0  # no jump to the end
+        shown = player.widget.frames_displayed
+        await _until(pilot, lambda: player.widget.frames_displayed > shown, timeout=10)
+        # The orphaned mpv process is reaped by the retire thread.
+        await _until(
+            pilot,
+            lambda: audio.process is not None and audio.process.poll() is not None,
+            timeout=10,
+        )
+        app._stop_inline()

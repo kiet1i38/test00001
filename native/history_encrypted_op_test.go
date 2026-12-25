@@ -68,7 +68,7 @@ func historyOpPage(t *testing.T, before int64, hasMore bool, messages ...*secure
 
 func historyOpMessage(t *testing.T, id string, timestamp int64) *securehistory.DecryptedProtobuf {
 	t.Helper()
-	return historyTestDecrypted(t, newEncryptedTextMessage("text-"+id), id, "67890", timestamp)
+	return historyTestDecrypted(t, newEncryptedTextMessage("text-"+id, ""), id, "67890", timestamp)
 }
 
 func prepareHistoryOpEncryptedApp(a *app, fetcher encryptedHistoryFetcher, device *securehistory.Device) {

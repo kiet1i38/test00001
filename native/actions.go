@@ -182,7 +182,10 @@ func (ec *encryptedClient) sendEncryptedAction(
 	return string(resp.ID), nil
 }
 
-func (ec *encryptedClient) SendReply(ctx context.Context, threadID int64, text string, target encryptedMessageTarget) (string, error) {
+// SendReply sends one encrypted text reply and returns its confirmed ID. The
+// summon token is the app layer's token for a Meta AI prompt and empty
+// otherwise.
+func (ec *encryptedClient) SendReply(ctx context.Context, threadID int64, text string, target encryptedMessageTarget, summonToken string) (string, error) {
 	if ec == nil {
 		return "", errors.New("send reply on nil encrypted client")
 	}
@@ -200,7 +203,7 @@ func (ec *encryptedClient) SendReply(ctx context.Context, threadID int64, text s
 	if err != nil {
 		return "", err
 	}
-	return ec.sendEncryptedAction(ctx, threadJID, newEncryptedTextMessage(text), metadata, "reply")
+	return ec.sendEncryptedAction(ctx, threadJID, newEncryptedTextMessage(text, summonToken), metadata, "reply")
 }
 
 func (ec *encryptedClient) SendReaction(ctx context.Context, threadID int64, emoji string, target encryptedMessageTarget) (string, error) {
@@ -253,7 +256,7 @@ func (ec *encryptedClient) SendRevoke(ctx context.Context, threadID int64, targe
 
 type encryptedMessageActionSender interface {
 	SetGroup(threadID int64, group bool)
-	SendReply(ctx context.Context, threadID int64, text string, target encryptedMessageTarget) (string, error)
+	SendReply(ctx context.Context, threadID int64, text string, target encryptedMessageTarget, summonToken string) (string, error)
 	SendReaction(ctx context.Context, threadID int64, emoji string, target encryptedMessageTarget) (string, error)
 	SendRevoke(ctx context.Context, threadID int64, target encryptedMessageTarget) (string, error)
 }
@@ -370,7 +373,11 @@ func (a *app) reply(ctx context.Context, threadID int64, messageID, text string)
 		if err != nil {
 			return err
 		}
-		confirmedID, err := sender.SendReply(ctx, threadID, text, encryptedActionTarget(prepared.target))
+		summonToken, err := a.metaAISummonTokenFor(text)
+		if err != nil {
+			return err
+		}
+		confirmedID, err := sender.SendReply(ctx, threadID, text, encryptedActionTarget(prepared.target), summonToken)
 		if err != nil {
 			return messageActionNetworkError("encrypted reply failed", err, a)
 		}
@@ -378,6 +385,7 @@ func (a *app) reply(ctx context.Context, threadID int64, messageID, text string)
 			return errors.New("encrypted reply returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
 		}
 		a.cache.addOutgoingWithReply(threadID, confirmedID, "", text, a.cache.currentTimestamp(), false, messageID)
+		a.summonMetaAI(prepared.thread, confirmedID, text, summonToken)
 		return nil
 	}
 
@@ -496,6 +504,7 @@ func (a *app) unsend(ctx context.Context, threadID int64, messageID string) erro
 			return errors.New("encrypted unsend returned no confirmed message ID; delivery is unconfirmed; check the conversation before retrying")
 		}
 		if a.cache.applyEncryptedRevoke(threadID, prepared.target.senderID, messageID, a.cache.currentTimestamp()) {
+			a.getViewOnceStore().delete(viewOnceKey{threadID: threadID, messageID: messageID})
 			if forgetter, ok := prepared.encrypted.(interface{ ForgetAttachment(int64, string) }); ok {
 				forgetter.ForgetAttachment(threadID, messageID)
 			}
@@ -516,5 +525,6 @@ func (a *app) unsend(ctx context.Context, threadID int64, messageID string) erro
 	}
 	a.ingestRegularActionResponse(client, tbl)
 	a.cache.removeMessage(threadID, messageID)
+	a.getViewOnceStore().delete(viewOnceKey{threadID: threadID, messageID: messageID})
 	return nil
 }

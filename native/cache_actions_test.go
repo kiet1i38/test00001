@@ -169,7 +169,7 @@ func TestEncryptedIncomingReplyReactionAndRevokeEvents(t *testing.T) {
 	cache.putEncryptedMessage(12345, 2, "target", "hello", 10)
 	chat := waTypes.JID{User: "12345", Server: waTypes.MessengerServer}
 
-	quoted := encryptedTestEvent(newEncryptedTextMessage("reply text"))
+	quoted := encryptedTestEvent(newEncryptedTextMessage("reply text", ""))
 	quoted.Info.ID = "reply-event"
 	quoted.FBApplication = &waMsgApplication.MessageApplication{Metadata: &waMsgApplication.MessageApplication_Metadata{
 		QuotedMessage: &waMsgApplication.MessageApplication_Metadata_QuotedMessage{

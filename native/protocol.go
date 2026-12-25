@@ -29,8 +29,11 @@ type request struct {
 	Text         string  `json:"text"`
 	Path         string  `json:"path"`
 	Image        bool    `json:"image"`
+	ViewOnce     string  `json:"view_once,omitempty"`
 	AttachmentID string  `json:"attachment_id"`
 	PIN          *string `json:"pin"`
+	IfVersion    uint64  `json:"if_version,omitempty"`
+	Refresh      bool    `json:"refresh,omitempty"`
 }
 
 type response struct {
@@ -38,8 +41,16 @@ type response struct {
 	Code          string           `json:"code,omitempty"`
 	Conversations *[]conversation  `json:"conversations,omitempty"`
 	Messages      *[]message       `json:"messages,omitempty"`
+	Version       uint64           `json:"version,omitempty"`
+	Unchanged     bool             `json:"unchanged,omitempty"`
 	History       *historyResponse `json:"history,omitempty"`
 	Restore       *restoreResponse `json:"restore,omitempty"`
+	Image         string           `json:"image,omitempty"`
+	Mime          string           `json:"mime,omitempty"`
+	ReplaysLeft   *int             `json:"replays_left,omitempty"`
+	// Notices carries short, fixed texts for the TUI, such as a send that was
+	// delivered while the follow-up failed. They never repeat message content.
+	Notices []string `json:"notices,omitempty"`
 }
 
 type historyResponse struct {
@@ -63,6 +74,7 @@ type conversation struct {
 }
 
 type messageReplyTo struct {
+	ID     string `json:"id,omitempty"`
 	Sender string `json:"sender"`
 	Text   string `json:"text"`
 }
@@ -74,17 +86,20 @@ type messageReaction struct {
 }
 
 type message struct {
-	Sender         string             `json:"sender"`
-	Text           string             `json:"text"`
-	AttachmentID   string             `json:"attachment_id,omitempty"`
-	AttachmentKind string             `json:"attachment_kind,omitempty"`
-	AttachmentSize int64              `json:"attachment_size,omitempty"`
-	ID             string             `json:"id,omitempty"`
-	FromMe         bool               `json:"from_me,omitempty"`
-	ReplyTo        *messageReplyTo    `json:"reply_to,omitempty"`
-	Reactions      *[]messageReaction `json:"reactions,omitempty"`
-	Unsent         bool               `json:"unsent,omitempty"`
-	TimestampMs    int64              `json:"timestamp_ms,omitempty"`
+	Sender           string             `json:"sender"`
+	Text             string             `json:"text"`
+	AttachmentID     string             `json:"attachment_id,omitempty"`
+	AttachmentKind   string             `json:"attachment_kind,omitempty"`
+	AttachmentSize   int64              `json:"attachment_size,omitempty"`
+	ID               string             `json:"id,omitempty"`
+	FromMe           bool               `json:"from_me,omitempty"`
+	ReplyTo          *messageReplyTo    `json:"reply_to,omitempty"`
+	Reactions        *[]messageReaction `json:"reactions,omitempty"`
+	Unsent           bool               `json:"unsent,omitempty"`
+	TimestampMs      int64              `json:"timestamp_ms,omitempty"`
+	AttachmentWidth  int64              `json:"attachment_width,omitempty"`
+	AttachmentHeight int64              `json:"attachment_height,omitempty"`
+	ViewOnce         string             `json:"view_once,omitempty"`
 }
 
 func errorResponse(format string, args ...any) response {
@@ -99,6 +114,39 @@ func messageResponse(items []message) response {
 	return response{Messages: &items}
 }
 
+// maxPendingNotices bounds the notices waiting for the TUI, so a run of failed
+// summons cannot grow the helper's memory.
+const maxPendingNotices = 4
+
+// queueNotice records a short, fixed text for the TUI to show later. The caller
+// must never pass message text, a token or any other per-message content.
+func (a *app) queueNotice(notice string) {
+	if a == nil || notice == "" {
+		return
+	}
+	a.noticeMu.Lock()
+	defer a.noticeMu.Unlock()
+	if len(a.notices) >= maxPendingNotices {
+		a.notices = a.notices[1:]
+	}
+	a.notices = append(a.notices, notice)
+}
+
+// takeNotices returns and forgets the queued notices, so each is shown once.
+func (a *app) takeNotices() []string {
+	if a == nil {
+		return nil
+	}
+	a.noticeMu.Lock()
+	defer a.noticeMu.Unlock()
+	if len(a.notices) == 0 {
+		return nil
+	}
+	notices := a.notices
+	a.notices = nil
+	return notices
+}
+
 func (a *app) handleRequest(ctx context.Context, req request) response {
 	switch req.Op {
 	case "start":
@@ -107,21 +155,31 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 		}
 		return response{}
 	case "conversations":
-		items, err := a.conversations()
+		items, version, unchanged, err := a.conversationsIfChanged(req.IfVersion)
 		if err != nil {
 			return response{Error: err.Error()}
 		}
-		return conversationResponse(items)
+		if unchanged {
+			return response{Version: version, Unchanged: true}
+		}
+		resp := conversationResponse(items)
+		resp.Version = version
+		return resp
 	case "messages":
 		threadID, err := parseThreadID(req.ID)
 		if err != nil {
 			return response{Error: err.Error()}
 		}
-		items, err := a.messages(ctx, threadID)
+		items, version, unchanged, err := a.messagesIfChangedWithRefresh(ctx, threadID, req.IfVersion, req.Refresh)
 		if err != nil {
 			return response{Error: err.Error()}
 		}
-		return messageResponse(items)
+		if unchanged {
+			return response{Version: version, Unchanged: true}
+		}
+		resp := messageResponse(items)
+		resp.Version = version
+		return resp
 	case "send":
 		threadID, err := parseThreadID(req.ID)
 		if err != nil {
@@ -162,7 +220,25 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 			return response{Error: err.Error()}
 		}
 		return response{}
+	// open_view_once accepts {"op":"open_view_once","id":"<thread>","message_id":"<message>"}
+	// and returns {"image":"<base64>","mime":"image/...","replays_left":n}.
+	case "open_view_once":
+		threadID, messageID, err := parseMessageActionRequest(req)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		result, err := a.openViewOnce(ctx, threadID, messageID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{Image: result.image, Mime: result.mime, ReplaysLeft: &result.replaysLeft}
+	// attach accepts {"op":"attach","id":"<thread>","path":"<file>","image":bool,
+	// "view_once":""} for an ordinary attachment, or "view_once":"once" / "replay".
 	case "attach":
+		if _, err := parseViewOnceSendMode(req.ViewOnce); err != nil {
+			writeViewOnceSendDebugLog("refused")
+			return response{Error: err.Error()}
+		}
 		threadID, err := parseThreadID(req.ID)
 		if err != nil {
 			return response{Error: err.Error()}
@@ -170,7 +246,7 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 		if req.Path == "" {
 			return errorResponse("attach requires a path")
 		}
-		if err := a.attach(ctx, threadID, req.Path, req.Image); err != nil {
+		if err := a.attachWithViewOnce(ctx, threadID, req.Path, req.Image, req.ViewOnce); err != nil {
 			return response{Error: err.Error()}
 		}
 		return response{}
@@ -209,7 +285,7 @@ func (a *app) handleRequest(ctx context.Context, req request) response {
 		restore := a.restoreHistory(ctx, req.PIN)
 		return response{Restore: &restore}
 	default:
-		return errorResponse("unknown op; expected start, conversations, messages, history, restore, send, reply, react, unsend, attach, or download")
+		return errorResponse("unknown op; expected start, conversations, messages, history, restore, send, reply, react, unsend, open_view_once, attach, or download")
 	}
 }
 
@@ -237,7 +313,7 @@ func parseMessageActionRequest(req request) (int64, string, error) {
 
 func timeoutForOp(op string) time.Duration {
 	switch op {
-	case "start", "attach", "download":
+	case "start", "attach", "download", "open_view_once":
 		return startupTimeout
 	case "history", "restore":
 		return historyTimeout
@@ -277,6 +353,11 @@ func serve(ctx context.Context, a *app, input io.Reader, output io.Writer) error
 					req.PIN = nil
 				}
 				cancel()
+				if resp.Error == "" {
+					// Notices ride on a successful response, so the TUI sees
+					// them without a second stream to read.
+					resp.Notices = a.takeNotices()
+				}
 			}
 		}
 

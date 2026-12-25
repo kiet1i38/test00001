@@ -82,6 +82,7 @@ def test_names_are_untrusted_no_markup_no_control_no_bidi() -> None:
 def test_caption_attachment_name() -> None:
     assert caption_attachment_name("Shared a file: report.pdf") == "report.pdf"
     assert caption_attachment_name("Shared an image: pic.jpg") == "pic.jpg"
+    assert caption_attachment_name("Shared a GIF: x.gif") == "x.gif"
     assert caption_attachment_name("just some text") is None
     assert caption_attachment_name("Shared a file:") is None
 
@@ -93,6 +94,16 @@ def test_safe_file_suggestion_blocks_traversal() -> None:
     assert not suggestion.startswith(".")
     assert safe_file_suggestion(None) is None
     assert safe_file_suggestion("..") is None
+
+
+def test_safe_file_suggestion_long_name_keeps_extension() -> None:
+    name = "a" * 196 + ".jpg"
+    assert len(name) == 200
+    suggestion = safe_file_suggestion(name)
+    assert suggestion is not None
+    assert len(suggestion) <= 80
+    assert suggestion.endswith(".jpg")
+    assert "\u2026" in suggestion
 
 
 def test_audio_label_generic_vs_real() -> None:
@@ -131,9 +142,29 @@ def test_preview_text_transformations() -> None:
     assert preview_text("Shared a file: x.pdf") == "File: x.pdf"
     assert preview_text("Shared a file: audio.opus") == "Voice message"
     assert preview_text("Shared an image: pic.jpg") == "Photo"
+    assert preview_text("Shared a photo: pic.jpg") == "Photo"
     assert preview_text("Shared a video: clip.mp4") == "Video"
+    assert preview_text("Shared a GIF: x.gif") == "GIF"
     assert preview_text("Shared an attachment") == "File"
     assert preview_text("see you tomorrow") == "see you tomorrow"
+    # Real captions are returned unchanged, even when they start with a
+    # generated prefix: multi-line text is never a generated one-liner.
+    assert preview_text("Shared a file: x.pdf\nsee page 3") == (
+        "Shared a file: x.pdf\nsee page 3"
+    )
+    assert preview_text("Shared a GIF: x.gif\nreal caption") == (
+        "Shared a GIF: x.gif\nreal caption"
+    )
+    assert preview_text("line one\nline two") == "line one\nline two"
+
+
+def test_generated_caption_prefixes_cover_gif() -> None:
+    from m_tui.media_group import _is_generated_caption
+
+    assert _is_generated_caption("Shared a GIF: x.gif", "gif")
+    assert _is_generated_caption("Shared a photo: pic.jpg", "image")
+    assert not _is_generated_caption("real caption text", "gif")
+    assert not _is_generated_caption("", "gif")
 
 
 # -- content-based kind detection ---------------------------------------------
@@ -331,7 +362,13 @@ async def test_o_on_document_says_press_f5(tmp_path) -> None:
         assert "Press F5 to save this file." in status_text
 
 
-async def test_f5_save_dialog_suggests_real_name(tmp_path) -> None:
+async def test_f5_save_dialog_suggests_real_name(tmp_path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    downloads = home / "Downloads"
+    downloads.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("XDG_DOWNLOAD_DIR", raising=False)
     messages = [_doc("d1", "report.pdf")]
     app = MessengerApp(_Backend(messages), demo=True, inline_audio_output="null")
     app.AUTO_REFRESH_SECONDS = 60.0
@@ -348,4 +385,4 @@ async def test_f5_save_dialog_suggests_real_name(tmp_path) -> None:
         from textual.widgets import Input
 
         path_input = app.screen.query_one("#path", Input)
-        assert path_input.value == "~/report.pdf"
+        assert path_input.value == "~/Downloads/report.pdf"

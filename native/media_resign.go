@@ -232,6 +232,8 @@ func (ec *encryptedClient) resignAndDownload(ctx context.Context, client *whatsm
 		integral:        cloned,
 		mediaType:       ref.mediaType,
 		advertisedSize:  ref.advertisedSize,
+		width:           ref.width,
+		height:          ref.height,
 		objectID:        ref.objectID,
 		serverMediaType: ref.serverMediaType,
 	}
@@ -365,7 +367,7 @@ func (ec *encryptedClient) applyRecoveredMediaRefs(
 			if evt == nil {
 				continue
 			}
-			_, media, convErr := convertEncryptedIncomingMessage(evt)
+			_, media, convErr := convertEncryptedIncomingMessageWithSource(evt, "history")
 			if convErr != nil || media == nil {
 				continue
 			}

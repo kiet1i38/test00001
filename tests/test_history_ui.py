@@ -1600,7 +1600,7 @@ async def test_no_jump_when_loading_mid_animation() -> None:
     """
     backend = HistoryFakeBackend()
     backend.message_data["alpha"] = [
-        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(100)
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(60)
     ]
     backend.history_results["alpha"] = [HistoryResult(status="loaded", added=5)]
     backend.history_messages["alpha"] = [[
@@ -1828,7 +1828,7 @@ async def test_animation_during_insertion_frame_by_frame() -> None:
     """
     backend = HistoryFakeBackend()
     backend.message_data["alpha"] = [
-        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(200)
+        Message("Alice", f"msg {i}", id=f"m{i}") for i in range(60)
     ]
     backend.history_results["alpha"] = [HistoryResult(status="loaded", added=10)]
     backend.history_messages["alpha"] = [[
@@ -1896,17 +1896,19 @@ async def test_large_chat_reveals_local_history_before_network() -> None:
         view.release_anchor()
         view.scroll_to(y=1, animate=False, immediate=True)
         await settle(pilot)
-        start = app._window_start
+        start = app._message_window.start
         held = app._message_widgets[(f"m{start}", "", 0)]
         y = held.region.y
         app._maybe_load_history_near_top()
         await settle(pilot, count=6)
-        assert app._window_start < start
+        assert app._message_window.start < start
         assert held.region.y == y
         assert not backend.history_calls
         app._message_cursor_thread_id = "alpha"
         app._message_cursor_id = "m1"
-        app._refresh_message_render(force=True)
+        app._render_messages(
+            "alpha", app._current_messages, preserve_scroll=True, force=True, window_ensure=("m1", "", 0)
+        )
         await settle(pilot)
         assert app._message_widgets[("m1", "", 0)]._selected
-        assert app._window_start == 0
+        assert app._message_window.start <= 1

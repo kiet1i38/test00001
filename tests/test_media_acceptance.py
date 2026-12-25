@@ -18,8 +18,9 @@ import pytest
 from PIL import Image, ImageDraw
 from textual.widgets import Input, Static
 
-from m_tui.app import ConversationView, MessageWidget, MessengerApp, PhotoViewer
+from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.media import media_cache_path
+from m_tui.media_viewer import MediaViewer
 from m_tui.models import Conversation, Message, Reaction
 
 
@@ -241,10 +242,10 @@ async def test_media_acceptance_all_original_checks(acceptance_media, tmp_path):
         # modal pauses the inline video, and starting the GIF replaces it.
         await pilot.press("up")
         await pilot.press("o")
-        await _until(pilot, lambda: isinstance(app.screen, PhotoViewer))
+        await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         assert player.paused
         await pilot.press("escape")
-        await _until(pilot, lambda: not isinstance(app.screen, PhotoViewer))
+        await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
         assert app._message_cursor_id == "mo"
         assert app.focused is view
         await pilot.press("up")

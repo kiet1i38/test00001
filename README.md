@@ -100,12 +100,13 @@ Available keys:
 | Enter | Open a search result, send the composed message or reply, or leave message selection |
 | Up | From the composer, select the latest message; move up within the message selection. When the message area or nothing has focus, selects the newest message |
 | Down | Move down within the message selection; on the newest message, returns to the composer. When nothing is selected and the message area or nothing has focus, returns to the composer (draft kept) |
-| Left/Right | Move between tiles in a group or photos in the popup; seek the selected audio by 5 seconds |
+| Left/Right | Move between tiles in a group or photos in the popup; seek the selected audio or playing video by 5 seconds (or click/drag its seek bar) |
 | `c` | Copy the selected message, or only the text selected with the mouse |
 | `r` | Reply to the selected message; the reply bar shows the captured target |
+| `g` or click on a reply quote | Go to the original message of the selected reply |
 | `e` | React to the selected message with the emoji picker; Backspace removes your existing reaction |
 | `u` | Unsend the selected own message after an explicit confirmation (Cancel is the default) |
-| `o` | Open a photo in a larger view, play/pause a video/GIF or audio inline, or retry a failed media download |
+| `o` or double-click | `o` enlarges a photo, opens a received view-once photo once after confirming, plays/pauses a video/GIF or audio inline, or retries a failed media download; double-click enlarges a photo, video or GIF, and a click outside closes it |
 | `f` | Open the selected video in full-screen mpv at the current inline position |
 | Esc | Stop inline playback first (keeping the message selected), then leave message selection, cancel the reply bar, or go back; the composer draft is preserved |
 | Ctrl+r | Refresh |
@@ -113,11 +114,15 @@ Available keys:
 | F2 | Open the emoji picker and insert an emoji at the cursor |
 | F3 | Choose a JPEG or PNG image to send |
 | F4 | Choose a document or other file to send |
-| F5 | Save an attachment to a new local path, suggesting its file name when known |
+| `Ctrl+v` / paste | Stage a copied image or file (or drop files onto the terminal) above the composer; Enter sends staged items in order, Backspace on an empty box removes the last, Esc clears |
+| F5 | Save an attachment, suggesting a free name in your Downloads folder; nothing is overwritten |
+| F6 | Cycle staged JPEG/PNG/WebP/MP4 items through view-once modes (normal, once, replay); clicking a chip's `view:` label cycles that item |
+
+View once opens the photo or video once (replay: twice) and works in encrypted chats only, so the staged `view:` label is offered only in an encrypted chat (a mode already set stays visible). The recipient can still screenshot or photograph it.
 
 Clicking a message selects it. Typing a printable character while the message area or nothing has focus (and no message is selected) focuses the composer and inserts that character; `/` still opens search.
 
-Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. Regular-chat unsend removes the message from the local cache.
+Message selection is tied to the message ID, so refreshes do not move it to a newer message. While the composer is focused, letters including `r`, `e`, and `u` remain ordinary text. Replies show a quoted preview, reactions appear below their message, and encrypted unsent messages remain as dimmed `Message unsent` tombstones. A reply to a photo, video or GIF shows a small still picture under its quote. Regular-chat unsend removes the message from the local cache.
 
 ### Shared links
 
@@ -144,13 +149,14 @@ Photos and videos appear directly in the message list. Photos sent together appe
 - Downloads and decodes run only near the viewport, visible first, then by distance. Images, videos and audio up to 16 MiB auto-download one at a time, including your own messages; documents never do. Idle audio rows show `▶ name  m:ss   o plays, F5 saves`, playing rows show a progress bar; document rows `▤ name   TYPE, size   F5 saves`.
 - Press `o` to retry failed downloads. `unknown attachment for this conversation` errors retry after a later refresh, up to 3 attempts; other errors never retry automatically.
 - Encrypted photo/video links expire after 30 days and refresh through the restored history device. If that fails, the app shows `photo or video link expired; restore history with your PIN to load it`, `no longer available on Messenger`, or `could not refresh the expired photo or video link; press o to retry`.
+- A received view-once photo stays a label until you confirm with `o` (or double-click); the sender is told the moment it is requested, it is shown once full screen with no save, copy, zoom or external viewer, and it is never cached, thumbnailed or written to a temporary file. While the helper holds the picture the row reads `[View-once photo: press o to open]` (replay: `[Replay photo: press o to open]`); when it cannot open it, the helper's own label stays. Replay photos can be opened twice, and the confirmation says `This photo allows a replay.` when this session never saw how many openings are left. Terminal screenshots cannot be detected, so that part stays your responsibility.
 - Refreshes, reactions, new messages, typing, scrolling, and sending do not restart the player. Modal dialogs pause it. Chat changes, unsend, resize, errors, and quit clean up decoder/audio children, IPC sockets, and terminal image ids; resize restarts at the same position and new cell size.
 
 Media is cached in `${XDG_CACHE_HOME:-~/.cache}/m-tui/media` (directory `0700`, files `0600`, atomic writes). File names are SHA-256 hashes of the thread and attachment IDs — never raw IDs or sender-supplied names. The disk cache is capped at 200 MiB, oldest files first; decoded photos and posters share a 96 MiB budget, retaining wanted images above it. Cached media is deleted when its message is unsent.
 
 Media is treated as untrusted: types are detected from content (magic bytes), image decoding is capped at 40 MP with DecompressionBomb warnings treated as errors, and ffmpeg/ffprobe run with a timeout, `-nostdin`, and `-protocol_whitelist file,pipe`. Inline children use argument lists and absolute cache paths; audio mpv has a private `0700` IPC directory, and Linux children receive a parent-death signal through an exec wrapper rather than `preexec_fn`.
 
-**Optional tools:** `mpv` (for audio and full-screen playback) and `ffmpeg`/`ffprobe` (for posters, metadata, and inline frames) are optional. Without mpv, inline video plays silently with a monotonic clock and says so once; F5 save still works. Without ffmpeg, `o` uses the existing full-screen mpv path and videos show a generic hint instead of a poster frame. If both are missing, the app shows a clear error.
+**Optional tools:** `mpv` (for audio and full-screen playback) and `ffmpeg`/`ffprobe` (for posters, metadata, and inline frames) are optional. Without mpv, inline video plays silently with a monotonic clock and says so once; F5 save still works. Without ffmpeg, `o` uses the existing full-screen mpv path and videos show a generic hint instead of a poster frame. If both are missing, the app shows a clear error. `wl-clipboard` (`wl-paste` on Wayland, or `xclip` on X11) is optional for pasting clipboard images and copied files with `Ctrl+v`; without it, pasting and file drops still work for paths the terminal provides directly.
 
 Text messages support Unicode, including emoji. Image attachments must be JPEG or PNG; file attachments can be documents. Attachments are limited to 16 MiB per file.
 

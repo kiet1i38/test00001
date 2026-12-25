@@ -160,6 +160,9 @@ def _select(app: MessengerApp, message_id: str, attachment_id: str) -> None:
 
 def _row_text(app: MessengerApp, message_id: str, attachment_id: str) -> str:
     widget = app._message_widgets[(message_id, attachment_id, 0)]
+    if widget._seek_bar_visible:
+        assert widget._seek_bar is not None
+        return widget._seek_bar.render().plain.rstrip()
     hint = widget._hint_widget
     assert hint is not None
     return hint.content.plain

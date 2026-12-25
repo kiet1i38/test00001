@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/whatsmeow"
@@ -25,6 +26,12 @@ const (
 )
 
 var errInvalidHistoryPIN = errors.New("history PIN must contain exactly 6 digits")
+
+// historyDeviceFileMu serializes read-modify-write access to the on-disk
+// history device file so a manual history load and a background catch-up
+// epoch save cannot interleave. The mutex is only taken around the device
+// file, never around a network request.
+var historyDeviceFileMu sync.Mutex
 
 // runRestore performs one explicitly requested local history enrollment.
 func runRestore() error {
@@ -343,6 +350,8 @@ func saveHistoryDevice(userID int64, device *securehistory.Device) error {
 	if err := validateHistoryDevice(device); err != nil {
 		return err
 	}
+	historyDeviceFileMu.Lock()
+	defer historyDeviceFileMu.Unlock()
 	dir, err := ensureHistoryAccountDir(userID)
 	if err != nil {
 		return err
@@ -403,6 +412,8 @@ func removePendingHistoryDevice(userID int64, expected *securehistory.Device) er
 	if expected == nil || expected.ID != "" || expected.Enrollment == nil {
 		return errors.New("invalid pending history enrollment")
 	}
+	historyDeviceFileMu.Lock()
+	defer historyDeviceFileMu.Unlock()
 	existing, err := loadHistoryDevice(userID)
 	if err != nil {
 		return err

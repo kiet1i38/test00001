@@ -1192,9 +1192,9 @@ func TestDownloadWithResign_Concurrent(t *testing.T) {
 	}
 }
 
-// --- Migration v2->v3 test ---
+// --- Migration v2->current test ---
 
-func TestCacheStoreMigratesV2ToV3(t *testing.T) {
+func TestCacheStoreMigratesV2ToCurrent(t *testing.T) {
 	configDir := cacheStoreTempConfig(t)
 	const userID = int64(1104)
 	dbPath := cacheStorePath(configDir, userID)
@@ -1205,9 +1205,10 @@ func TestCacheStoreMigratesV2ToV3(t *testing.T) {
 	v2Schema := strings.Replace(cacheStoreSchema, `
 	object_id TEXT NOT NULL DEFAULT '',
 	server_media_type TEXT NOT NULL DEFAULT '',`, "", 1)
-	if v2Schema == cacheStoreSchema {
-		t.Fatal("test could not derive the version 2 schema")
-	}
+	v2Schema = strings.Replace(v2Schema, `
+	width INTEGER NOT NULL DEFAULT 0,
+	height INTEGER NOT NULL DEFAULT 0,`, "", 1)
+	v2Schema = deriveCacheSchemaBeforeV5(t, v2Schema)
 
 	db, err := sql.Open("sqlite3", encryptedSQLiteDSN(dbPath))
 	if err != nil {
@@ -1261,8 +1262,8 @@ func TestCacheStoreMigratesV2ToV3(t *testing.T) {
 	defer cache.closeStore()
 
 	var version int
-	if err = cache.store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
-		t.Fatalf("migrated schema version = %d, %v; want 3", version, err)
+	if err = cache.store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != cacheStoreSchemaVersion {
+		t.Fatalf("migrated schema version = %d, %v; want %d", version, err, cacheStoreSchemaVersion)
 	}
 
 	var objectID, serverMediaType string

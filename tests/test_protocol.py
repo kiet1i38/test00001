@@ -217,6 +217,43 @@ def normal(tmp_path):
     return binary, log
 
 
+NOTICE_BODY = '''
+import json
+import sys
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("op") == "start":
+        out({})
+    elif req.get("op") == "messages":
+        out({"messages": [], "notices": ["Message sent, but Meta AI could not be asked."]})
+    else:
+        out({})
+'''
+
+
+async def test_notices_ride_on_the_next_response(tmp_path):
+    backend = ProtocolBackend(make_binary(tmp_path, NOTICE_BODY))
+    await backend.start()
+    assert backend.take_notices() == []
+
+    assert await backend.messages("c1") == []
+    assert backend.take_notices() == ["Message sent, but Meta AI could not be asked."]
+    # Drained: the same notice is never shown twice.
+    assert backend.take_notices() == []
+
+    await backend.messages("c1")
+    assert backend.take_notices() == ["Message sent, but Meta AI could not be asked."]
+    await backend.close()
+
+
 async def test_happy_path_and_request_shapes(normal):
     binary, log = normal
     backend = ProtocolBackend(binary)
@@ -435,6 +472,43 @@ def test_message_parser_rejects_malformed_action_metadata(override) -> None:
         backend._parse_message(item)
 
 
+def test_message_parser_reads_reply_to_id() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {
+            "sender": "You",
+            "text": "reply",
+            "reply_to": {"sender": "Alice", "text": "original", "id": "m1"},
+        }
+    )
+    assert message.reply_to == ReplyTo(sender="Alice", text="original", id="m1")
+
+
+def test_message_parser_reply_to_without_id_parses_as_empty() -> None:
+    backend = ProtocolBackend("unused")
+    message = backend._parse_message(
+        {
+            "sender": "You",
+            "text": "reply",
+            "reply_to": {"sender": "Alice", "text": "original"},
+        }
+    )
+    assert message.reply_to is not None
+    assert message.reply_to.id == ""
+
+
+@pytest.mark.parametrize("bad_id", [7, None, ["m1"]])
+def test_message_parser_rejects_non_string_reply_to_id(bad_id) -> None:
+    backend = ProtocolBackend("unused")
+    item = {
+        "sender": "Alice",
+        "text": "hello",
+        "reply_to": {"sender": "Alice", "text": "quoted", "id": bad_id},
+    }
+    with pytest.raises(ProtocolError, match="desync"):
+        backend._parse_message(item)
+
+
 ACTION_BODY = '''
 import json
 import sys
@@ -591,3 +665,201 @@ def test_message_parser_reads_timestamp_ms() -> None:
             backend._parse_message(
                 {"sender": "Alice", "text": "hi", "timestamp_ms": bad}
             )
+
+
+def test_message_parser_reads_view_once_state() -> None:
+    backend = ProtocolBackend("unused")
+    for state in ("available", "opened"):
+        message = backend._parse_message(
+            {"sender": "Ann", "text": "label", "view_once": state}
+        )
+        assert message.view_once == state
+    absent = backend._parse_message({"sender": "Ann", "text": "label"})
+    assert absent.view_once == ""
+    # An unknown string is not an error: the photo simply cannot be opened.
+    unknown = backend._parse_message(
+        {"sender": "Ann", "text": "label", "view_once": "pending"}
+    )
+    assert unknown.view_once == ""
+    for bad in (5, None, True, ["available"]):
+        with pytest.raises(ProtocolError, match="desync"):
+            backend._parse_message(
+                {"sender": "Ann", "text": "label", "view_once": bad}
+            )
+
+
+VIEW_ONCE_SECRET = b"\x89PNG\r\n\x1a\nVIEWONCE-PICTURE-MARKER"
+
+VIEW_ONCE_BODY = '''
+import base64
+import json
+import sys
+import time
+
+LOG = __LOG_PATH__
+IMAGE = __IMAGE__
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps(req) + "\\n")
+    op = req.get("op")
+    if op == "start":
+        out({})
+    elif op == "messages":
+        out({"messages": [
+            {"sender": "Ann", "text": "plain"},
+            {"sender": "Ann", "text": "[View-once photo: open in Messenger]",
+             "id": "m1", "view_once": "available"},
+            {"sender": "Ann", "text": "[View-once photo: opened]",
+             "id": "m2", "view_once": "opened"},
+        ]})
+    elif op == "open_view_once":
+        target = req.get("message_id")
+        if target == "ok":
+            out({"image": IMAGE, "mime": "image/png", "replays_left": 1})
+        elif target == "badbase64":
+            out({"image": "!!!not-base64!!!", "mime": "image/png", "replays_left": 0})
+        elif target == "wrongmime":
+            out({"image": IMAGE, "mime": "image/gif", "replays_left": 0})
+        elif target == "helperror":
+            out({"error": "Could not download the photo. No notice was sent; try again."})
+        elif target == "empty":
+            out({"image": "", "mime": "image/png", "replays_left": 0})
+        else:
+            time.sleep(60)
+    else:
+        out({})
+'''
+
+
+@pytest.fixture
+def view_once_binary(tmp_path):
+    import base64
+
+    log = tmp_path / "requests.log"
+    body = VIEW_ONCE_BODY.replace("__LOG_PATH__", json.dumps(str(log)))
+    body = body.replace(
+        "__IMAGE__", json.dumps(base64.b64encode(VIEW_ONCE_SECRET).decode())
+    )
+    return make_binary(tmp_path, body), log
+
+
+async def test_open_view_once_returns_the_picture_once(view_once_binary):
+    binary, log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+
+    result = await backend.open_view_once("c1", "ok")
+
+    assert result.image == VIEW_ONCE_SECRET
+    assert result.mime == "image/png"
+    assert result.replays_left == 1
+    await backend.close()
+    assert read_log(log)[-1] == {
+        "op": "open_view_once", "id": "c1", "message_id": "ok",
+    }
+
+
+async def test_messages_parse_view_once_for_the_app(view_once_binary):
+    binary, _log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+    messages = await backend.messages("c1")
+    await backend.close()
+    assert [message.view_once for message in messages] == ["", "available", "opened"]
+
+
+def test_view_once_uses_the_download_timeout() -> None:
+    backend = ProtocolBackend("unused")
+    assert backend._timeout_for_op("open_view_once") == backend._timeout_for_op(
+        "download"
+    )
+
+
+def test_view_once_line_limit_accepts_the_helper_maximum() -> None:
+    from m_tui.protocol import MAX_RESPONSE_BYTES, STREAM_LIMIT
+
+    # The helper caps its response at MAX_RESPONSE_BYTES; the reader must be
+    # able to hold that line plus its newline.
+    assert MAX_RESPONSE_BYTES == 32 * 1024 * 1024
+    assert STREAM_LIMIT > MAX_RESPONSE_BYTES + 1
+
+
+async def test_open_view_once_rejects_bad_base64(view_once_binary):
+    binary, _log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+    with pytest.raises(ProtocolError, match="not valid base64") as caught:
+        await backend.open_view_once("c1", "badbase64")
+    assert "not-base64" not in str(caught.value)
+    assert "VIEWONCE" not in str(caught.value)
+    await backend.close()
+
+
+async def test_open_view_once_rejects_an_unsupported_mime(view_once_binary):
+    binary, _log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+    with pytest.raises(ProtocolError, match="mime") as caught:
+        await backend.open_view_once("c1", "wrongmime")
+    assert "VIEWONCE" not in str(caught.value)
+    await backend.close()
+
+
+async def test_open_view_once_rejects_an_empty_picture(view_once_binary):
+    binary, _log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+    with pytest.raises(ProtocolError, match="missing its image"):
+        await backend.open_view_once("c1", "empty")
+    await backend.close()
+
+
+async def test_open_view_once_reports_helper_errors_without_retry(
+    view_once_binary,
+):
+    binary, log = view_once_binary
+    backend = ProtocolBackend(binary)
+    await backend.start()
+    with pytest.raises(ProtocolError, match="Could not download the photo") as caught:
+        await backend.open_view_once("c1", "helperror")
+    assert caught.value.backend_message == (
+        "Could not download the photo. No notice was sent; try again."
+    )
+    await backend.close()
+    opened = [entry for entry in read_log(log) if entry.get("op") == "open_view_once"]
+    assert len(opened) == 1
+
+
+async def test_open_view_once_timeout_is_never_retried(view_once_binary):
+    binary, log = view_once_binary
+    backend = ProtocolBackend(binary, timeout=0.2, close_timeout=0.2)
+    await backend.start()
+    with pytest.raises(ProtocolError) as caught:
+        await backend.open_view_once("c1", "hang")
+    assert caught.value.timed_out
+    assert "open_view_once" in str(caught.value)
+    # The connection is poisoned on timeout, so no second request can be made
+    # with a stale picture and the failed open is not retried automatically.
+    with pytest.raises(BackendClosedError):
+        await backend.open_view_once("c1", "hang")
+    await backend.close()
+    opened = [entry for entry in read_log(log) if entry.get("op") == "open_view_once"]
+    assert len(opened) == 1
+
+
+def test_view_once_image_hides_the_bytes_from_repr() -> None:
+    from m_tui.models import ViewOnceImage
+
+    result = ViewOnceImage(image=VIEW_ONCE_SECRET, mime="image/png", replays_left=1)
+    assert "VIEWONCE" not in repr(result)
+    assert "VIEWONCE" not in str(result)
+    assert result.image == VIEW_ONCE_SECRET

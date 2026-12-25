@@ -25,6 +25,7 @@ _CAPTION_PREFIXES = (
     "Shared an attachment",
     "Shared a video:",
     "Shared a photo:",
+    "Shared a GIF:",
 )
 
 # Generic voice-message names like "audio.opus" carry no real information.
@@ -71,7 +72,7 @@ def safe_file_suggestion(name: str | None) -> str | None:
     cleaned = name.replace("/", "_").replace("\\", "_").lstrip(".").strip()
     if not cleaned:
         return None
-    return cleaned[:80]
+    return middle_truncate(cleaned, 80)
 
 
 def audio_label(name: str | None) -> str:
@@ -181,10 +182,15 @@ def preview_text(preview: str) -> str:
 
     UI-only transformation; the native message text is unchanged.
     """
+    if "\n" in preview:
+        # Multi-line text is a real caption, never a generated one-liner.
+        return preview
     if preview.startswith(("Shared an image:", "Shared a photo:")):
         return "Photo"
     if preview.startswith("Shared a video:"):
         return "Video"
+    if preview.startswith("Shared a GIF:"):
+        return "GIF"
     if preview.startswith("Shared an attachment"):
         return "File"
     if preview.startswith("Shared a file:"):

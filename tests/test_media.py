@@ -219,6 +219,25 @@ def test_build_mpv_args_absolute_path_only():
     assert os.path.isabs(args[-1])
 
 
+def test_build_mpv_args_native_window():
+    video_args = build_mpv_args(
+        Path("/tmp/video.mp4"), loop=False, kitty_graphics=False, native_window=True
+    )
+    assert "--vo=tct" not in video_args
+    assert "--vo=kitty" not in video_args
+    assert "--force-window=yes" in video_args
+    assert "--ontop" in video_args
+    assert "--keep-open=yes" in video_args
+    assert "--loop-file=inf" not in video_args
+
+    gif_args = build_mpv_args(
+        Path("/tmp/anim.gif"), loop=True, kitty_graphics=False, native_window=True
+    )
+    assert "--vo=tct" not in gif_args
+    assert "--loop-file=inf" in gif_args
+    assert "--keep-open=yes" not in gif_args
+
+
 # -- duration formatting -----------------------------------------------------
 
 

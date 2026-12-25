@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -42,7 +43,7 @@ type encryptedLegacyTextSender interface {
 
 type encryptedTextSender interface {
 	SetGroup(threadID int64, group bool)
-	SendText(ctx context.Context, threadID int64, text string) (string, error)
+	SendText(ctx context.Context, threadID int64, text, summonToken string) (string, error)
 }
 
 type encryptedAttachmentChecker interface {
@@ -50,9 +51,10 @@ type encryptedAttachmentChecker interface {
 }
 
 type app struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	cache  *messageCache
+	ctx      context.Context
+	cancel   context.CancelFunc
+	cache    *messageCache
+	viewOnce *viewOnceStore
 
 	mu            sync.Mutex
 	sessionCancel context.CancelFunc
@@ -77,6 +79,26 @@ type app struct {
 	historyDeviceLoader   historyDeviceLoader
 	historyFetcher        historyFetcherProvider
 	historyRowTimeout     time.Duration
+	catchupRunning        map[int64]bool
+	catchupPageTimeout    time.Duration
+	catchupDeviceSaver    encryptedHistoryDeviceSaver
+	syncLastRun           map[int64]time.Time
+
+	// aiRecovery holds the bounded, throttled newest-history recheck that
+	// recovers a Meta AI reply the live socket never delivered.
+	aiRecoveryMu       sync.Mutex
+	aiRecovery         map[int64]*aiReplyRecoveryState
+	aiRecoveryInterval time.Duration
+	aiRecoveryTimeout  time.Duration
+
+	// summonWG tracks the background Meta AI summons of encrypted prompts, so
+	// shutdown can let them finish before the cache closes.
+	summonWG sync.WaitGroup
+
+	// notices holds the short, fixed texts the TUI has not read yet. They ride
+	// on the next successful response instead of their own message.
+	noticeMu sync.Mutex
+	notices  []string
 
 	restoreStateMu sync.Mutex
 	restoreActive  *historyRestoreCall
@@ -85,7 +107,7 @@ type app struct {
 
 func newApp() *app {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &app{ctx: ctx, cancel: cancel, cache: newMessageCache()}
+	return &app{ctx: ctx, cancel: cancel, cache: newMessageCache(), viewOnce: newViewOnceStore()}
 }
 
 type encryptedOpenResult struct {
@@ -182,6 +204,7 @@ func (a *app) start(ctx context.Context) error {
 		return withErrorCode(errors.New("Messenger bootstrap did not identify the current user; run 'm-tui login'"), networkErrorCodeAuth)
 	}
 
+	a.getViewOnceStore().clear()
 	a.cache.reset(userID)
 	a.cache.openStore(userID)
 	defer func() {
@@ -225,6 +248,9 @@ func (a *app) start(ctx context.Context) error {
 		encrypted.historyDeviceLoader = a.historyDeviceLoader
 		encrypted.userID = userID
 		encrypted.cache = a.cache
+		encrypted.onUndecryptable = func(threadID int64) {
+			a.scheduleEncryptedHistorySync(threadID, 1500*time.Millisecond)
+		}
 		a.cache.restoreEncryptedAttachments(encrypted)
 	}
 	if err := ctx.Err(); err != nil {
@@ -281,7 +307,11 @@ func (a *app) start(ctx context.Context) error {
 	a.historyStateMu.Unlock()
 	a.cookieRefreshActive.Store(true)
 	refresher.start(sessionCtx)
-	go a.backfill(sessionCtx, client)
+	go func() {
+		a.backfill(sessionCtx, client)
+		// Return temporary bootstrap/sync heap pages back to the OS.
+		debug.FreeOSMemory()
+	}()
 	startComplete = true
 	return nil
 }
@@ -300,6 +330,7 @@ func (a *app) handleEvent(client lightspeedAPI) messagix.EventHandler {
 			}
 			client.PostHandlePublishResponse(event)
 			a.notifyHistoryEvent(event)
+			a.pruneViewOnceRefs()
 		case *messagix.ConnectedEvent:
 			a.mu.Lock()
 			a.connectionErr = ""
@@ -334,6 +365,8 @@ func (a *app) handleEncryptedEvent(converted encryptedIncomingMessage, media *me
 	if a == nil || a.cache == nil {
 		return
 	}
+	converted = a.normalizeViewOnceIncoming(converted)
+	defer a.pruneViewOnceRefs()
 	switch converted.kind {
 	case encryptedIncomingText:
 		a.cache.putEncryptedMessageWithReply(
@@ -345,6 +378,40 @@ func (a *app) handleEncryptedEvent(converted encryptedIncomingMessage, media *me
 			converted.replyTo,
 			media,
 		)
+		if !converted.history {
+			if _, ok := detectMetaAIPromptMention(converted.text); ok {
+				a.scheduleEncryptedHistorySync(converted.threadID, 3500*time.Millisecond)
+				a.scheduleEncryptedHistorySync(converted.threadID, 8500*time.Millisecond)
+			}
+		}
+		key := viewOnceKey{threadID: converted.threadID, messageID: converted.messageID}
+		if !converted.history {
+			if converted.viewOnce != nil && converted.viewOnce.media != nil && !converted.fromMe {
+				state := a.cache.viewOnceState(converted.threadID, converted.messageID)
+				expected := viewOnceLabelPhoto
+				if converted.viewOnce.video {
+					expected = viewOnceLabelVideo
+					if converted.viewOnce.replay {
+						expected = viewOnceLabelReplayVideo
+					}
+				} else if converted.viewOnce.replay {
+					expected = viewOnceLabelReplay
+				}
+				if state.exists && state.encrypted && !state.unsent && !state.fromMe &&
+					state.senderID == converted.senderID && state.kind == expected {
+					a.getViewOnceStore().putWithMedia(key, converted.senderID, converted.viewOnce.replay, converted.viewOnce.video, converted.viewOnce.media)
+				}
+			} else if converted.fromMe {
+				a.getViewOnceStore().delete(key)
+			} else if converted.viewOnce == nil {
+				switch viewOnceLabelKindForText(converted.text) {
+				case viewOnceLabelPhoto, viewOnceLabelReplay, viewOnceLabelVideo, viewOnceLabelReplayVideo:
+					// A live label-only redelivery must not inherit an older
+					// Raven ref for the same message ID.
+					a.getViewOnceStore().delete(key)
+				}
+			}
+		}
 	case encryptedIncomingReaction:
 		a.cache.applyEncryptedReaction(
 			converted.threadID,
@@ -362,26 +429,126 @@ func (a *app) handleEncryptedEvent(converted encryptedIncomingMessage, media *me
 		) {
 			return
 		}
+		a.getViewOnceStore().delete(viewOnceKey{threadID: converted.threadID, messageID: converted.actionTargetID})
 		a.mu.Lock()
 		encrypted := a.encrypted
 		a.mu.Unlock()
 		if forgetter, ok := encrypted.(interface{ ForgetAttachment(int64, string) }); ok {
 			forgetter.ForgetAttachment(converted.threadID, converted.actionTargetID)
 		}
+	case encryptedIncomingEdit:
+		if a.cache.applyEncryptedEdit(
+			converted.threadID,
+			converted.senderID,
+			converted.actionTargetID,
+			converted.text,
+			converted.actionTimestampMS,
+		) {
+			writeEncryptedDebugLog("edit", "edit applied")
+		}
+	case encryptedIncomingRavenNotif:
+		a.handleViewOnceNotification(converted)
 	}
 }
 
 func (a *app) conversations() ([]conversation, error) {
+	items, _, _, err := a.conversationsIfChanged(0)
+	return items, err
+}
+
+func (a *app) conversationsIfChanged(ifVersion uint64) ([]conversation, uint64, bool, error) {
 	a.mu.Lock()
 	started := a.started
 	a.mu.Unlock()
 	if !started {
-		return nil, errors.New("native helper is not started; send a start request first")
+		return nil, 0, false, errors.New("native helper is not started; send a start request first")
 	}
-	return a.cache.conversations(), nil
+	version := a.cache.version()
+	if ifVersion != 0 && version == ifVersion {
+		return nil, version, true, nil
+	}
+	items := a.cache.conversations()
+	return items, a.cache.version(), false, nil
+}
+
+func (a *app) scheduleEncryptedHistorySync(threadID int64, delay time.Duration) {
+	if a == nil || a.cache == nil || threadID <= 0 {
+		return
+	}
+	ctx := a.ctx
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	go func() {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		thread, ok := a.cache.thread(threadID)
+		if !ok || !thread.encrypted {
+			return
+		}
+		a.mu.Lock()
+		started := a.started
+		opened := a.historyOpened[threadID]
+		if a.syncLastRun == nil {
+			a.syncLastRun = make(map[int64]time.Time)
+		}
+		if !started || !opened || time.Since(a.syncLastRun[threadID]) < 3*time.Second {
+			a.mu.Unlock()
+			return
+		}
+		a.syncLastRun[threadID] = time.Now()
+		a.mu.Unlock()
+
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = a.readHistory(syncCtx, thread)
+	}()
 }
 
 func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
+	items, _, _, err := a.messagesIfChangedWithRefresh(ctx, threadID, 0, false)
+	return items, err
+}
+
+func (a *app) messagesIfChanged(ctx context.Context, threadID int64, ifVersion uint64) ([]message, uint64, bool, error) {
+	return a.messagesIfChangedWithRefresh(ctx, threadID, ifVersion, false)
+}
+
+func (a *app) messagesIfChangedWithRefresh(ctx context.Context, threadID int64, ifVersion uint64, refresh bool) ([]message, uint64, bool, error) {
+	if !refresh && ifVersion != 0 {
+		thread, ok := a.cache.thread(threadID)
+		if ok {
+			a.mu.Lock()
+			started := a.started
+			opened := !thread.encrypted || a.historyOpened[threadID]
+			a.mu.Unlock()
+			if started && opened && a.cache.version() == ifVersion {
+				if thread.encrypted {
+					a.maybeRecoverAIReply(thread)
+				}
+				return nil, ifVersion, true, nil
+			}
+		}
+	}
+	items, err := a.messagesUndecoratedWithRefresh(ctx, threadID, refresh)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return a.decorateViewOnceMessages(threadID, items), a.cache.version(), false, nil
+}
+
+func (a *app) messagesUndecorated(ctx context.Context, threadID int64) ([]message, error) {
+	return a.messagesUndecoratedWithRefresh(ctx, threadID, false)
+}
+
+func (a *app) messagesUndecoratedWithRefresh(ctx context.Context, threadID int64, refresh bool) ([]message, error) {
 	thread, ok := a.cache.thread(threadID)
 	if !ok {
 		return nil, errors.New("unknown conversation id; use an id from the conversations response")
@@ -409,10 +576,22 @@ func (a *app) messages(ctx context.Context, threadID int64) ([]message, error) {
 				}
 				return nil, errors.New(encryptedErr)
 			}
-			if a.claimHistoryOpen(threadID) {
+			if a.claimHistoryOpen(threadID) || refresh {
 				if err := a.readHistory(ctx, thread); err != nil && !a.cache.hasMessages(threadID) {
 					return nil, errors.New(a.safeNetworkError(err, "could not load encrypted history; check the connection and retry"))
 				}
+				// The newest page was just read. Track an unanswered Meta AI
+				// mention instead of reading it again, so a later poll can
+				// recheck the archive once the answer exists.
+				a.noteCachedAIMention(thread)
+			} else {
+				// This thread was opened earlier in the session. Retry a
+				// background catch-up that failed or timed out without
+				// re-running the newest-page read.
+				a.maybeStartCatchup(thread)
+				// Recover a Meta AI reply the live socket never delivered: the
+				// answer is in the archive, so recheck its newest page.
+				a.maybeRecoverAIReply(thread)
 			}
 		}
 		checker, ok := encrypted.(encryptedAttachmentChecker)
@@ -470,6 +649,9 @@ func regularSendTask(thread threadSnapshot, text string, otid int64) *socket.Sen
 	if thread.folder == "pending" {
 		task.Source = table.MESSENGER_INBOX_PENDING_REQUESTS
 	}
+	if mention, ok := detectMetaAIPromptMention(text); ok {
+		task.MentionData = metaAIPromptMentionData(mention)
+	}
 	return task
 }
 
@@ -502,8 +684,12 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 			if !known || thread.id <= 0 {
 				return errors.New("encrypted conversation type is unsupported; the message was not sent")
 			}
+			summonToken, err := a.metaAISummonTokenFor(text)
+			if err != nil {
+				return err
+			}
 			sender.SetGroup(thread.id, group)
-			messageID, err := sender.SendText(ctx, thread.id, text)
+			messageID, err := sender.SendText(ctx, thread.id, text, summonToken)
 			if err != nil {
 				return errors.New(a.safeNetworkError(err, "encrypted send failed and delivery is unconfirmed; check the conversation before retrying"))
 			}
@@ -511,6 +697,7 @@ func (a *app) send(ctx context.Context, threadID int64, text string) error {
 				return errors.New("encrypted send returned no confirmed message ID; delivery is unconfirmed, so check the conversation before retrying")
 			}
 			a.cache.addOutgoing(thread.id, messageID, "", text, a.cache.currentTimestamp(), false)
+			a.summonMetaAI(thread, messageID, text, summonToken)
 			return nil
 		}
 		legacy, ok := encrypted.(encryptedLegacyTextSender)
@@ -589,6 +776,7 @@ func confirmedMessageID(tbl *table.LSTable, otid int64) (string, error) {
 
 func (a *app) Close() {
 	a.closeOnce.Do(func() {
+		a.getViewOnceStore().clear()
 		refresher := a.cookieRefresh.Load()
 		refreshActive := a.cookieRefreshActive.Swap(false)
 		a.cookieRefresh.Store(nil)
@@ -612,6 +800,9 @@ func (a *app) Close() {
 			sessionCancel()
 		}
 		a.cancel()
+		// The cancel aborts a summon still in flight; waiting lets it return
+		// before the cache store closes under it.
+		a.waitForSummons(closeTimeout)
 
 		done := make(chan struct{})
 		go func() {

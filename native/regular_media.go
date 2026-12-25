@@ -45,9 +45,95 @@ type regularAttachment struct {
 	Kind      string
 	MimeType  string
 	Size      int64
+	Width     int64
+	Height    int64
 
 	id   string
 	urls []string
+}
+
+// regularXMALinkInfo holds the title and URL extracted from XMA attachment
+// rows for enriching a regular chat message's text.
+type regularXMALinkInfo struct {
+	title string
+	url   string
+}
+
+// regularXMALinks extracts link info from LSInsertXmaAttachment and
+// LSInsertAttachmentCta rows, keyed by message reference. Every CTA row of an
+// attachment is kept, so an unusable first CTA (for example a messenger://
+// URL) cannot hide a later http/https one. The first usable URL wins
+// (nativeURL then actionURL), with Facebook redirects unwrapped and fbclid
+// stripped. When no CTA matches the XMA attachment, CTAs of the same message
+// reference are tried before the XMA row's own actionURL.
+func regularXMALinks(tbl *table.LSTable) map[messageRef]regularXMALinkInfo {
+	if tbl == nil {
+		return nil
+	}
+
+	ctasByAttachment := make(map[string][]*table.LSInsertAttachmentCta)
+	ctasByMessage := make(map[messageRef][]*table.LSInsertAttachmentCta)
+	for _, cta := range tbl.LSInsertAttachmentCta {
+		if cta == nil {
+			continue
+		}
+		if cta.AttachmentFbid != "" {
+			ctasByAttachment[cta.AttachmentFbid] = append(ctasByAttachment[cta.AttachmentFbid], cta)
+		}
+		if cta.ThreadKey > 0 && cta.MessageId != "" {
+			key := messageRef{threadID: cta.ThreadKey, id: cta.MessageId}
+			ctasByMessage[key] = append(ctasByMessage[key], cta)
+		}
+	}
+
+	result := make(map[messageRef]regularXMALinkInfo)
+	for _, xma := range tbl.LSInsertXmaAttachment {
+		if xma == nil || xma.MessageId == "" || xma.ThreadKey <= 0 {
+			continue
+		}
+		key := messageRef{threadID: xma.ThreadKey, id: xma.MessageId}
+
+		title := sanitizeXMATitle(xma.TitleText)
+		link := regularXMACtaLink(ctasByAttachment[xma.AttachmentFbid])
+		if link == "" {
+			link = regularXMACtaLink(ctasByMessage[key])
+		}
+		if link == "" {
+			link = normalizeXMALink(xma.ActionUrl)
+		}
+
+		if title == "" && link == "" {
+			continue
+		}
+
+		// Merge with any existing info for this message (prefer non-empty).
+		if existing, ok := result[key]; ok {
+			if title == "" {
+				title = existing.title
+			}
+			if link == "" {
+				link = existing.url
+			}
+		}
+		result[key] = regularXMALinkInfo{title: title, url: link}
+	}
+	return result
+}
+
+// regularXMACtaLink returns the first usable http/https CTA URL, preferring
+// nativeURL over actionURL on each CTA in row order.
+func regularXMACtaLink(ctas []*table.LSInsertAttachmentCta) string {
+	for _, cta := range ctas {
+		if cta == nil {
+			continue
+		}
+		for _, candidate := range []string{cta.NativeUrl, cta.ActionUrl} {
+			if link := normalizeXMALink(candidate); link != "" {
+				return link
+			}
+		}
+	}
+	return ""
 }
 
 type regularAttachmentKey struct {
@@ -55,6 +141,115 @@ type regularAttachmentKey struct {
 	messageID    string
 	attachmentID string
 	url          string
+}
+
+type regularLargePreview struct {
+	url           string
+	width, height int64
+}
+
+func regularLargePreviews(tbl *table.LSTable) map[regularAttachmentKey]regularLargePreview {
+	if tbl == nil {
+		return nil
+	}
+	previews := make(map[regularAttachmentKey]regularLargePreview)
+	for _, row := range tbl.LSUpdateExtraAttachmentColumns {
+		if row == nil || row.ThreadKey <= 0 || row.MessageID == "" || row.AttachmentFBID == "" {
+			continue
+		}
+		width, height := validatedAttachmentDimensions(row.PreviewWidthLarge, row.PreviewHeightLarge)
+		key := regularAttachmentKey{threadID: row.ThreadKey, messageID: row.MessageID, attachmentID: row.AttachmentFBID}
+		previews[key] = regularLargePreview{url: row.PreviewURLLarge, width: width, height: height}
+	}
+	return previews
+}
+
+func regularSameAspectRatio(aWidth, aHeight, bWidth, bHeight int64) bool {
+	aWidth, aHeight = validatedAttachmentDimensions(aWidth, aHeight)
+	bWidth, bHeight = validatedAttachmentDimensions(bWidth, bHeight)
+	return aWidth != 0 && bWidth != 0 && aWidth*bHeight == bWidth*aHeight
+}
+
+func regularDimensionPair(width, height int64) (int64, int64, bool) {
+	width, height = validatedAttachmentDimensions(width, height)
+	return width, height, width != 0
+}
+
+func regularPreferredPreviewDimensions(width, height int64, large regularLargePreview) (int64, int64) {
+	width, height, ok := regularDimensionPair(width, height)
+	largeWidth, largeHeight, largeOK := regularDimensionPair(large.width, large.height)
+	if !ok {
+		if largeOK {
+			return largeWidth, largeHeight
+		}
+		return 0, 0
+	}
+	if !largeOK {
+		return width, height
+	}
+	if regularSameAspectRatio(width, height, largeWidth, largeHeight) ||
+		width == height && largeWidth != largeHeight {
+		return largeWidth, largeHeight
+	}
+	return width, height
+}
+
+// regularDimensionsForDownload chooses metadata for the first trusted URL.
+// Preview dimensions are only a proxy for a playable/original URL when no
+// conflicting aspect ratio is present; a square preview never wins over a
+// non-square alternative. The table version used here has no original size
+// fields, so an ambiguous proxy is deliberately left unknown.
+func regularDimensionsForDownload(
+	rawURLs []string,
+	previewURLs []string,
+	previewWidth, previewHeight int64,
+	largePreview regularLargePreview,
+) (int64, int64) {
+	urls := regularTrustedURLs(rawURLs)
+	if len(urls) == 0 {
+		return 0, 0
+	}
+	first := urls[0]
+	previewW, previewH, previewOK := regularDimensionPair(previewWidth, previewHeight)
+	largeW, largeH, largeOK := regularDimensionPair(largePreview.width, largePreview.height)
+	matches := func(candidates []string) bool {
+		for _, candidate := range candidates {
+			if candidate != "" && candidate == first {
+				return true
+			}
+		}
+		return false
+	}
+	if largePreview.url != "" && matches([]string{largePreview.url}) {
+		if largeOK {
+			return largeW, largeH
+		}
+		return 0, 0
+	}
+	if matches(previewURLs) {
+		return regularPreferredPreviewDimensions(previewWidth, previewHeight, largePreview)
+	}
+	// The first URL is playable/original (or an image URL without its own
+	// dimensions). Use a preview only as an aspect-ratio proxy.
+	switch {
+	case previewOK && largeOK:
+		if regularSameAspectRatio(previewW, previewH, largeW, largeH) {
+			return largeW, largeH
+		}
+		if previewW == previewH && largeW != largeH {
+			return largeW, largeH
+		}
+		if largeW == largeH && previewW != previewH {
+			return previewW, previewH
+		}
+		return 0, 0
+	case largeOK:
+		return largeW, largeH
+	case previewOK:
+		return previewW, previewH
+	default:
+		return 0, 0
+	}
 }
 
 func sendRegularMedia(ctx context.Context, client *messagix.Client, threadID int64, path string, image bool) (string, error) {
@@ -343,6 +538,15 @@ func regularAttachmentKindName(attachmentType table.AttachmentType, mimeType str
 	}
 }
 
+func regularAttachmentTypeHasDimensions(attachmentType table.AttachmentType) bool {
+	switch attachmentType {
+	case table.AttachmentTypeImage, table.AttachmentTypeAnimatedImage, table.AttachmentTypeVideo:
+		return true
+	default:
+		return false
+	}
+}
+
 func regularAttachmentKindFor(attachment regularAttachment) string {
 	if attachment.Kind != "" {
 		return normalizeAttachmentKind(attachment.Kind)
@@ -359,6 +563,7 @@ func regularAttachments(tbl *table.LSTable) []regularAttachment {
 	}
 	attachments := make([]regularAttachment, 0, len(tbl.LSInsertBlobAttachment)+len(tbl.LSInsertAttachment))
 	seen := make(map[regularAttachmentKey]struct{})
+	largePreviews := regularLargePreviews(tbl)
 	regularAdd := func(attachment regularAttachment, ok bool) {
 		if !ok {
 			return
@@ -391,13 +596,23 @@ func regularAttachments(tbl *table.LSTable) []regularAttachment {
 		if mimeType == "" {
 			mimeType = row.PreviewUrlMimeType
 		}
+		key := regularAttachmentKey{threadID: row.ThreadKey, messageID: row.MessageId, attachmentID: row.AttachmentFbid}
+		large := largePreviews[key]
+		if large.url == "" {
+			large.url = row.PreviewUrlLarge
+		}
+		previewURLs := []string{row.PreviewUrl, row.PreviewUrlFallback}
 		rawURLs := []string{row.PlayableUrl, row.PlayableUrlFallback}
 		if image {
-			rawURLs = append(rawURLs, row.PreviewUrl, row.PreviewUrlFallback)
+			rawURLs = append(rawURLs, previewURLs...)
 		}
-		regularAdd(regularBuildAttachmentWithSize(
+		var width, height int64
+		if regularAttachmentTypeHasDimensions(row.AttachmentType) {
+			width, height = regularDimensionsForDownload(rawURLs, previewURLs, row.PreviewWidth, row.PreviewHeight, large)
+		}
+		regularAdd(regularBuildAttachmentWithDimensions(
 			row.ThreadKey, row.MessageId, row.AttachmentFbid, row.Filename, mimeType,
-			row.AttachmentType, false, rawURLs, row.Filesize,
+			row.AttachmentType, false, rawURLs, row.Filesize, width, height,
 		))
 	}
 	for _, row := range tbl.LSInsertAttachment {
@@ -418,13 +633,21 @@ func regularAttachments(tbl *table.LSTable) []regularAttachment {
 		if mimeType == "" {
 			mimeType = row.PreviewUrlMimeType
 		}
+		key := regularAttachmentKey{threadID: row.ThreadKey, messageID: row.MessageId, attachmentID: row.AttachmentFbid}
+		large := largePreviews[key]
+		previewURLs := []string{row.PreviewUrl, row.PreviewUrlFallback}
 		rawURLs := []string{row.PlayableUrl, row.PlayableUrlFallback}
 		if image {
-			rawURLs = append(rawURLs, row.ImageUrl, row.ImageUrlFallback, row.PreviewUrl, row.PreviewUrlFallback)
+			rawURLs = append(rawURLs, row.ImageUrl, row.ImageUrlFallback)
+			rawURLs = append(rawURLs, previewURLs...)
 		}
-		regularAdd(regularBuildAttachmentWithSize(
+		var width, height int64
+		if regularAttachmentTypeHasDimensions(row.AttachmentType) {
+			width, height = regularDimensionsForDownload(rawURLs, previewURLs, row.PreviewWidth, row.PreviewHeight, large)
+		}
+		regularAdd(regularBuildAttachmentWithDimensions(
 			row.ThreadKey, row.MessageId, row.AttachmentFbid, row.Filename, mimeType,
-			row.AttachmentType, row.DecryptionKey != "", rawURLs, row.Filesize,
+			row.AttachmentType, row.DecryptionKey != "", rawURLs, row.Filesize, width, height,
 		))
 	}
 	return attachments
@@ -455,6 +678,22 @@ func regularBuildAttachmentWithSize(
 	rawURLs []string,
 	size int64,
 ) (regularAttachment, bool) {
+	return regularBuildAttachmentWithDimensions(threadID, messageID, attachmentID, filename, mimeType,
+		attachmentType, encrypted, rawURLs, size, 0, 0)
+}
+
+func regularBuildAttachmentWithDimensions(
+	threadID int64,
+	messageID string,
+	attachmentID string,
+	filename string,
+	mimeType string,
+	attachmentType table.AttachmentType,
+	encrypted bool,
+	rawURLs []string,
+	size int64,
+	width, height int64,
+) (regularAttachment, bool) {
 	image, ok := regularAttachmentKind(attachmentType)
 	if !ok || encrypted || threadID <= 0 || messageID == "" {
 		return regularAttachment{}, false
@@ -470,6 +709,7 @@ func regularBuildAttachmentWithSize(
 	if size < 0 {
 		size = 0
 	}
+	width, height = validatedAttachmentDimensions(width, height)
 	return regularAttachment{
 		ThreadID:  threadID,
 		MessageID: messageID,
@@ -478,6 +718,8 @@ func regularBuildAttachmentWithSize(
 		Kind:      regularAttachmentKindName(attachmentType, mimeType),
 		MimeType:  mimeType,
 		Size:      size,
+		Width:     width,
+		Height:    height,
 		id:        attachmentID,
 		urls:      urls,
 	}, true

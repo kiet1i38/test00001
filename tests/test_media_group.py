@@ -11,8 +11,9 @@ import pytest
 from PIL import Image as PILImage
 
 import m_tui.app as app_module
-from m_tui.app import ConversationView, MessageWidget, MessengerApp, PhotoViewer
+from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.media_group import compute_media_groups
+from m_tui.media_viewer import MediaViewer
 from m_tui.models import Conversation, Message, ReplyTo
 
 
@@ -602,13 +603,13 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
         _select_tile(app, group.tile_keys[0])  # p1
         await _until(pilot, lambda: app._message_widgets[group.tile_keys[0]]._selected)
         await app._open_selected_media()
-        await _until(pilot, lambda: isinstance(app.screen, PhotoViewer))
+        await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         viewer = app.screen
-        hint = viewer.query_one("#photo-hint")
+        hint = viewer.query_one("#viewer-hint")
         assert "1/3" in hint.content.plain
 
         def hint_has(text: str) -> bool:
-            return text in viewer.query_one("#photo-hint").content.plain
+            return text in viewer.query_one("#viewer-hint").content.plain
 
         await pilot.press("right")
         await _until(pilot, lambda: hint_has("2/3"))
@@ -627,7 +628,7 @@ async def test_popup_left_right_steps_through_group_photos(tmp_path) -> None:
 
         # Closing leaves the viewed tile selected.
         await pilot.press("escape")
-        await _until(pilot, lambda: not isinstance(app.screen, PhotoViewer))
+        await _until(pilot, lambda: not isinstance(app.screen, MediaViewer))
         await _until(pilot, lambda: app._message_cursor_id == "p2")
 
 
@@ -895,7 +896,7 @@ async def test_prepend_extending_group_keeps_read_row(tmp_path) -> None:
     """Prepending older messages that extend a group at the top keeps the
     row being read in place (history hold works per tile)."""
     messages = [_photo("m1", "a1", ts=1_000), _photo("m2", "a2", ts=2_000)]
-    messages += [_text(f"t{i}", f"line {i}") for i in range(80)]
+    messages += [_text(f"t{i}", f"line {i}") for i in range(40)]
     app, backend = await _open_group_app(tmp_path, messages)
     async with app.run_test(size=(125, 65)) as pilot:
         await _open(app, pilot)

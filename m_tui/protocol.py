@@ -14,7 +14,9 @@ Requests::
     {"op": "reply", "id": "<thread id>", "message_id": "<id>", "text": "<message>"}
     {"op": "react", "id": "<thread id>", "message_id": "<id>", "text": "<emoji or empty>"}
     {"op": "unsend", "id": "<thread id>", "message_id": "<id>"}
-    {"op": "attach", "id": "<thread id>", "path": "<abs path>", "image": <bool>}
+    {"op": "open_view_once", "id": "<thread id>", "message_id": "<id>"}
+    {"op": "attach", "id": "<thread id>", "path": "<abs path>", "image": <bool>,
+     "view_once": "once"|"replay"?}   (view_once omitted for ordinary sends)
     {"op": "download", "id": "<thread id>", "attachment_id": "<id>", "path": "<abs path>"}
     {"op": "history", "id": "<thread id>"}
     {"op": "restore", "pin": "<6-digit PIN>"}   (pin optional; omit to resume pending)
@@ -24,8 +26,27 @@ Responses::
     {"error": "optional message", "code": "auth"?}       (any op)
     {"conversations": [{"id", "title", "preview", "encrypted"?}, ...]}
     {"messages": [{"sender", "text", "attachment_id"?, "id"?, "from_me"?,
-                   "reply_to"?, "reactions"?, "unsent"?,
-                   "attachment_kind"?, "attachment_size"?}, ...]}
+                   "reply_to"? ({"sender", "text", "id"?}), "reactions"?,
+                   "unsent"?, "attachment_kind"?, "attachment_size"?,
+                   "attachment_width"?, "attachment_height"?,
+                   "view_once"? ("available" | "opened")}, ...]}
+    {"image": "<base64>", "mime": "image/png|image/jpeg|image/webp",
+     "replays_left": N}                                (open_view_once)
+
+``attachment_width`` and ``attachment_height`` are pixel dimensions. They are
+omitted when unknown; when present, both are integers in the range 1..20000.
+The native transports do not specify whether EXIF orientation has been applied,
+so consumers must not assume that the pair is rotated for display.
+
+``view_once`` is present only for a received view-once photo whose picture the
+helper can still hand over: ``available`` while it can be opened, ``opened``
+once it was. Any other value is treated as absent.
+
+An ``open_view_once`` response is at most ``MAX_RESPONSE_BYTES``: the helper
+sends the "opened" notice to the sender before it returns the picture, so a
+failure here may already have counted as an opening and is never retried
+automatically. The base64 text is decoded strictly and dropped immediately; the
+bytes never appear in an error message, ``repr`` or log line.
     {"history": {"status": "loaded|end|pin_required|restore_pending|unavailable",
                  "added": N, "reason": "..."?}}
     {"restore": {"status": "done|already_done|wrong_pin|locked|invalid_pin|unavailable",
@@ -47,6 +68,8 @@ Safety rules implemented here:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
@@ -67,6 +90,7 @@ from .models import (
     Reaction,
     ReplyTo,
     RestoreResult,
+    ViewOnceImage,
 )
 from .setup import cookie_path
 
@@ -81,11 +105,22 @@ _MAX_ERROR_LEN = 200
 # the connection if a line exceeds that.
 STREAM_LIMIT = 40 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+# How many unread notices the backend keeps. The helper sends few, and old ones
+# would only describe moments long past.
+MAX_NOTICES = 4
+# The helper caps an open_view_once response at MAX_RESPONSE_BYTES, so the
+# stream reader must accept a line that long (plus its newline) instead of
+# poisoning the connection with a picture that was already opened.
+assert STREAM_LIMIT > MAX_RESPONSE_BYTES
+VIEW_ONCE_MIMES = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm"}
+)
+VIEW_ONCE_STATES = frozenset({"available", "opened"})
 _START_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
 _START_CLOSE_TIMEOUT = 0.5
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _StartFailure:
     message: str
     auth: bool
@@ -134,6 +169,17 @@ def _short(text: str) -> str:
     return text if len(text) <= _MAX_ERROR_LEN else text[: _MAX_ERROR_LEN] + "…"
 
 
+def _attachment_dimensions(item: dict[str, Any]) -> tuple[int, int]:
+    """Return a validated pair, treating every malformed value as unknown."""
+    width = item.get("attachment_width", 0)
+    height = item.get("attachment_height", 0)
+    if type(width) is not int or type(height) is not int:
+        return 0, 0
+    if not (1 <= width <= 20000 and 1 <= height <= 20000):
+        return 0, 0
+    return width, height
+
+
 class ProtocolBackend:
     """Backend talking to the native binary over newline-delimited JSON RPC."""
 
@@ -163,6 +209,10 @@ class ProtocolBackend:
         self._start_failure: _StartFailure | None = None
         self._network_failure_count = 0
         self._last_network_failure_at: float | None = None
+        self._conversations_version: int = 0
+        self._conversations_cache: list[Conversation] | None = None
+        self._messages_cache: dict[str, tuple[int, list[Message]]] = {}
+        self._notices: list[str] = []
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -460,19 +510,68 @@ class ProtocolBackend:
 
     # -- public operations -------------------------------------------------
 
+    def take_notices(self) -> list[str]:
+        """Return and forget the notices the helper sent since the last call.
+
+        The helper rides them on a successful response, so a notice about a
+        message that was just sent arrives with the next request, usually the
+        next refresh.
+        """
+        notices, self._notices = self._notices, []
+        return notices
+
+    def _collect_notices(self, raw: Any) -> None:
+        if type(raw) is not list or not all(isinstance(item, str) for item in raw):
+            return self._desync("'notices' must be a list of strings")
+        self._notices = (self._notices + list(raw))[-MAX_NOTICES:]
+
     async def conversations(self) -> list[Conversation]:
-        response = await self._request({"op": "conversations"})
+        payload: dict[str, Any] = {"op": "conversations"}
+        if self._conversations_version and self._conversations_cache is not None:
+            payload["if_version"] = self._conversations_version
+        response = await self._request(payload)
+        raw_version = response.get("version")
+        version = raw_version if type(raw_version) is int and raw_version > 0 else 0
+        if response.get("unchanged") is True and self._conversations_cache is not None:
+            if version:
+                self._conversations_version = version
+            return list(self._conversations_cache)
         items = response.get("conversations")
         if not isinstance(items, list):
             return self._desync("'conversations' response missing its list")
-        return [self._parse_conversation(item) for item in items]
+        parsed = [self._parse_conversation(item) for item in items]
+        if version:
+            self._conversations_version = version
+            self._conversations_cache = parsed
+        return list(parsed)
 
-    async def messages(self, thread_id: str) -> list[Message]:
-        response = await self._request({"op": "messages", "id": thread_id})
+    supports_refresh = True
+
+    async def messages(self, thread_id: str, *, refresh: bool = False) -> list[Message]:
+        payload: dict[str, Any] = {"op": "messages", "id": thread_id}
+        cached = self._messages_cache.get(thread_id)
+        if refresh:
+            payload["refresh"] = True
+        elif cached is not None:
+            payload["if_version"] = cached[0]
+        response = await self._request(payload)
+        raw_version = response.get("version")
+        version = raw_version if type(raw_version) is int and raw_version > 0 else 0
+        if response.get("unchanged") is True and cached is not None:
+            if version and version != cached[0]:
+                self._messages_cache[thread_id] = (version, cached[1])
+            return list(cached[1])
         items = response.get("messages")
         if not isinstance(items, list):
             return self._desync("'messages' response missing its list")
-        return [self._parse_message(item) for item in items]
+        parsed = [self._parse_message(item) for item in items]
+        if version:
+            self._messages_cache.pop(thread_id, None)
+            self._messages_cache[thread_id] = (version, parsed)
+            if len(self._messages_cache) > 12:
+                oldest = next(iter(self._messages_cache))
+                self._messages_cache.pop(oldest, None)
+        return list(parsed)
 
     async def send(self, thread_id: str, text: str) -> None:
         try:
@@ -518,17 +617,76 @@ class ProtocolBackend:
                 ) from exc
             raise
 
-    async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
-        abs_path = os.path.abspath(os.path.expanduser(path))
-        try:
-            await self._request(
-                {"op": "attach", "id": thread_id, "path": abs_path, "image": image}
+    async def open_view_once(self, thread_id: str, message_id: str) -> ViewOnceImage:
+        """Open one received view-once photo, which tells its sender.
+
+        The helper sends the "opened" notice before it returns the picture, so
+        this is never retried automatically: a timeout may already have counted
+        as an opening.  The base64 text is decoded strictly here and dropped;
+        only the resulting bytes leave this method, and they are excluded from
+        the result's ``repr``.
+        """
+        response = await self._request(
+            {"op": "open_view_once", "id": thread_id, "message_id": message_id}
+        )
+        raw_image = response.pop("image", None)
+        mime = response.get("mime")
+        replays_left = response.get("replays_left")
+        if not isinstance(raw_image, str) or not raw_image:
+            return self._desync("'open_view_once' response missing its image")
+        if not isinstance(mime, str) or mime not in VIEW_ONCE_MIMES:
+            return self._desync(
+                "'open_view_once' response 'mime' must be image/png, "
+                "image/jpeg, image/webp, video/mp4 or video/webm"
             )
+        if type(replays_left) is not int or replays_left < 0:
+            return self._desync(
+                "'open_view_once' response 'replays_left' must be a "
+                "non-negative int"
+            )
+        try:
+            data = base64.b64decode(raw_image, validate=True)
+        except (binascii.Error, ValueError):
+            data = b""
+        raw_image = ""
+        if not data:
+            return self._desync(
+                "'open_view_once' response image was not valid base64"
+            )
+        return ViewOnceImage(image=data, mime=mime, replays_left=replays_left)
+
+    async def send_attachment(
+        self, thread_id: str, path: str, *, image: bool, view_once: str = ""
+    ) -> None:
+        abs_path = os.path.abspath(os.path.expanduser(path))
+        payload: dict[str, Any] = {
+            "op": "attach",
+            "id": thread_id,
+            "path": abs_path,
+            "image": image,
+        }
+        if view_once:
+            payload["view_once"] = view_once
+        try:
+            await self._request(payload)
         except ProtocolError as exc:
             raise ProtocolError(
                 f"{exc} The attachment may already have been delivered — "
-                "check the conversation before retrying."
+                "check the conversation before retrying.",
+                unconfirmed=exc.unconfirmed,
+                code=exc.code,
+                backend_message=exc.backend_message,
+                response_error=exc.response_error,
+                timed_out=exc.timed_out,
             ) from exc
+        except BackendClosedError as exc:
+            if self._broken and self._proc is not None:
+                raise ProtocolError(
+                    f"{exc} The attachment may already have been delivered — "
+                    "check the conversation before retrying.",
+                    unconfirmed=True,
+                ) from exc
+            raise
 
     async def download(self, thread_id: str, attachment_id: str, path: str) -> None:
         abs_path = os.path.abspath(os.path.expanduser(path))
@@ -631,7 +789,7 @@ class ProtocolBackend:
                 raise ProtocolError(
                     f"timed out after {timeout:g}s waiting for the "
                     f"'{payload['op']}' response",
-                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend", "attach"},
                     timed_out=True,
                 ) from exc
             except asyncio.CancelledError:
@@ -646,7 +804,7 @@ class ProtocolBackend:
                 raise ProtocolError(
                     f"oversize response to '{payload['op']}': line exceeded "
                     f"the {STREAM_LIMIT}-byte stream buffer",
-                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend", "attach"},
                 ) from exc
             if raw == b"":
                 self._broken = True
@@ -658,7 +816,7 @@ class ProtocolBackend:
                 raise ProtocolError(
                     f"oversize response to '{payload['op']}': {len(raw)} bytes "
                     f"exceeds the {MAX_RESPONSE_BYTES}-byte limit",
-                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend", "attach"},
                 )
             try:
                 response = json.loads(raw)
@@ -666,13 +824,13 @@ class ProtocolBackend:
                 self._broken = True
                 raise ProtocolError(
                     "protocol desync: response was not valid JSON",
-                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend", "attach"},
                 ) from exc
             if not isinstance(response, dict):
                 self._broken = True
                 raise ProtocolError(
                     "protocol desync: response was not a JSON object",
-                    unconfirmed=payload.get("op") in {"reply", "react", "unsend"},
+                    unconfirmed=payload.get("op") in {"reply", "react", "unsend", "attach"},
                 )
             error = response.get("error")
             if error:
@@ -689,6 +847,9 @@ class ProtocolBackend:
                     backend_message=message,
                     response_error=True,
                 )
+            notices = response.pop("notices", None)
+            if notices is not None:
+                self._collect_notices(notices)
             return response
 
     def _desync(self, detail: str) -> Any:
@@ -741,11 +902,19 @@ class ProtocolBackend:
             return self._desync(
                 "message 'attachment_size' field must be a non-negative int"
             )
+        attachment_width, attachment_height = _attachment_dimensions(item)
         timestamp_ms = item.get("timestamp_ms", 0)
         if type(timestamp_ms) is not int or timestamp_ms < 0:
             return self._desync(
                 "message 'timestamp_ms' field must be a non-negative int"
             )
+        view_once = item.get("view_once", "")
+        if not isinstance(view_once, str):
+            return self._desync("message 'view_once' field must be a string")
+        if view_once not in VIEW_ONCE_STATES:
+            # An unknown state is not an error: the photo simply cannot be
+            # opened from here, and the label still says what it is.
+            view_once = ""
 
         reply_to: ReplyTo | None = None
         if "reply_to" in item:
@@ -758,9 +927,12 @@ class ProtocolBackend:
                 return self._desync(f"message reply_to entry missing key {exc}")
             if not isinstance(reply_sender, str) or not isinstance(reply_text, str):
                 return self._desync("message reply_to fields must be strings")
+            reply_id = raw_reply.get("id", "")
+            if not isinstance(reply_id, str):
+                return self._desync("message reply_to fields must be strings")
             if len(reply_text) > 120:
                 return self._desync("message reply_to preview exceeds 120 characters")
-            reply_to = ReplyTo(sender=reply_sender, text=reply_text)
+            reply_to = ReplyTo(sender=reply_sender, text=reply_text, id=reply_id)
 
         reactions: list[Reaction] = []
         if "reactions" in item:
@@ -794,4 +966,7 @@ class ProtocolBackend:
             attachment_kind=attachment_kind,
             attachment_size=attachment_size,
             timestamp_ms=timestamp_ms,
+            attachment_width=attachment_width,
+            attachment_height=attachment_height,
+            view_once=view_once,
         )

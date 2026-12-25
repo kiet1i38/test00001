@@ -485,7 +485,7 @@ async def test_narrow_layout_switches_between_inbox_and_chat() -> None:
         assert chat_pane.styles.display == "none"
 
 
-async def test_narrow_shortcuts_and_search_returns_to_inbox() -> None:
+async def test_narrow_shortcuts_and_search_shows_the_inbox_pane() -> None:
     """Fix 1: narrow shortcuts text and action_search behavior."""
     backend = DemoBackend()
     app = make_app(backend)
@@ -501,8 +501,17 @@ async def test_narrow_shortcuts_and_search_returns_to_inbox() -> None:
         hints = static_text(app, "#shortcuts")
         assert "Esc inbox" in hints
 
-        # action_search in narrow mode with chat open returns to inbox.
+        # action_search in narrow mode shows the search over the open chat
+        # and keeps that chat selected, so Esc can return to it.
         app.action_search()
         await settle(pilot)
-        assert app._selected_id is None
+        assert app._selected_id == "alice"
+        assert app.screen.has_class("searching")
         assert app.focused is app.query_one("#search", Input)
+        assert app.query_one("#search", Input).styles.display != "none"
+
+        app.action_back()
+        await settle(pilot)
+        assert not app.screen.has_class("searching")
+        assert app._selected_id == "alice"
+        assert app.focused is app.query_one("#composer", Input)

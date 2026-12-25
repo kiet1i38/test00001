@@ -7,7 +7,8 @@ from __future__ import annotations
 
 from textual.widgets import Static
 
-from m_tui.app import ConversationView, PhotoViewer
+from m_tui.app import ConversationView
+from m_tui.media_viewer import MediaViewer
 from m_tui.models import Message
 from test_media_group import (
     _Backend,
@@ -129,15 +130,15 @@ async def test_popup_hint_shows_position_and_arrow_keys(tmp_path) -> None:
         _select_tile(app, group.tile_keys[0])
         await _until(pilot, lambda: app._message_widgets[group.tile_keys[0]]._selected)
         await app._open_selected_media()
-        await _until(pilot, lambda: isinstance(app.screen, PhotoViewer))
+        await _until(pilot, lambda: isinstance(app.screen, MediaViewer))
         viewer = app.screen
-        hint = viewer.query_one("#photo-hint").content.plain
-        assert hint == "1/3 | Left/Right | Esc closes"
+        hint = viewer.query_one("#viewer-hint").content.plain
+        assert hint == "1/3 | Left/Right/wheel step | Esc closes"
         await pilot.press("right")
         await _until(
             pilot,
-            lambda: "2/3" in viewer.query_one("#photo-hint").content.plain,
+            lambda: "2/3" in viewer.query_one("#viewer-hint").content.plain,
         )
-        assert viewer.query_one("#photo-hint").content.plain == (
-            "2/3 | Left/Right | Esc closes"
+        assert viewer.query_one("#viewer-hint").content.plain == (
+            "2/3 | Left/Right/wheel step | Esc closes"
         )

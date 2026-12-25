@@ -29,19 +29,141 @@ from rich.color import Color
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.control import Control
 from rich.measure import Measurement
-from rich.segment import Segment
+from rich.segment import ControlType, Segment
 from rich.style import Style
-from textual.geometry import Size
+from textual.geometry import Region, Size
+from textual.strip import Strip
 from textual.widget import Widget
 
 from .media import MediaError, VideoMetadata, format_duration
 
+_NULL_STYLE = Style()
+
+
+_SIXEL_CHR = tuple(chr(v + 63) for v in range(64))
+
+
+def _encode_rgb_sixel_bands(
+    rgb: bytes, width: int, height: int
+) -> tuple[int, int, str, tuple[str, ...]]:
+    """Encode raw RGB24 bytes into band-independent 6-pixel Sixel bands.
+
+    Uses Pillow's C FastOctree quantizer without dithering so flat regions
+    compress tightly with RLE and encode 3-5x faster off the UI thread.
+    """
+    image = PILImage.frombytes("RGB", (width, height), rgb)
+    colors = 64 if width * height <= 150_000 else 48
+    pal_img = image.quantize(
+        colors=colors,
+        method=PILImage.Quantize.FASTOCTREE,
+        dither=PILImage.Dither.NONE,
+    )
+    w, h = pal_img.size
+    pal = pal_img.getpalette() or []
+    raw = pal_img.tobytes()
+    used = sorted(set(raw))
+    palette = "".join(
+        f"#{c};2;{pal[c * 3] * 100 // 255};{pal[c * 3 + 1] * 100 // 255};{pal[c * 3 + 2] * 100 // 255}"
+        for c in used
+    )
+    chr_table = _SIXEL_CHR
+    encoded_bands: list[str] = []
+    for by in range(0, h, 6):
+        bh = min(6, h - by)
+        rows = [raw[(by + r) * w : (by + r + 1) * w] for r in range(bh)]
+        band_colors = set()
+        for row in rows:
+            band_colors.update(row)
+        parts: list[str] = []
+        first = True
+        for c in band_colors:
+            col_bits = bytearray(w)
+            for bit_idx, row in enumerate(rows):
+                bit = 1 << bit_idx
+                pos = row.find(c)
+                while pos != -1:
+                    col_bits[pos] |= bit
+                    pos = row.find(c, pos + 1)
+            end = w
+            while end > 0 and col_bits[end - 1] == 0:
+                end -= 1
+            if end == 0:
+                continue
+            if not first:
+                parts.append("$")
+            first = False
+            parts.append(f"#{c}")
+            i = 0
+            while i < end:
+                v = col_bits[i]
+                j = i + 1
+                while j < end and col_bits[j] == v:
+                    j += 1
+                run = j - i
+                ch = chr_table[v]
+                if run >= 4:
+                    parts.append(f"!{run}{ch}")
+                else:
+                    parts.append(ch * run)
+                i = j
+        parts.append("-")
+        encoded_bands.append("".join(parts))
+    return (w, h, palette, tuple(encoded_bands))
+
+
+def _slice_sixel_bands(
+    sixel_bands: tuple[int, int, str, tuple[str, ...]],
+    crop_y: int,
+    crop_bottom: int,
+    cell_h: int,
+) -> str:
+    """Slice pre-encoded Sixel bands to a vertical cell crop in O(1)."""
+    width, height, palette, bands = sixel_bands
+    visible_h = (crop_bottom - crop_y) * cell_h
+    if visible_h <= 0 or not bands:
+        return ""
+    start_band = max(0, (crop_y * cell_h + 5) // 6) if crop_y > 0 else 0
+    max_end_px = min(height, start_band * 6 + visible_h)
+    if max_end_px <= start_band * 6:
+        return ""
+    full_bands = max_end_px // 6
+    if max_end_px == height and (height % 6):
+        full_bands += 1
+    end_band = min(len(bands), full_bands)
+    if end_band <= start_band:
+        return ""
+    sliced_h = min(height - start_band * 6, (end_band - start_band) * 6)
+    return (
+        f'\x1bP0;0;0q"1;1;{width};{sliced_h}'
+        + palette
+        + "".join(bands[start_band:end_band])
+        + "\x1b\\"
+    )
+
 INLINE_FPS = 15
-FALLBACK_FPS = 8
+FALLBACK_FPS = 15
 FRAME_QUEUE_SIZE = 2
 LATE_FRAME_SECONDS = 0.150
 FRAME_AHEAD_SECONDS = 0.075
 HINT_INTERVAL_SECONDS = 0.5
+
+_HALFCELL_STYLE_CACHE: dict[tuple[int, int, int, int, int, int], Style] = {}
+_HALFCELL_STYLE_CACHE_LIMIT = 8192
+
+
+def _halfcell_style(r1: int, g1: int, b1: int, r2: int, g2: int, b2: int) -> Style:
+    """Return a cached Rich Style for an upper/lower RGB pixel pair (5-bit quantized)."""
+    key = (r1 & 0xF8, g1 & 0xF8, b1 & 0xF8, r2 & 0xF8, g2 & 0xF8, b2 & 0xF8)
+    style = _HALFCELL_STYLE_CACHE.get(key)
+    if style is None:
+        if len(_HALFCELL_STYLE_CACHE) >= _HALFCELL_STYLE_CACHE_LIMIT:
+            _HALFCELL_STYLE_CACHE.clear()
+        style = Style(
+            color=Color.from_rgb(key[0], key[1], key[2]),
+            bgcolor=Color.from_rgb(key[3], key[4], key[5]),
+        )
+        _HALFCELL_STYLE_CACHE[key] = style
+    return style
 
 
 @dataclass(frozen=True)
@@ -52,6 +174,7 @@ class VideoFrame:
     width: int
     height: int
     rgb: bytes
+    sixel_bands: tuple[int, int, str, tuple[str, ...]] | None = None
 
     @property
     def nbytes(self) -> int:
@@ -93,6 +216,7 @@ def build_ffmpeg_args(
     fps: int = INLINE_FPS,
     loop: bool = False,
     start_position: float = 0.0,
+    realtime: bool = True,
 ) -> list[str]:
     """Build the safe rawvideo decoder command.
 
@@ -100,6 +224,11 @@ def build_ffmpeg_args(
     the display matrix before the scale filter, so rotated phone videos keep
     their displayed aspect ratio.  The probe swaps the source dimensions for
     90/270 degree rotations when calculating the destination box.
+
+    ``realtime=False`` omits ``-re``.  Seek restarts use this: with ``-ss``
+    before ``-i`` plus ``-re``, ffmpeg decodes from the previous keyframe at
+    native frame rate, which can take seconds before the first frame arrives.
+    The FFmpegReader's own pacing replaces ``-re`` in that case.
     """
     width = max(1, int(width))
     height = max(1, int(height))
@@ -119,7 +248,8 @@ def build_ffmpeg_args(
         args.extend(["-ss", f"{max(0.0, start_position):.3f}"])
     # Do not decode an entire long video into the bounded queue before the
     # audio clock reaches it.  The UI can still drop frames when it falls behind.
-    args.append("-re")
+    if realtime:
+        args.append("-re")
     args.extend(
         [
             "-i",
@@ -152,6 +282,7 @@ def build_audio_mpv_args(
     start_position: float = 0.0,
     loop: bool = False,
     audio_output: str | None = None,
+    volume: int | None = None,
 ) -> list[str]:
     """Build an audio-only mpv command with a private IPC socket."""
     source = _absolute_media_path(path)
@@ -173,6 +304,8 @@ def build_audio_mpv_args(
         # Tests pass ``null``; normal interactive use leaves this unset so
         # the user's selected audio output is used.
         args.append(f"--ao={audio_output}")
+    if volume is not None:
+        args.append(f"--volume={max(0, min(100, int(volume)))}")
     if loop:
         args.append("--loop-file=inf")
     if start_position > 0:
@@ -269,6 +402,7 @@ class FFmpegReader:
         stats: PlaybackStats,
         parent_death_signal: bool = True,
         position_clock: Callable[[], float] | None = None,
+        sixel: bool = False,
     ) -> None:
         self.args = args
         self.width = width
@@ -279,6 +413,7 @@ class FFmpegReader:
         self.stats = stats
         self.parent_death_signal = parent_death_signal
         self.position_clock = position_clock
+        self.sixel = sixel
         self.process: subprocess.Popen[bytes] | None = None
         self.thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -380,11 +515,20 @@ class FFmpegReader:
                 # queue discard every intermediate frame.
                 if not self._wait_until_due(started, index):
                     break
+                sixel_bands = None
+                if self.sixel:
+                    try:
+                        sixel_bands = _encode_rgb_sixel_bands(
+                            data, self.width, self.height
+                        )
+                    except Exception:
+                        sixel_bands = None
                 frame = VideoFrame(
                     position=origin + index / self.fps,
                     width=self.width,
                     height=self.height,
                     rgb=data,
+                    sixel_bands=sixel_bands,
                 )
                 index += 1
                 with self._lock:
@@ -417,6 +561,9 @@ class FFmpegReader:
         self._stop.set()
         self._resume.set()
         process = self.process
+        # ffmpeg has nothing to save, and on SIGTERM it lingers up to 1 s.
+        if process is not None and process.poll() is None:
+            process.kill()
         _terminate_process(process)
         if process is not None and process.stdout is not None:
             try:
@@ -444,12 +591,15 @@ class AudioClock:
         loop: bool = False,
         audio_output: str | None = None,
         parent_death_signal: bool = True,
+        duration: float = 0.0,
+        volume: int = 100,
     ) -> None:
         self.path = path
         self.start_position = start_position
         self.loop = loop
         self.audio_output = audio_output
         self.parent_death_signal = parent_death_signal
+        self.duration = max(0.0, duration)
         self.process: subprocess.Popen[bytes] | None = None
         self.thread: threading.Thread | None = None
         self.directory: Path | None = None
@@ -460,10 +610,21 @@ class AudioClock:
         self._position = float(start_position)
         self._updated = time.monotonic()
         self._paused = False
+        self._muted = False
+        self._volume = max(0, min(100, int(volume)))
+        self._latest_volume: int | None = None
         self._ended = False
         self._error = ""
         self._request_id = 0
         self._ready = threading.Event()
+        # Exact-seek state: the newest seek target waits in _latest_seek
+        # (coalesced — only the newest counts) until the IPC thread sends
+        # it.  Once sent, _pending_seek_target filters stale time-pos
+        # reports until mpv confirms the target or a timeout expires.
+        self._latest_seek: tuple[float, int] | None = None
+        self._seek_generation = 0
+        self._pending_seek_target: float | None = None
+        self._pending_seek_time = 0.0
 
     def start(self) -> None:
         if os.name == "nt":
@@ -480,6 +641,7 @@ class AudioClock:
             start_position=self.start_position,
             loop=self.loop,
             audio_output=self.audio_output,
+            volume=self._volume,
         )
         self.process = spawn_child(
             args,
@@ -530,19 +692,52 @@ class AudioClock:
             self._updated = time.monotonic()
         self._commands.put(("pause", paused))
 
+    def set_muted(self, muted: bool) -> None:
+        with self._lock:
+            muted = bool(muted)
+            if muted == self._muted:
+                return
+            self._muted = muted
+        self._commands.put(("mute", muted))
+
+    @property
+    def volume(self) -> int:
+        with self._lock:
+            return self._volume
+
+    def set_volume(self, volume: int) -> int:
+        """Set playback volume (0..100), coalescing rapid slider updates."""
+        clamped = max(0, min(100, int(volume)))
+        with self._lock:
+            if clamped == self._volume and self._latest_volume is None:
+                return clamped
+            self._volume = clamped
+            self._latest_volume = clamped
+        return clamped
+
     def seek(self, delta: float) -> float:
-        """Seek relative seconds (clamped at 0); returns the new position.
+        """Seek relative seconds (clamped at 0); returns the new position."""
+        current = self.position()
+        return self.seek_to(current + delta)
+
+    def seek_to(self, position: float) -> float:
+        """Seek to an absolute position; returns the clamped target.
 
         The local clock moves immediately so the UI never shows a stale
-        position; the mpv child applies the absolute seek before its next
-        position poll (commands are drained before polling in ``_run``).
+        position.  The target is clamped to slightly before the known
+        duration.  Seeks coalesce: only the newest target is sent to mpv.
+        After the seek is sent, stale time-pos reports are ignored until
+        mpv reports a position near the target (or a timeout expires), so
+        a backwards seek cannot leave the clock permanently ahead.
         """
-        current = self.position()
-        target = max(0.0, current + delta)
         with self._lock:
+            target = max(0.0, float(position))
+            if self.duration > 0:
+                target = min(target, max(0.0, self.duration - 0.05))
             self._position = target
             self._updated = time.monotonic()
-        self._commands.put(("seek", target))
+            self._seek_generation += 1
+            self._latest_seek = (target, self._seek_generation)
         return target
 
     def _set_position(self, value: object) -> None:
@@ -557,7 +752,27 @@ class AudioClock:
                 self._ready.set()
                 return
             first_report = not self._ready.is_set()
-            if not first_report and not self._ended:
+            if not first_report and self._latest_seek is not None:
+                return  # Reported before a newer seek was sent.
+            if not first_report and self._pending_seek_target is not None:
+                # A seek was sent; ignore stale reports until mpv confirms
+                # the target (within tolerance) or a timeout expires.
+                tolerance = 0.75
+                if abs(position - self._pending_seek_target) <= tolerance:
+                    # Seek confirmed: accept this report (allows downward
+                    # resync after a backwards seek).
+                    self._pending_seek_target = None
+                    self._position = position
+                    self._updated = now
+                    self._ready.set()
+                    return
+                if now - self._pending_seek_time > 2.0:
+                    # Timeout: accept whatever mpv reports from now on.
+                    self._pending_seek_target = None
+                else:
+                    # Stale report from before the seek took effect.
+                    return
+            if not first_report and not self._paused and not self._ended:
                 estimated = self._position + max(0.0, now - self._updated)
                 # IPC polling can report a slightly older position than the
                 # interpolated clock.  Never move the presentation clock back.
@@ -628,6 +843,37 @@ class AudioClock:
                     with self._lock:
                         self._ended = True
                     break
+                # Coalesced seek: only the newest target is sent.
+                with self._lock:
+                    latest_seek = self._latest_seek
+                    self._latest_seek = None
+                if latest_seek is not None:
+                    target, _generation = latest_seek
+                    with self._lock:
+                        self._pending_seek_target = target
+                        self._pending_seek_time = time.monotonic()
+                    request_id = self._next_request_id()
+                    try:
+                        self._send_request(
+                            stream, request_id, ["seek", target, "absolute"]
+                        )
+                    except (OSError, EOFError, socket.timeout):
+                        with self._lock:
+                            self._pending_seek_target = None
+                # Coalesced volume: only the newest level is sent while dragging.
+                with self._lock:
+                    latest_volume = self._latest_volume
+                    self._latest_volume = None
+                if latest_volume is not None:
+                    request_id = self._next_request_id()
+                    try:
+                        self._send_request(
+                            stream,
+                            request_id,
+                            ["set_property", "volume", latest_volume],
+                        )
+                    except (OSError, EOFError, socket.timeout):
+                        pass
                 while True:
                     try:
                         command, value = self._commands.get_nowait()
@@ -640,11 +886,11 @@ class AudioClock:
                             request_id,
                             ["set_property", "pause", bool(value)],
                         )
-                    elif command == "seek":
+                    elif command == "mute":
                         self._send_request(
                             stream,
                             request_id,
-                            ["seek", float(value), "absolute"],
+                            ["set_property", "mute", bool(value)],
                         )
                     elif command == "quit":
                         self._send_request(stream, request_id, ["quit"])
@@ -780,6 +1026,7 @@ class InlineVideoWidget(Widget):
         cell_size: Size,
         pixel_size: tuple[int, int],
         kitty: bool,
+        sixel: bool = False,
     ) -> None:
         super().__init__(classes="message-media inline-video")
         self._player_app = app
@@ -788,6 +1035,9 @@ class InlineVideoWidget(Widget):
         self.pixel_width = max(1, int(pixel_size[0]))
         self.pixel_height = max(1, int(pixel_size[1]))
         self.kitty = kitty
+        # Sixel is intentionally disabled for video/GIF playback: per-frame
+        # Sixel encoding over ConPTY is too choppy compared to Kitty or native mpv.
+        self.sixel = False
         self.styles.width = self.cell_width
         self.styles.height = self.cell_height
         self._ids = [self._new_image_id(), self._new_image_id()]
@@ -805,6 +1055,7 @@ class InlineVideoWidget(Widget):
         self.frame_bytes_written = 0
         self.write_error = ""
         self._halfcell_cache: tuple[VideoFrame, list[Segment]] | None = None
+        self._sixel_direct_region: tuple[Region, Region] | None = None
 
     @staticmethod
     def _new_image_id() -> int:
@@ -829,6 +1080,81 @@ class InlineVideoWidget(Widget):
     def render(self) -> _PlayerRenderable:
         return _PlayerRenderable(self)
 
+    def render_lines(self, crop: Region) -> list[Strip]:
+        if not self.sixel or self.kitty:
+            return super().render_lines(crop)
+        if self._pending is not None:
+            self._frame = self._pending
+            self._pending = None
+            self.frames_displayed += 1
+        _, bg_color = self.background_colors
+        clear_style = Style(bgcolor=bg_color.rich_color)
+        clear_segment = Segment(" " * max(0, crop.width), style=clear_style)
+        frame = self._frame
+        if frame is None or crop.width <= 0 or crop.height <= 0:
+            return [
+                Strip([clear_segment], cell_length=max(0, crop.width))
+                for _ in range(max(0, crop.height))
+            ]
+        bands = frame.sixel_bands
+        if bands is None:
+            bands = _encode_rgb_sixel_bands(frame.rgb, frame.width, frame.height)
+            self._frame = VideoFrame(
+                position=frame.position,
+                width=frame.width,
+                height=frame.height,
+                rgb=frame.rgb,
+                sixel_bands=bands,
+            )
+        from textual_image._terminal import get_cell_size
+
+        cell_h = max(1, get_cell_size().height)
+        sixel_data = _slice_sixel_bands(bands, crop.y, crop.bottom, cell_h)
+        if not sixel_data:
+            return [
+                Strip([clear_segment], cell_length=crop.width)
+                for _ in range(crop.height)
+            ]
+        try:
+            visible_region = self.screen.find_widget(self).visible_region
+        except Exception:
+            visible_region = self.region
+        last_row = visible_region.bottom - 1
+        if (
+            visible_region.width > 0
+            and visible_region.height > 0
+            and visible_region.x == self.region.x
+            and visible_region.width == self.region.width
+        ):
+            self._sixel_direct_region = (self.region, visible_region)
+        else:
+            self._sixel_direct_region = None
+        sixel_segments = [
+            Segment(
+                Control.move_to(visible_region.x, visible_region.y).segment.text,
+                style=_NULL_STYLE,
+            ),
+            Segment(
+                sixel_data,
+                style=_NULL_STYLE,
+                control=((ControlType.CURSOR_FORWARD, 0),),
+            ),
+            Segment(
+                Control.move_to(visible_region.right, last_row).segment.text,
+                style=_NULL_STYLE,
+            ),
+        ]
+        self.bytes_written += len(sixel_data)
+        self.frame_bytes_written += len(sixel_data)
+        lines = [
+            Strip([clear_segment], cell_length=crop.width)
+            for _ in range(crop.height - 1)
+        ]
+        lines.append(
+            Strip([clear_segment, *sixel_segments], cell_length=crop.width)
+        )
+        return lines
+
     def get_content_width(self, container: Size, viewport: Size) -> int:
         return self.cell_width
 
@@ -841,6 +1167,68 @@ class InlineVideoWidget(Widget):
             self.dropped_frames += 1
             self._pending = None
 
+    def _direct_sixel_region(self) -> tuple[Region, Region] | None:
+        """Return (region, visible_region) for flicker-free direct Sixel swap."""
+        if (
+            not self.sixel
+            or self.kitty
+            or not self.is_mounted
+            or self._sixel_direct_region is None
+        ):
+            return None
+        try:
+            if not self.screen.is_active or self.screen is not self._player_app.screen:
+                return None
+            region = self.region
+            visible = self.screen.find_widget(self).visible_region
+            if (
+                visible.width > 0
+                and visible.height > 0
+                and visible.x == region.x
+                and visible.width == region.width
+                and (region, visible) == self._sixel_direct_region
+            ):
+                return region, visible
+        except Exception:
+            pass
+        return None
+
+    def _draw_direct_sixel(
+        self, frame: VideoFrame, region: Region, visible: Region
+    ) -> None:
+        """Atomically overwrite the previous Sixel frame with zero blank flash."""
+        if self._pending is not None:
+            self.dropped_frames += 1
+            self._pending = None
+        bands = frame.sixel_bands
+        if bands is None:
+            bands = _encode_rgb_sixel_bands(frame.rgb, frame.width, frame.height)
+            frame = VideoFrame(
+                position=frame.position,
+                width=frame.width,
+                height=frame.height,
+                rgb=frame.rgb,
+                sixel_bands=bands,
+            )
+        from textual_image._terminal import get_cell_size
+
+        cell_h = max(1, get_cell_size().height)
+        crop_y = max(0, visible.y - region.y)
+        crop_bottom = max(crop_y, visible.bottom - region.y)
+        sixel_data = _slice_sixel_bands(bands, crop_y, crop_bottom, cell_h)
+        if not sixel_data:
+            return
+        sequence = (
+            "\x1b[?2026h\x1b7"
+            + Control.move_to(visible.x, visible.y).segment.text
+            + sixel_data
+            + "\x1b8\x1b[?2026l"
+        )
+        self._write(sequence)
+        self.frame_bytes_written += len(sixel_data)
+        self._frame = frame
+        self.frames_displayed += 1
+
     def submit_frame(self, frame: VideoFrame) -> None:
         """Draw a frame now when possible, otherwise queue one repaint."""
         if self._cleaned:
@@ -850,6 +1238,11 @@ class InlineVideoWidget(Widget):
         if region is not None:
             self._draw_direct_kitty(frame, region)
             return
+        if self.sixel and not self.kitty:
+            sixel_geom = self._direct_sixel_region()
+            if sixel_geom is not None:
+                self._draw_direct_sixel(frame, sixel_geom[0], sixel_geom[1])
+                return
         if self._pending is not None:
             self.dropped_frames += 1
         self._pending = frame
@@ -1016,27 +1409,39 @@ class InlineVideoWidget(Widget):
                 yield Segment(" " * self.cell_width + "\n")
             return
         if self._halfcell_cache is None or self._halfcell_cache[0] is not frame:
+            w = self.cell_width
+            h = self.cell_height
             image = PILImage.frombytes("RGB", (frame.width, frame.height), frame.rgb)
-            image = image.resize(
-                (self.cell_width, self.cell_height * 2),
-                PILImage.Resampling.BILINEAR,
-            )
-            pixels = image.load()
+            if frame.width != w or frame.height != h * 2:
+                image = image.resize((w, h * 2), PILImage.Resampling.BILINEAR)
+            raw = image.tobytes()
+            stride = w * 3
             segments: list[Segment] = []
-            for row in range(self.cell_height):
-                for column in range(self.cell_width):
-                    upper = pixels[column, row * 2]
-                    lower = pixels[column, row * 2 + 1]
-                    segments.append(
-                        Segment(
-                            "▀",
-                            style=Style(
-                                color=Color.from_rgb(*upper[:3]),
-                                bgcolor=Color.from_rgb(*lower[:3]),
-                            ),
-                        )
+            append = segments.append
+            get_style = _halfcell_style
+            newline = Segment("\n")
+            for row in range(h):
+                top_off = (row * 2) * stride
+                bot_off = top_off + stride
+                run_style: Style | None = None
+                run_len = 0
+                for col in range(w):
+                    ti = top_off + col * 3
+                    bi = bot_off + col * 3
+                    style = get_style(
+                        raw[ti], raw[ti + 1], raw[ti + 2],
+                        raw[bi], raw[bi + 1], raw[bi + 2],
                     )
-                segments.append(Segment("\n"))
+                    if style is run_style:
+                        run_len += 1
+                    else:
+                        if run_len:
+                            append(Segment("▀" * run_len, style=run_style))
+                        run_style = style
+                        run_len = 1
+                if run_len:
+                    append(Segment("▀" * run_len, style=run_style))
+                append(newline)
             self._halfcell_cache = (frame, segments)
         yield from self._halfcell_cache[1]
 
@@ -1051,6 +1456,7 @@ class InlineVideoWidget(Widget):
         self._allocated.clear()
         self._retired.clear()
         self._halfcell_cache = None
+        self._sixel_direct_region = None
 
     def on_unmount(self) -> None:
         self.cleanup()
@@ -1074,7 +1480,9 @@ class InlineVideoController:
         cell_size: Size,
         pixel_size: tuple[int, int],
         kitty: bool,
+        sixel: bool = False,
         start_position: float = 0.0,
+        start_paused: bool = False,
         audio_output: str | None = None,
         audio_available: bool | None = None,
         parent_death_signal: bool = True,
@@ -1107,6 +1515,7 @@ class InlineVideoController:
             cell_size=cell_size,
             pixel_size=pixel_size,
             kitty=kitty,
+            sixel=sixel,
         )
         self.frames: queue.Queue[VideoFrame] = queue.Queue(maxsize=FRAME_QUEUE_SIZE)
         self.stats = PlaybackStats()
@@ -1115,18 +1524,30 @@ class InlineVideoController:
         self._timer = None
         self._hint_timer = None
         self._stopped = False
-        self._paused = False
+        self._paused = bool(start_paused) and not loop
         self._pause_position = self.start_position
-        self._pause_started = 0.0
+        self._pause_started = time.monotonic() if self._paused else 0.0
         self._paused_total = 0.0
         self._clock_started = time.monotonic()
         self._last_draw = 0.0
         self._last_hint = 0.0
+        self._last_seek_sync = 0.0
         self._future_frame: VideoFrame | None = None
         self._drawing_paused = False
         self._silent_notified = False
         self._started_at = time.monotonic()
         self._last_error = ""
+        # Video seek state: the newest target waits here until the tick
+        # loop restarts the ffmpeg reader (coalesced — rapid seeks only
+        # restart once, for the newest target).
+        self._pending_seek_target: float | None = None
+        self._pending_seek_time = 0.0
+        self._seek_preview_pending = self._paused
+        # Audio-failure fallback: when the audio clock dies mid-playback the
+        # monotonic clock takes over, rebased once onto the last audio
+        # position so an earlier pause/seek cannot make the position jump.
+        self._audio_fallback_rebased = False
+        self._retired_audios: list[AudioClock] = []
 
     @property
     def stopped(self) -> bool:
@@ -1180,6 +1601,7 @@ class InlineVideoController:
                 stats=self.stats,
                 parent_death_signal=self.parent_death_signal,
                 position_clock=self.absolute_position,
+                sixel=self.widget.sixel,
             )
             needs_audio = (
                 not self.loop
@@ -1194,8 +1616,11 @@ class InlineVideoController:
                     start_position=self.start_position,
                     audio_output=self.audio_output,
                     parent_death_signal=self.parent_death_signal,
+                    duration=self.duration,
                 )
                 self.audio.start()
+                if self._paused:
+                    self.audio.set_paused(True)
             else:
                 self.reader.start()
                 if not self.loop and self.metadata.has_audio and not self._silent_notified:
@@ -1231,11 +1656,38 @@ class InlineVideoController:
         )
 
     def absolute_position(self) -> float:
-        if self.audio is not None and not self.audio.error:
-            if not self.audio.ready:
+        audio = self.audio
+        if audio is not None:
+            if audio.error:
+                # Audio failed: fall back to the monotonic clock, rebased
+                # once onto the last audio position.
+                self._rebase_monotonic_from_audio()
+            elif not audio.ready:
                 return self.start_position
-            return self.audio.position()
+            else:
+                return audio.position()
         return self._monotonic_position()
+
+    def _rebase_monotonic_from_audio(self) -> None:
+        """Rebase the fallback clock onto the last audio position (once).
+
+        Without this, an earlier pause/seek leaves the monotonic clock
+        stale and the position jumps when the audio clock dies.
+        """
+        if self._audio_fallback_rebased:
+            return
+        self._audio_fallback_rebased = True
+        audio = self.audio
+        if audio is None:
+            return
+        last = audio.position()
+        now = time.monotonic()
+        if self._paused:
+            self._pause_position = last
+        else:
+            self.start_position = last
+            self._clock_started = now
+            self._paused_total = 0.0
 
     def position(self) -> float:
         position = self.absolute_position()
@@ -1262,8 +1714,15 @@ class InlineVideoController:
         if self._stopped or not self._paused:
             return
         now = time.monotonic()
-        self._paused_total += max(0.0, now - self._pause_started)
+        # Rebase the presentation clock on the pause position: a seek made
+        # while paused only moved _pause_position, and without a rebase the
+        # monotonic clock would fall back to the pre-pause position and the
+        # seek would be lost.
+        self.start_position = self._pause_position
+        self._clock_started = now
+        self._paused_total = 0.0
         self._paused = False
+        self._seek_preview_pending = False
         if self.audio is not None:
             self.audio.set_paused(False)
         if self.reader is not None:
@@ -1275,6 +1734,99 @@ class InlineVideoController:
             self.resume()
         else:
             self.pause()
+
+    @property
+    def seekable(self) -> bool:
+        """GIFs loop and cannot seek; real videos can."""
+        return not self.loop
+
+    def seek_to(self, position: float) -> float:
+        """Seek to an absolute position; returns the clamped target.
+
+        No-op for GIFs (``seekable`` is False).  The audio clock seeks
+        immediately; the ffmpeg reader restarts on the next tick once the
+        target has settled, so rapid seeks coalesce into one restart and
+        no process piles up.  The last frame stays on screen until the
+        first new frame arrives.  Pause state is preserved: while paused,
+        the first frame at the target is shown, then the reader pauses.
+        """
+        if self._stopped or not self.seekable:
+            return self.position()
+        target = max(0.0, float(position))
+        if self.duration > 0:
+            target = min(target, max(0.0, self.duration - 0.05))
+
+        # Seek the audio clock immediately (it coalesces internally).
+        if self.audio is not None:
+            self.audio.seek_to(target)
+
+        # Reset the local monotonic clock to the target.
+        if self._paused:
+            self._pause_position = target
+            self._seek_preview_pending = True
+        else:
+            self.start_position = target
+            self._clock_started = time.monotonic()
+            self._paused_total = 0.0
+
+        # Defer the reader restart to the tick loop so rapid seeks
+        # coalesce into a single restart for the newest target.
+        self._pending_seek_target = target
+        self._pending_seek_time = time.monotonic()
+        return target
+
+    def _restart_reader(self, target: float) -> None:
+        """Stop the old ffmpeg reader and start a new one at ``target``."""
+        old_reader = self.reader
+        self.reader = None
+        if old_reader is not None:
+            old_reader.stop()
+
+        # Drop stale frames from the old reader.
+        while True:
+            try:
+                self.frames.get_nowait()
+            except queue.Empty:
+                break
+        self._future_frame = None
+
+        width = self.widget.pixel_width
+        height = self.widget.pixel_height
+        args = build_ffmpeg_args(
+            self.path,
+            width,
+            height,
+            loop=self.loop,
+            start_position=target,
+            realtime=False,
+        )
+        try:
+            new_reader = FFmpegReader(
+                args,
+                width=width,
+                height=height,
+                fps=INLINE_FPS,
+                start_position=target,
+                frames=self.frames,
+                stats=self.stats,
+                parent_death_signal=self.parent_death_signal,
+                position_clock=self.absolute_position,
+                sixel=self.widget.sixel,
+            )
+        except Exception as exc:
+            self._fail(str(exc))
+            return
+        self.reader = new_reader
+        # When paused, start unpaused so the first frame at the target is
+        # decoded; the tick loop pauses the reader after showing it.
+        if self._paused and not self._seek_preview_pending:
+            new_reader.set_paused(True)
+        if self.audio is None or self.audio.ready or self.audio.error:
+            try:
+                new_reader.start()
+            except Exception as exc:
+                self._fail(str(exc))
+        # Otherwise _ensure_reader_started starts it once audio is ready.
 
     @property
     def hint_text(self) -> str:
@@ -1310,6 +1862,7 @@ class InlineVideoController:
 
     def _drain_frames(self, position: float) -> VideoFrame | None:
         candidate: VideoFrame | None = None
+        latest_late: VideoFrame | None = None
         while True:
             try:
                 frame = self.frames.get_nowait()
@@ -1317,6 +1870,7 @@ class InlineVideoController:
                 break
             if frame.position < position - LATE_FRAME_SECONDS:
                 self.stats.dropped_frames += 1
+                latest_late = frame
                 continue
             if frame.position > position + FRAME_AHEAD_SECONDS:
                 # Keep the earliest future frame: replacing it with a later
@@ -1335,21 +1889,48 @@ class InlineVideoController:
             if frame.position < position - LATE_FRAME_SECONDS:
                 self._future_frame = None
                 self.stats.dropped_frames += 1
+                latest_late = frame
             elif frame.position <= position + FRAME_AHEAD_SECONDS:
                 self._future_frame = None
                 candidate = frame
+        if (
+            candidate is None
+            and latest_late is not None
+            and self.widget.sixel
+            and (
+                self.widget.frames_displayed == 0
+                or time.monotonic() - self._last_draw >= 0.25
+            )
+        ):
+            candidate = latest_late
         return candidate
 
     def _tick(self) -> None:
         if self._stopped:
             return
+        # Restart the ffmpeg reader for a settled seek target.  Rapid
+        # seeks coalesce: only when the target has been stable for a short
+        # delay do we pay for a reader restart.
+        if self._pending_seek_target is not None:
+            if time.monotonic() - self._pending_seek_time >= 0.1:
+                target = self._pending_seek_target
+                self._pending_seek_target = None
+                self._restart_reader(target)
+                if self._stopped:
+                    return
         self._ensure_reader_started()
         if self._stopped:
             return
         position = self.absolute_position()
-        if self.audio is not None and self.audio.ended and not self.loop:
-            self.stop()
-            return
+        if self.audio is not None and not self.loop:
+            if self.audio.error:
+                # Audio failed mid-playback: keep the video running
+                # silently from the last audio position (absolute_position
+                # already rebased the fallback clock) instead of stopping.
+                self._retire_audio()
+            elif self.audio.ended:
+                self.stop()
+                return
         if (
             not self.loop
             and self.duration > 0
@@ -1366,8 +1947,21 @@ class InlineVideoController:
             self.widget.cancel_pending()
         candidate = self._drain_frames(position)
         now = time.monotonic()
-        interval = 0.0 if self.widget.kitty else 1 / FALLBACK_FPS
+        interval = 0.0 if (self.widget.kitty or self.widget.sixel) else 1 / FALLBACK_FPS
         if (
+            candidate is not None
+            and self._paused
+            and self._seek_preview_pending
+            and not self._drawing_paused
+        ):
+            # Paused seek: show the first frame at the target, then pause
+            # the reader so it does not run ahead.
+            self._seek_preview_pending = False
+            self.widget.submit_frame(candidate)
+            self._last_draw = now
+            if self.reader is not None:
+                self.reader.set_paused(True)
+        elif (
             candidate is not None
             and not self._paused
             and not self._drawing_paused
@@ -1377,6 +1971,11 @@ class InlineVideoController:
             self._last_draw = now
         if now - self._last_hint >= HINT_INTERVAL_SECONDS:
             self._update_hint()
+        if now - self._last_seek_sync >= 0.1:
+            sync_seek = getattr(self.app, "_refresh_inline_seek_bar", None)
+            if sync_seek is not None:
+                sync_seek(self)
+            self._last_seek_sync = now
 
     def _fail(self, message: str) -> None:
         if self._stopped:
@@ -1386,10 +1985,34 @@ class InlineVideoController:
             self.on_error(self, message)
         self.stop()
 
+    def _retire_audio(self) -> None:
+        """Detach a failed audio clock and stop it off the UI thread.
+
+        The mpv process may still be alive (an IPC failure does not kill
+        it), so it must be stopped promptly; the join happens on a daemon
+        thread so the tick never blocks.  The clock stays in
+        ``_retired_audios`` so :meth:`stop` reaps it if the thread has not
+        run yet.
+        """
+        audio = self.audio
+        self.audio = None
+        if audio is None:
+            return
+        self._retired_audios.append(audio)
+        if not self._silent_notified:
+            self._silent_notified = True
+            if self.on_silent is not None:
+                self.on_silent(self)
+        threading.Thread(
+            target=audio.stop, name="m-tui-audio-retire", daemon=True
+        ).start()
+
     def stop(self, *, restore: bool = True) -> None:
         if self._stopped:
             return
         self._stopped = True
+        self._pending_seek_target = None
+        self._seek_preview_pending = False
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -1402,6 +2025,12 @@ class InlineVideoController:
         if self.audio is not None:
             self.audio.stop()
             self.audio = None
+        for audio in self._retired_audios:
+            try:
+                audio.stop()
+            except Exception:
+                pass
+        self._retired_audios.clear()
         self.widget.cleanup()
         if restore:
             self.message_widget.clear_inline_player(self.widget, self.poster_hint)

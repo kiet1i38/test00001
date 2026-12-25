@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 
-@dataclass
+@dataclass(slots=True)
 class Conversation:
     """A single chat thread as shown in the conversation list."""
 
@@ -16,15 +16,16 @@ class Conversation:
     encrypted: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ReplyTo:
     """A bounded preview of the message quoted by a reply."""
 
     sender: str
     text: str
+    id: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Reaction:
     """An aggregated emoji reaction on a message."""
 
@@ -33,7 +34,7 @@ class Reaction:
     mine: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class Message:
     """A single message inside a conversation."""
 
@@ -48,9 +49,12 @@ class Message:
     attachment_kind: str = ""
     attachment_size: int = 0
     timestamp_ms: int = 0
+    attachment_width: int = 0
+    attachment_height: int = 0
+    view_once: str = ""  # "" | "available" | "opened"
 
 
-@dataclass
+@dataclass(slots=True)
 class HistoryResult:
     """Result of a load_history request."""
 
@@ -59,13 +63,27 @@ class HistoryResult:
     reason: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class RestoreResult:
     """Result of a restore_history request."""
 
     status: str  # "done" | "already_done" | "wrong_pin" | "locked" | "invalid_pin" | "unavailable"
     attempts_remaining: int | None = None
     reason: str = ""
+
+
+@dataclass(slots=True)
+class ViewOnceImage:
+    """One opened view-once picture.
+
+    The picture bytes are held only for the decode that follows and are
+    excluded from ``repr`` so they can never reach logs, tracebacks or
+    debug output.
+    """
+
+    image: bytes = field(repr=False)
+    mime: str = ""
+    replays_left: int = 0
 
 
 class BackendError(Exception):
@@ -111,8 +129,23 @@ class Backend(Protocol):
         """Unsend one of my confirmed messages for everyone."""
         ...
 
-    async def send_attachment(self, thread_id: str, path: str, *, image: bool) -> None:
-        """Send a local file as an attachment to a conversation."""
+    async def open_view_once(self, thread_id: str, message_id: str) -> ViewOnceImage:
+        """Open a received view-once photo once, telling its sender.
+
+        The helper sends the "opened" notice before it returns the picture,
+        so a failure may already have counted as an opening; the call is
+        never retried automatically.
+        """
+        ...
+
+    async def send_attachment(
+        self, thread_id: str, path: str, *, image: bool, view_once: str = ""
+    ) -> None:
+        """Send a local file as an attachment to a conversation.
+
+        ``view_once`` is "", "once", or "replay"; empty means an ordinary
+        attachment.
+        """
         ...
 
     async def download(self, thread_id: str, attachment_id: str, path: str) -> None:

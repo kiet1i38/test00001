@@ -10,6 +10,31 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
 
+// deriveCacheSchemaBeforeV5 strips the version 5 tables from cacheStoreSchema
+// so a test can build an older schema fixture from it.
+func deriveCacheSchemaBeforeV5(t *testing.T, schema string) string {
+	t.Helper()
+	stripped := strings.Replace(schema, `CREATE TABLE IF NOT EXISTS catchup_markers (
+	thread_id INTEGER PRIMARY KEY,
+	version INTEGER NOT NULL,
+	next_before INTEGER NOT NULL DEFAULT 0,
+	pages_done INTEGER NOT NULL DEFAULT 0
+);
+`, "", 1)
+	stripped = strings.Replace(stripped, `CREATE TABLE IF NOT EXISTS message_xma (
+	thread_id INTEGER NOT NULL,
+	message_id TEXT NOT NULL,
+	url TEXT NOT NULL,
+	title TEXT NOT NULL,
+	PRIMARY KEY (thread_id, message_id)
+);
+`, "", 1)
+	if strings.Contains(stripped, "catchup_markers") || strings.Contains(stripped, "message_xma") {
+		t.Fatal("test could not derive the pre-version-5 schema")
+	}
+	return stripped
+}
+
 func TestCacheStoreMigratesRealV1DatabaseInPlace(t *testing.T) {
 	configDir := cacheStoreTempConfig(t)
 	const userID = int64(1101)
@@ -24,9 +49,10 @@ func TestCacheStoreMigratesRealV1DatabaseInPlace(t *testing.T) {
 	v1Schema = strings.Replace(v1Schema, `
 	object_id TEXT NOT NULL DEFAULT '',
 	server_media_type TEXT NOT NULL DEFAULT '',`, "", 1)
-	if v1Schema == cacheStoreSchema {
-		t.Fatal("test could not derive the version 1 schema")
-	}
+	v1Schema = strings.Replace(v1Schema, `
+	width INTEGER NOT NULL DEFAULT 0,
+	height INTEGER NOT NULL DEFAULT 0,`, "", 1)
+	v1Schema = deriveCacheSchemaBeforeV5(t, v1Schema)
 	db, err := sql.Open("sqlite3", encryptedSQLiteDSN(dbPath))
 	if err != nil {
 		t.Fatal(err)

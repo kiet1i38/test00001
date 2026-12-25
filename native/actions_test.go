@@ -183,7 +183,7 @@ func TestEncryptedActionRejectsInvalidTargetsAndReactions(t *testing.T) {
 func TestEncryptedActionMethodsValidateBeforeSending(t *testing.T) {
 	ec := &encryptedClient{}
 	target := encryptedActionTestTarget()
-	if _, err := ec.SendReply(context.Background(), 1, "", target); err == nil {
+	if _, err := ec.SendReply(context.Background(), 1, "", target, ""); err == nil {
 		t.Fatal("empty reply unexpectedly accepted")
 	}
 	if _, err := ec.SendReaction(context.Background(), 1, "bad\nemoji", target); err == nil {

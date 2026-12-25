@@ -21,8 +21,9 @@ from PIL import Image as PILImage
 from rich.text import Text
 from textual.widgets import Input, Label, Static
 
-from m_tui.app import ConversationView, MessageWidget, MessengerApp, PhotoViewer
+from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.demo import DemoBackend
+from m_tui.media_viewer import MediaViewer
 from m_tui.media import (
     load_display_image,
     load_image_safely,
@@ -144,13 +145,13 @@ def test_inline_image_exif_orientation_applied(tmp_path):
 
 
 def test_photo_viewer_uses_larger_decode(tmp_path):
-    """Item 1: PhotoViewer must decode at a larger size than inline."""
+    """Item 1: MediaViewer must decode at a larger size than inline."""
     jpeg = _make_large_jpeg(4000, 3000, orientation=1)
     path = tmp_path / "large.jpg"
     path.write_bytes(jpeg)
 
     inline = load_display_image(path)
-    # PhotoViewer should use a larger decode (~2560x1600).
+    # MediaViewer should use a larger decode (~2560x1600).
     # We test this by calling load_display_image with viewer-sized limits.
     viewer = load_display_image(path, max_width=2560, max_height=1600)
     assert viewer.size[0] > inline.size[0] or viewer.size[1] > inline.size[1], (
@@ -159,7 +160,7 @@ def test_photo_viewer_uses_larger_decode(tmp_path):
 
 
 def test_photo_viewer_loads_own_image_off_thread(tmp_path, monkeypatch):
-    """Item 1: PhotoViewer must load its own image from the cache file,
+    """Item 1: MediaViewer must load its own image from the cache file,
     not reuse the inline thumbnail."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     backend = DemoBackend()
@@ -190,12 +191,13 @@ def test_photo_viewer_loads_own_image_off_thread(tmp_path, monkeypatch):
             await settle(pilot)
 
             await pilot.press("o")
-            await wait_until(pilot, lambda: isinstance(app.screen, PhotoViewer))
+            await wait_until(pilot, lambda: isinstance(app.screen, MediaViewer))
 
             viewer = app.screen
-            assert isinstance(viewer, PhotoViewer)
+            assert isinstance(viewer, MediaViewer)
+            await wait_until(pilot, lambda: viewer._photo_image is not None)
             # The viewer's image should be different (larger) from inline.
-            viewer_img = viewer._image
+            viewer_img = viewer._photo_image
             assert viewer_img is not inline_img, "viewer must load its own image"
 
     asyncio.run(run_test())

@@ -224,7 +224,7 @@ async def test_scroll_away_and_back_reuses_decodes_and_preserves_row(tmp_path, m
         assert view.scroll_y == view.max_scroll_y
 
 
-async def test_fast_fling_does_not_download_skipped_middle(tmp_path):
+async def test_fast_fling_does_not_download_unmounted_middle(tmp_path):
     backend = _photo_backend(tmp_path, {"t1": 150})
     app = _app(backend)
     async with app.run_test(size=(125, 65)) as pilot:
@@ -234,7 +234,12 @@ async def test_fast_fling_does_not_download_skipped_middle(tmp_path):
         await _scroll(pilot, app, 0.0)
         downloaded = {int(attachment[1:]) for _, attachment in backend.downloads}
         assert downloaded
-        assert not any(60 <= index <= 90 for index in downloaded)
+        mounted_indices = [
+            int(key[1][1:]) for key in app._message_window.keys if key[1]
+        ]
+        lowest, highest = min(mounted_indices), max(mounted_indices)
+        assert lowest > 0  # the oldest photos are outside the mounted window
+        assert all(lowest <= index <= highest for index in downloaded)
 
 
 async def test_chat_switch_and_back_has_no_repeated_work(tmp_path, monkeypatch):

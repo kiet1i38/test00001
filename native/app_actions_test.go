@@ -16,6 +16,7 @@ type actionFakeEncryptedCall struct {
 	threadID int64
 	text     string
 	target   encryptedMessageTarget
+	token    string
 }
 
 type actionFakeEncrypted struct {
@@ -33,8 +34,8 @@ func (f *actionFakeEncrypted) SetGroup(threadID int64, group bool) {
 	f.groupCalls = append(f.groupCalls, routerTestGroupCall{threadID: threadID, group: group})
 }
 
-func (f *actionFakeEncrypted) SendReply(_ context.Context, threadID int64, text string, target encryptedMessageTarget) (string, error) {
-	f.replyCalls = append(f.replyCalls, actionFakeEncryptedCall{threadID: threadID, text: text, target: target})
+func (f *actionFakeEncrypted) SendReply(_ context.Context, threadID int64, text string, target encryptedMessageTarget, summonToken string) (string, error) {
+	f.replyCalls = append(f.replyCalls, actionFakeEncryptedCall{threadID: threadID, text: text, target: target, token: summonToken})
 	if f.err != nil {
 		return "", f.err
 	}

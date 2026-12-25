@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -315,6 +316,139 @@ class ConfirmUnsendDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+_COMPOUND_EXTENSIONS = (
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz4",
+)
+_NUMBERED_NAME_RE = re.compile(r"^(.*) \((\d+)\)((?:\.[^/]*)?)$")
+
+
+def _absolute_path(path: str | os.PathLike[str]) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(os.fspath(path))))
+
+
+def display_path(path: str | os.PathLike[str]) -> str:
+    """Show an absolute path with ~ when it is inside the current home."""
+    absolute = _absolute_path(path)
+    home = _absolute_path(Path.home())
+    try:
+        relative = absolute.relative_to(home)
+    except ValueError:
+        return str(absolute)
+    if relative == Path("."):
+        return "~"
+    return f"~/{relative.as_posix()}"
+
+
+def _parse_downloads_value(value: str, home: Path, *, allow_tilde: bool) -> Path | None:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1].strip()
+    elif value.startswith(("'", '"')) or value.endswith(("'", '"')):
+        return None
+    if not value or any(ord(char) < 32 for char in value):
+        return None
+    if value == "$HOME":
+        return home
+    if value.startswith("$HOME/"):
+        return _absolute_path(home / value[len("$HOME/"):])
+    if allow_tilde and value == "~":
+        return home
+    if allow_tilde and value.startswith("~/"):
+        return _absolute_path(home / value[2:])
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        return None
+    return _absolute_path(candidate)
+
+
+def _configured_downloads_folder(home: Path) -> Path | None:
+    configured = os.environ.get("XDG_CONFIG_HOME")
+    config_home = (
+        _absolute_path(configured) if configured else home / ".config"
+    )
+    try:
+        with (config_home / "user-dirs.dirs").open(
+            "r", encoding="utf-8"
+        ) as stream:
+            contents = stream.read(65536)
+    except (OSError, UnicodeError):
+        return None
+    for line in contents.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == "XDG_DOWNLOAD_DIR":
+            return _parse_downloads_value(value, home, allow_tilde=False)
+    return None
+
+
+def downloads_folder() -> Path:
+    """Return the existing XDG downloads folder, or home when unavailable."""
+    home = _absolute_path(Path.home())
+    candidate = None
+    environment = os.environ.get("XDG_DOWNLOAD_DIR")
+    if environment:
+        candidate = _parse_downloads_value(environment, home, allow_tilde=True)
+    if candidate is None:
+        candidate = _configured_downloads_folder(home)
+    if candidate is None:
+        candidate = home / "Downloads"
+    candidate = _absolute_path(candidate)
+    return candidate if candidate.is_dir() else home
+
+
+def _split_extension(name: str) -> tuple[str, str]:
+    lower = name.casefold()
+    for extension in _COMPOUND_EXTENSIONS:
+        if lower.endswith(extension) and len(name) > len(extension):
+            return name[:-len(extension)], name[-len(extension):]
+    dot = name.rfind(".")
+    if dot > 0:
+        return name[:dot], name[dot:]
+    return name, ""
+
+
+def next_free_path(path: str | os.PathLike[str]) -> Path:
+    """Return ``path`` or its first free numbered variant, without creating it."""
+    candidate = Path(path)
+    if not os.path.lexists(candidate):
+        return candidate
+    match = _NUMBERED_NAME_RE.match(candidate.name)
+    if match is not None:
+        stem, number, extension = match.groups()
+        index = int(number) + 1
+    else:
+        stem, extension = _split_extension(candidate.name)
+        index = 2
+    while True:
+        numbered = candidate.with_name(f"{stem} ({index}){extension}")
+        if not os.path.lexists(numbered):
+            return numbered
+        index += 1
+
+
+def validate_upload_path(path: Path) -> str | None:
+    """Return an error message when *path* cannot be uploaded, else None."""
+    try:
+        info = path.stat()
+    except OSError:
+        return f"File does not exist or cannot be accessed: {path}"
+    if not stat.S_ISREG(info.st_mode):
+        return f"Choose a regular file: {path}"
+    try:
+        with path.open("rb"):
+            pass
+    except OSError:
+        return f"File cannot be read: {path}"
+    if info.st_size == 0:
+        return f"File is empty: {path}"
+    if info.st_size > MAX_UPLOAD_BYTES:
+        return f"File exceeds the 16 MiB limit: {path}"
+    return None
+
+
 class TransferDialog(ModalScreen[str | None]):
     """Ask for and validate an upload path or a new download destination."""
 
@@ -441,13 +575,40 @@ class TransferDialog(ModalScreen[str | None]):
         Binding("escape", "cancel", "Cancel", show=False),
     ]
 
-    def __init__(self, kind: str, title: str, *, suggested_name: str | None = None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        title: str,
+        *,
+        suggested_name: str | None = None,
+        suggested_path: str | None = None,
+        downloads_dir: Path | None = None,
+        note: str = "",
+    ) -> None:
         super().__init__()
         if kind not in {"image", "file", "save"}:
             raise ValueError("kind must be 'image', 'file', or 'save'")
         self.kind = kind
         self.title = str(title)
         self._suggested_name = suggested_name
+        self._downloads_dir = (
+            _absolute_path(downloads_dir)
+            if downloads_dir is not None
+            else downloads_folder()
+            if kind == "save"
+            else None
+        )
+        self._suggested_path = suggested_path
+        if kind == "save" and suggested_path is None and suggested_name:
+            self._suggested_path = display_path(
+                next_free_path(self._downloads_dir / Path(suggested_name).name)
+            )
+        self._note = note
+        # The Input posts a Changed message for its initial value after
+        # mount; treat it as programmatic so it cannot clear the note.
+        self._programmatic_path_change = bool(
+            self._suggested_path or (kind != "save" and suggested_name)
+        )
         self._action = {
             "image": "Send image",
             "file": "Send file",
@@ -464,18 +625,27 @@ class TransferDialog(ModalScreen[str | None]):
                 markup=False,
             )
             yield Static(recipient, id="transfer-recipient", markup=False)
+            path_label = (
+                "Path (bare names save in Downloads):"
+                if self.kind == "save"
+                else "Path (spaces and ~ allowed):"
+            )
             yield Static(
-                Text("Path (spaces and ~ allowed):", style="#86aeb2"),
+                Text(path_label, style="#86aeb2"),
                 id="transfer-path-label",
                 markup=False,
             )
+            if self.kind == "save":
+                placeholder = f"{display_path(self._downloads_dir)}/photo.jpg"
+                value = self._suggested_path or ""
+            else:
+                placeholder = "~/attachment.txt"
+                value = f"~/{self._suggested_name}" if self._suggested_name else ""
             yield Input(
-                placeholder="~/attachment.txt",
+                placeholder=placeholder,
                 id="path",
                 select_on_focus=False,
-                value=(
-                    f"~/{self._suggested_name}" if self._suggested_name else ""
-                ),
+                value=value,
             )
             yield Static(Text(""), id="transfer-error", markup=False)
             with Horizontal(id="transfer-buttons"):
@@ -489,10 +659,16 @@ class TransferDialog(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         self.query_one("#path", Input).focus()
+        if self._note:
+            self._show_error(self._note)
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "path":
-            self.query_one("#transfer-error", Static).update(Text(""))
+        if event.input.id != "path":
+            return
+        if self._programmatic_path_change:
+            self._programmatic_path_change = False
+            return
+        self.query_one("#transfer-error", Static).update(Text(""))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "path":
@@ -517,12 +693,32 @@ class TransferDialog(ModalScreen[str | None]):
         )
 
     def _confirm(self) -> None:
-        value = self.query_one("#path", Input).value
-        if not value.strip():
+        value = self.query_one("#path", Input).value.strip()
+        if not value:
             self._show_error("Enter a path before confirming.")
             return
+        if (
+            self.kind == "save"
+            and os.path.dirname(value) == ""
+            and value != "~"
+        ):
+            value = os.path.join(os.fspath(self._downloads_dir), value)
         try:
-            path = Path(os.path.abspath(os.path.expanduser(value.strip())))
+            path = Path(os.path.abspath(os.path.expanduser(value)))
+            if self.kind == "save" and path.is_dir():
+                # An existing folder is never renumbered; the field stays
+                # as typed and the user must add a file name.
+                self._show_error("That is a folder; add a file name.")
+                return
+            if self.kind == "save" and os.path.lexists(path):
+                replacement = next_free_path(path)
+                path_input = self.query_one("#path", Input)
+                self._programmatic_path_change = True
+                path_input.value = display_path(replacement)
+                self._show_error(
+                    f"That name is taken; press Enter to save as {replacement.name}"
+                )
+                return
             if self.kind == "save":
                 error = self._validate_destination(path)
             else:
@@ -537,15 +733,7 @@ class TransferDialog(ModalScreen[str | None]):
         self.dismiss(str(path))
 
     def _validate_upload(self, path: Path) -> str | None:
-        try:
-            info = path.stat()
-        except OSError:
-            return f"File does not exist or cannot be accessed: {path}"
-        if not stat.S_ISREG(info.st_mode):
-            return f"Choose a regular file: {path}"
-        if info.st_size > MAX_UPLOAD_BYTES:
-            return f"File exceeds the 16 MiB limit: {path}"
-        return None
+        return validate_upload_path(path)
 
     def _validate_destination(self, path: Path) -> str | None:
         if os.path.lexists(path):
@@ -739,4 +927,13 @@ class PinDialog(ModalScreen[str | None]):
         )
 
 
-__all__ = ["ConfirmUnsendDialog", "EmojiPicker", "PinDialog", "TransferDialog"]
+__all__ = [
+    "ConfirmUnsendDialog",
+    "EmojiPicker",
+    "PinDialog",
+    "TransferDialog",
+    "display_path",
+    "downloads_folder",
+    "next_free_path",
+    "validate_upload_path",
+]

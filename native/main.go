@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 )
 
 func main() {
+	debug.SetGCPercent(50)
 	os.Exit(runMain(os.Args[1:], os.Stderr))
 }
 

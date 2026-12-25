@@ -168,7 +168,7 @@ func TestReadHistoryPageDecryptsTextWithCorrectMetadata(t *testing.T) {
 		timestampMS = int64(1700000000123)
 	)
 	a, thread := historyTestApp(t, threadID, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
-	decrypted := historyTestDecrypted(t, newEncryptedTextMessage("hello"), "mid.$real", "67890", timestampMS)
+	decrypted := historyTestDecrypted(t, newEncryptedTextMessage("hello", ""), "mid.$real", "67890", timestampMS)
 	decrypted.Message.Metadata.TimestampMS = proto.Int64(7)
 	fetcher := &historyTestFetcher{page: historyTestPage(t, decrypted)}
 	device := &securehistory.Device{ID: "history-device"}
@@ -216,7 +216,7 @@ func TestReadHistoryPageDecryptsTextWithCorrectMetadata(t *testing.T) {
 
 func TestDecodeEncryptedHistoryMessageGroupAndSelfMetadata(t *testing.T) {
 	const timestampMS = int64(1700000000456)
-	decrypted := historyTestDecrypted(t, newEncryptedTextMessage("own message"), "mid.$self", "999", timestampMS)
+	decrypted := historyTestDecrypted(t, newEncryptedTextMessage("own message", ""), "mid.$self", "999", timestampMS)
 	message := &securehistory.DecryptedMessage{ID: "archive-otid", Message: decrypted}
 	evt, err := decodeEncryptedHistoryMessage(message, threadSnapshot{id: 54321}, 999, true)
 	if err != nil {
@@ -254,7 +254,7 @@ func TestReadHistoryPageStoresSupportedMedia(t *testing.T) {
 	}
 }
 
-func TestReadHistoryPageSkipsViewOnce(t *testing.T) {
+func TestReadHistoryPageLabelsViewOnceWithoutAttachment(t *testing.T) {
 	const threadID = int64(12345)
 	a, thread := historyTestApp(t, threadID, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
 	image := makeTestImageMessage(t, "image/png", 400, 400, 1024).GetPayload().GetContent().GetImageMessage()
@@ -273,17 +273,24 @@ func TestReadHistoryPageSkipsViewOnce(t *testing.T) {
 		&securehistory.Device{ID: "history-device"}, 1700000001000, nil); err != nil {
 		t.Fatalf("readHistoryPage returned error: %v", err)
 	}
-	if _, ok := historyTestCachedMessage(a, threadID, "view-once-id"); ok {
-		t.Fatal("view-once history content was cached")
+	message, ok := historyTestCachedMessage(a, threadID, "view-once-id")
+	if !ok || message.text != viewOncePhotoLabel {
+		t.Fatalf("cached view-once message = %#v, %v; want text %q", message, ok, viewOncePhotoLabel)
 	}
 	if encrypted.HasAttachment(threadID, "view-once-id") {
-		t.Fatal("view-once historical media was registered")
+		t.Fatal("view-once history media was registered for download")
+	}
+	a.cache.mu.RLock()
+	_, stored := a.cache.encryptedAttachments[encryptedAttachmentKey{threadID: threadID, messageID: "view-once-id"}]
+	a.cache.mu.RUnlock()
+	if stored {
+		t.Fatal("view-once history media was stored in the cache attachment table")
 	}
 }
 
 func TestDecodeEncryptedHistoryMessageSkipsRevokedContent(t *testing.T) {
 	thread := threadSnapshot{id: 12345, encrypted: true, threadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE}
-	parent := historyTestDecrypted(t, newEncryptedTextMessage("delete me"), "parent-id", "67890", 1000)
+	parent := historyTestDecrypted(t, newEncryptedTextMessage("delete me", ""), "parent-id", "67890", 1000)
 	for _, test := range []struct {
 		name   string
 		target string
@@ -316,9 +323,9 @@ func TestReadHistoryPagePreservesLiveAndLocalMessages(t *testing.T) {
 	a.cache.putEncryptedMessage(threadID, 999, "live-id", "live text", 2000)
 	a.cache.addOutgoing(threadID, "local-id", "", "local draft", 2001, true)
 	messages := []*securehistory.DecryptedProtobuf{
-		historyTestDecrypted(t, newEncryptedTextMessage("stale live"), "live-id", "67890", 1000),
-		historyTestDecrypted(t, newEncryptedTextMessage("stale local"), "local-id", "999", 1500),
-		historyTestDecrypted(t, newEncryptedTextMessage("history"), "history-id", "67890", 1600),
+		historyTestDecrypted(t, newEncryptedTextMessage("stale live", ""), "live-id", "67890", 1000),
+		historyTestDecrypted(t, newEncryptedTextMessage("stale local", ""), "local-id", "999", 1500),
+		historyTestDecrypted(t, newEncryptedTextMessage("history", ""), "history-id", "67890", 1600),
 	}
 	fetcher := &historyTestFetcher{page: historyTestPage(t, messages...)}
 
@@ -378,7 +385,7 @@ func TestReadHistoryPageBoundsLatestFiftyMessages(t *testing.T) {
 	messages := make([]*securehistory.DecryptedProtobuf, 0, 55)
 	for i := 55; i >= 1; i-- {
 		id := fmt.Sprintf("id-%02d", i)
-		messages = append(messages, historyTestDecrypted(t, newEncryptedTextMessage("message-"+strconv.Itoa(i)), id, "67890", int64(i*1000)))
+		messages = append(messages, historyTestDecrypted(t, newEncryptedTextMessage("message-"+strconv.Itoa(i), ""), id, "67890", int64(i*1000)))
 	}
 	fetcher := &historyTestFetcher{page: historyTestPage(t, messages...)}
 	if err := a.readHistoryPage(context.Background(), thread, fetcher, &encryptedClient{},
@@ -444,7 +451,7 @@ func TestDispatchEncryptedHistoryReplyReactionAndRevoke(t *testing.T) {
 	const threadID = int64(12345)
 	a, thread := historyTestApp(t, threadID, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
 	encrypted := &encryptedClient{}
-	parent := historyTestDecrypted(t, newEncryptedTextMessage("parent text"), "parent", "67890", 1000)
+	parent := historyTestDecrypted(t, newEncryptedTextMessage("parent text", ""), "parent", "67890", 1000)
 	forged := historyTestDecrypted(t, historyTestRevoke("parent"), "forged-revoke", "999", 1001)
 	archived := &securehistory.DecryptedMessage{
 		ID: "archive-parent", Message: parent,
@@ -486,7 +493,7 @@ func TestDispatchEncryptedHistoryReplyReactionAndRevoke(t *testing.T) {
 		t.Fatal("history reaction became a visible message")
 	}
 
-	reply := historyTestDecrypted(t, newEncryptedTextMessage("reply text"), "reply", "999", 1003)
+	reply := historyTestDecrypted(t, newEncryptedTextMessage("reply text", ""), "reply", "999", 1003)
 	historyTestSetQuotedTarget(t, reply, "parent")
 	replyEvent, err := decodeEncryptedHistoryMessage(&securehistory.DecryptedMessage{Message: reply}, thread, 999, false)
 	if err != nil || replyEvent == nil {

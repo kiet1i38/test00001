@@ -13,8 +13,9 @@ from PIL import Image as PILImage
 from rich.text import Text
 from textual.widgets import Input, Static
 
-from m_tui.app import ConversationView, MessageWidget, MessengerApp, PhotoViewer
+from m_tui.app import ConversationView, MessageWidget, MessengerApp
 from m_tui.demo import DemoBackend
+from m_tui.media_viewer import MediaViewer
 from m_tui.media import media_cache_key
 from m_tui.models import Message
 
@@ -176,10 +177,10 @@ async def test_unsent_message_removes_cached_media(cache_env) -> None:
 
     async with app.run_test(size=(100, 32)) as pilot:
         await open_thread(app, pilot, "design")
-        await wait_until(pilot, lambda: len(app._media_ready) >= 1, timeout=5.0)
-        await settle(pilot)
 
-        # Pick a media message from another user (auto-downloaded).
+        # Pick a media message from another user (auto-downloaded). Reserved
+        # media boxes can make a visible video finish before this photo, so
+        # wait for the target itself rather than for an unrelated first row.
         media_msgs = [
             m for m in app._current_messages
             if m.attachment_id and not m.from_me and m.attachment_kind == "image"
@@ -187,6 +188,8 @@ async def test_unsent_message_removes_cached_media(cache_env) -> None:
         assert media_msgs, "expected a media message from another user"
         target = media_msgs[0]
         cache_key = media_cache_key("design", target.attachment_id)
+        await wait_until(pilot, lambda: cache_key in app._media_ready, timeout=5.0)
+        await settle(pilot)
         assert cache_key in app._media_ready
         cached_path = app._media_ready[cache_key]
         assert cached_path.exists()
@@ -459,6 +462,8 @@ async def test_o_on_photo_opens_viewer(cache_env) -> None:
         ]
         assert media_msgs
         target = media_msgs[0]
+        target_key = media_cache_key("design", target.attachment_id)
+        await wait_until(pilot, lambda: target_key in app._media_ready, timeout=5.0)
         app._message_cursor_thread_id = "design"
         app._message_cursor_id = target.id
         app.query_one("#conversation", ConversationView).focus()
@@ -466,9 +471,9 @@ async def test_o_on_photo_opens_viewer(cache_env) -> None:
         await settle(pilot)
 
         await pilot.press("o")
-        await wait_until(pilot, lambda: isinstance(app.screen, PhotoViewer))
+        await wait_until(pilot, lambda: isinstance(app.screen, MediaViewer))
         await pilot.press("escape")
-        await wait_until(pilot, lambda: not isinstance(app.screen, PhotoViewer))
+        await wait_until(pilot, lambda: not isinstance(app.screen, MediaViewer))
 
 
 async def test_f_on_video_calls_mpv_with_correct_args(cache_env) -> None:
@@ -580,7 +585,7 @@ async def test_unchanged_refresh_does_not_remount_widgets(cache_env) -> None:
 
 
 async def test_500_messages_render_acceptably(cache_env) -> None:
-    """500 messages should render without excessive time."""
+    """500 messages should mount only the newest window without excessive time."""
     backend = DemoBackend()
     await backend.start()
     for i in range(500):
@@ -595,6 +600,7 @@ async def test_500_messages_render_acceptably(cache_env) -> None:
         await open_thread(app, pilot, "alice")
         elapsed = time.monotonic() - start
         assert len(app._current_messages) == 505  # 5 seed + 500 sent
-        assert len(app._message_widgets) == 505
+        assert len(app._message_widgets) == app.MESSAGE_WINDOW_MINIMUM
+        assert app._message_window.end == len(app._current_messages)
         # Should render in reasonable time (< 5 seconds).
         assert elapsed < 5.0, f"rendering took {elapsed:.2f}s"

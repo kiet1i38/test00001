@@ -39,7 +39,7 @@ func encryptedTestConsumer(content *waConsumerApplication.ConsumerApplication_Co
 }
 
 func TestConvertEncryptedFBMessageText(t *testing.T) {
-	evt := encryptedTestEvent(newEncryptedTextMessage("hello, world"))
+	evt := encryptedTestEvent(newEncryptedTextMessage("hello, world", ""))
 	got, err := convertEncryptedFBMessage(evt)
 	if err != nil {
 		t.Fatalf("convertEncryptedFBMessage returned error: %v", err)
@@ -99,7 +99,7 @@ func TestEncryptedPlaintextRejectsUnsupportedPayloads(t *testing.T) {
 }
 
 func TestEncryptedPlaintextAllowsEmptyText(t *testing.T) {
-	text, ok := encryptedPlaintext(newEncryptedTextMessage(""))
+	text, ok := encryptedPlaintext(newEncryptedTextMessage("", ""))
 	if !ok || text != "" {
 		t.Fatalf("encryptedPlaintext = %q, %v; want empty string, true", text, ok)
 	}
@@ -117,7 +117,7 @@ func TestConvertEncryptedFBMessageRejectsInvalidIDs(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			evt := encryptedTestEvent(newEncryptedTextMessage("text"))
+			evt := encryptedTestEvent(newEncryptedTextMessage("text", ""))
 			test.mutate(evt)
 			if _, err := convertEncryptedFBMessage(evt); err == nil {
 				t.Fatal("convertEncryptedFBMessage unexpectedly succeeded")
@@ -127,7 +127,7 @@ func TestConvertEncryptedFBMessageRejectsInvalidIDs(t *testing.T) {
 }
 
 func TestNewEncryptedTextMessageUsesConsumerMessageText(t *testing.T) {
-	message := newEncryptedTextMessage("plain text")
+	message := newEncryptedTextMessage("plain text", "")
 	content := message.GetPayload().GetContent()
 	if content == nil || content.GetMessageText().GetText() != "plain text" {
 		t.Fatalf("unexpected outgoing content: %#v", content)

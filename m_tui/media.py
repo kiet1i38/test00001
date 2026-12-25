@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -41,7 +42,7 @@ class MediaError(Exception):
     """A media operation failed with a message safe to show the user."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VideoMetadata:
     """Stream properties needed to size and clock inline playback."""
 
@@ -54,7 +55,7 @@ class VideoMetadata:
 
 def media_cache_dir(environ: dict[str, str] | None = None) -> Path:
     """Return the media cache directory, creating it with 0700 perms."""
-    env = environ if environ is not None else dict(os.environ)
+    env = environ if environ is not None else os.environ
     xdg = env.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg) if xdg else Path.home() / ".cache"
     path = base / MEDIA_DIR_NAME
@@ -64,6 +65,7 @@ def media_cache_dir(environ: dict[str, str] | None = None) -> Path:
     return path
 
 
+@lru_cache(maxsize=4096)
 def media_cache_key(thread_id: str, attachment_id: str) -> str:
     """SHA-256 of thread id + attachment id; never raw ids or sender names."""
     digest = hashlib.sha256()
@@ -79,6 +81,117 @@ def media_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, s
 
 def poster_cache_path(thread_id: str, attachment_id: str, *, environ: dict[str, str] | None = None) -> Path:
     return media_cache_dir(environ) / (media_cache_key(thread_id, attachment_id) + ".poster2.jpg")
+
+
+class MediaSizeCache:
+    """Bounded, corruption-tolerant mapping of hashed keys to upright pixels.
+
+    Reads and writes are synchronous so callers can run them with
+    ``run_off_ui``. The app debounces ``flush``; this class only owns the
+    atomic file format and its memory bound.
+    """
+
+    FILE_NAME = "sizes.json"
+    MAX_ENTRIES = 1024
+
+    def __init__(self, cache_dir: Path, *, max_entries: int = MAX_ENTRIES) -> None:
+        self.path = cache_dir / self.FILE_NAME
+        self.max_entries = max(1, int(max_entries))
+        self._sizes: dict[str, tuple[int, int]] = {}
+        self._dirty = False
+        self._generation = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _valid_entry(key: object, value: object) -> bool:
+        if not isinstance(key, str) or len(key) != 64:
+            return False
+        try:
+            int(key, 16)
+        except ValueError:
+            return False
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return False
+        return all(
+            isinstance(dimension, int)
+            and not isinstance(dimension, bool)
+            and 0 < dimension <= 100_000_000
+            for dimension in value
+        )
+
+    def load(self) -> dict[str, tuple[int, int]]:
+        """Load valid entries, treating missing or corrupt data as empty."""
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        loaded = {
+            key: (int(value[0]), int(value[1]))
+            for key, value in payload.items()
+            if self._valid_entry(key, value)
+        }
+        with self._lock:
+            self._sizes = dict(list(loaded.items())[-self.max_entries:])
+            self._dirty = False
+            self._generation = 0
+            return dict(self._sizes)
+
+    def get(self, key: str) -> tuple[int, int] | None:
+        with self._lock:
+            return self._sizes.get(key)
+
+    def put(self, key: str, width: int, height: int) -> bool:
+        """Remember one upright size and report whether it changed."""
+        if not self._valid_entry(key, [width, height]):
+            return False
+        value = (int(width), int(height))
+        with self._lock:
+            if self._sizes.get(key) == value:
+                return False
+            self._sizes.pop(key, None)
+            self._sizes[key] = value
+            while len(self._sizes) > self.max_entries:
+                self._sizes.pop(next(iter(self._sizes)))
+            self._dirty = True
+            self._generation += 1
+            return True
+
+    def discard(self, key: str) -> None:
+        with self._lock:
+            if self._sizes.pop(key, None) is not None:
+                self._dirty = True
+                self._generation += 1
+
+    def flush(self) -> None:
+        """Atomically write the bounded mapping with 0600 permissions."""
+        with self._lock:
+            if not self._dirty:
+                return
+            payload = {key: list(value) for key, value in self._sizes.items()}
+            generation = self._generation
+        temporary = ""
+        try:
+            fd, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".sizes-")
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, separators=(",", ":"), sort_keys=True)
+            os.replace(temporary, self.path)
+            os.chmod(self.path, 0o600)
+            with self._lock:
+                self._dirty = self._generation != generation
+        except BaseException:
+            with self._lock:
+                self._dirty = True
+            raise
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
 
 def detect_media_kind(data: bytes) -> str:
@@ -312,6 +425,20 @@ def probe_video_metadata(path: Path) -> VideoMetadata:
             if "rotation" in side_data:
                 rotation = int(side_data["rotation"])
                 break
+        sample_aspect_ratio = str(video.get("sample_aspect_ratio", "") or "")
+        try:
+            sar_width, sar_height = (
+                int(value) for value in sample_aspect_ratio.split(":", 1)
+            )
+        except (TypeError, ValueError):
+            sar_width = sar_height = 0
+        if (
+            width > 0
+            and sar_width > 0
+            and sar_height > 0
+            and sar_width != sar_height
+        ):
+            width = max(1, round(width * sar_width / sar_height))
         # ffmpeg autorotates before filtering.  Swap the probe dimensions
         # for quarter turns so the scale destination has the displayed aspect.
         if abs(rotation) % 180 == 90:
@@ -434,6 +561,30 @@ def _read_orientation(raw: PILImage.Image) -> int:
         return 1
 
 
+def read_display_pixel_size(path: Path) -> tuple[int, int]:
+    """Read upright source dimensions from an image header without decoding."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PILImage.DecompressionBombWarning)
+        try:
+            with PILImage.open(path) as raw:
+                width, height = raw.size
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise MediaError(
+                        f"image is too large to decode: {width}x{height} pixels "
+                        f"exceeds the {MAX_IMAGE_PIXELS} pixel limit"
+                    )
+                orientation = _read_orientation(raw)
+        except PILImage.DecompressionBombWarning as exc:
+            raise MediaError(f"image exceeds safe decode limits: {exc}") from exc
+        except MediaError:
+            raise
+        except Exception as exc:
+            raise MediaError(f"cannot read image dimensions: {exc}") from exc
+    if orientation in {5, 6, 7, 8}:
+        width, height = height, width
+    return max(0, int(width)), max(0, int(height))
+
+
 def load_display_image(
     path: Path,
     max_width: int | None = None,
@@ -518,21 +669,42 @@ def build_mpv_args(
     kitty_graphics: bool,
     input_conf_path: Path | None = None,
     start_position: float = 0.0,
+    native_window: bool = False,
 ) -> list[str]:
     """Build the mpv argument list; always a list, never a shell string.
 
     Includes a private --input-conf binding ESC and q to quit,
     --load-scripts=no and --autoload-files=no, and -- before the
     path so filenames starting with - are not parsed as options.
+
+    When ``native_window=True`` (used on Windows where terminal Sixel/TCT
+    playback is choppy), mpv opens its hardware-accelerated GPU window
+    directly at full frame rate and native resolution instead of ``--vo=tct``.
     """
+    exe = "mpv"
+    if native_window and os.name == "nt":
+        exe = shutil.which("mpv.exe") or "mpv"
     args = [
-        "mpv",
+        exe,
         "--no-config",
         "--ytdl=no",
         "--load-scripts=no",
         "--autoload-files=no",
-        f"--vo={'kitty' if kitty_graphics else 'tct'}",
     ]
+    if native_window:
+        args.extend(
+            [
+                "--force-window=yes",
+                "--no-terminal",
+                "--ontop",
+                "--autofit=65%x65%",
+                "--title=m-tui",
+            ]
+        )
+        if not loop:
+            args.append("--keep-open=yes")
+    else:
+        args.append(f"--vo={'kitty' if kitty_graphics else 'tct'}")
     if input_conf_path is not None:
         args.append(f"--input-conf={input_conf_path}")
     if loop:
@@ -575,22 +747,61 @@ def _load_libc() -> object | None:
         return None
 
 
+def _load_win32_kernel32() -> object | None:
+    """kernel32 handle for Windows heap compaction / working-set trim."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessHeap.argtypes = []
+        kernel32.GetProcessHeap.restype = wintypes.HANDLE
+        kernel32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.HeapCompact.restype = ctypes.c_size_t
+        kernel32.SetProcessWorkingSetSize.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+        return kernel32
+    except Exception:
+        return None
+
+
 _LIBC = _load_libc()
+_WIN32_KERNEL32 = _load_win32_kernel32()
+_WIN32_SIZE_T_MAX = ctypes.c_size_t(-1)
 
 
 def malloc_trim() -> None:
-    """Return freed heap pages to the OS on glibc; silently skipped elsewhere.
+    """Return freed heap pages to the OS on Linux (glibc) and Windows.
 
     Python's allocator holds freed arenas, so evicted photo decodes do not
-    show up as lower RSS until the C library gives the pages back.  Call
+    show up as lower RSS until the OS/C library reclaims the pages.  Call
     off the UI thread, rate-limited by the caller.
     """
-    if _LIBC is None:
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
         return
-    try:
-        _LIBC.malloc_trim(0)
-    except Exception:
-        pass
+    if _WIN32_KERNEL32 is not None:
+        try:
+            heap = _WIN32_KERNEL32.GetProcessHeap()
+            if heap:
+                _WIN32_KERNEL32.HeapCompact(heap, 0)
+            proc = _WIN32_KERNEL32.GetCurrentProcess()
+            if proc:
+                _WIN32_KERNEL32.SetProcessWorkingSetSize(
+                    proc, _WIN32_SIZE_T_MAX, _WIN32_SIZE_T_MAX
+                )
+        except Exception:
+            pass
 
 
 async def run_off_ui(func, *args, **kwargs):

@@ -15,12 +15,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterable
 
 from rich.text import Text
+from textual import events
 from textual.geometry import Offset, Region, Size, Spacing
 from textual.layout import ArrangeResult, Layout, WidgetPlacement
 from textual.widget import Widget
 from textual.widgets import Static
 
 from .models import Message
+from .reply_thumb import ReplyThumbHost
 
 if TYPE_CHECKING:
     from .app import MessageWidget
@@ -33,6 +35,7 @@ _GENERATED_CAPTION_PREFIXES = (
     "Shared an attachment",
     "Shared a video:",
     "Shared a photo:",
+    "Shared a GIF:",
 )
 
 
@@ -136,7 +139,7 @@ def compute_media_groups(entries: list[Entry]) -> list[list[int]]:
     return units
 
 
-@dataclass
+@dataclass(slots=True)
 class TileSpec:
     """Everything the group needs to lay out and update one tile."""
 
@@ -208,6 +211,17 @@ class MediaGroupLayout(Layout):
                 items.append((child, 0, y, width, height))
                 y += height
                 continue
+            if role == "thumb":
+                # The reply thumbnail gets its own row with its explicit
+                # cell box (no padding), like a header but fixed-size.
+                if x > 0:
+                    y += row_height
+                    x = 0
+                    row_height = 0
+                thumb_width, thumb_height = _tile_outer_size(child)
+                items.append((child, 0, y, thumb_width, thumb_height))
+                y += thumb_height
+                continue
             tile_width, tile_height = _tile_outer_size(child)
             if x > 0 and x + tile_width > width:
                 y += row_height
@@ -238,14 +252,14 @@ class MediaGroupLayout(Layout):
         return total
 
 
-class MediaGroup(Widget):
+class MediaGroup(ReplyThumbHost, Widget):
     """One sender line, a wrapped flow of media tiles, and a dim counter line.
 
     The app owns the tile widgets (they live in its ``_message_widgets``
     map); the group only mounts, positions and updates them.  Children carry
-    a ``_mg_role`` attribute ("header", "tile" or "counter") that the layout
-    reads.  Existing tiles are updated in place, never remounted, so pictures
-    and inline players survive group updates.
+    a ``_mg_role`` attribute ("header", "tile", "thumb" or "counter") that
+    the layout reads.  Existing tiles are updated in place, never remounted,
+    so pictures and inline players survive group updates.
     """
 
     DEFAULT_CSS = """
@@ -259,6 +273,8 @@ class MediaGroup(Widget):
         height: auto;
         width: 1fr;
         color: #86aeb2;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     MediaGroup .group-header {
         height: auto;
@@ -287,6 +303,10 @@ class MediaGroup(Widget):
 
     # -- public API ------------------------------------------------------
 
+    def _reply_quote_widget(self) -> Widget | None:
+        """The group's reply quote while it is displayed, else None."""
+        return self._quote if self._quote.display else None
+
     def apply(
         self,
         specs: list[TileSpec],
@@ -310,15 +330,38 @@ class MediaGroup(Widget):
             return
         if self._header.parent is None:
             self.mount(self._quote, self._header, self._counter)
-        self._header.update(header)
-        if quote:
-            self._quote.update(Text(quote, style="#86aeb2"))
+        desired = {spec.key: spec for spec in specs}
+        desired_order = [spec.key for spec in specs]
+        geometry_changed = desired_order != self.tile_keys
+        for spec in specs:
+            tile = self.tiles.get(spec.key)
+            if tile is not None and _tile_outer_size(tile) != spec.outer_size:
+                geometry_changed = True
+                break
+        quote_text = Text(quote, style="#86aeb2") if quote else None
+        counter_text = Text(counter, style="#527a80")
+        if (
+            self._header.content != header
+            or self._counter.content != counter_text
+            or self._quote.display != bool(quote)
+            or (quote_text is not None and self._quote.content != quote_text)
+        ):
+            geometry_changed = True
+        if self._header.content != header:
+            self._header.update(header)
+        if quote_text is not None:
+            if self._quote.content != quote_text:
+                self._quote.update(quote_text)
             self._quote.display = True
         else:
             self._quote.display = False
-        self._counter.update(Text(counter, style="#527a80"))
+        # The quote is mounted and its display state is set: mount the reply
+        # thumbnail strip after it (a removed quote leaves no strip; the app
+        # also passes spec None then, which removes it via set_reply_thumb).
+        self._ensure_reply_thumb_strip()
+        if self._counter.content != counter_text:
+            self._counter.update(counter_text)
 
-        desired = {spec.key: spec for spec in specs}
         for key in list(self.tile_keys):
             if key in desired:
                 continue
@@ -328,6 +371,7 @@ class MediaGroup(Widget):
             if tile is not None:
                 tile.remove()
 
+        new_tiles: list[MessageWidget] = []
         for spec in specs:
             tile = self.tiles.get(spec.key)
             if tile is None:
@@ -335,11 +379,15 @@ class MediaGroup(Widget):
                 tile._mg_role = "tile"
                 self.tiles[spec.key] = tile
                 widgets[spec.key] = tile
-                self.mount(tile, before=self._counter)
-            self._update_tile(tile, spec)
+                new_tiles.append(tile)
+        if new_tiles:
+            self.mount(*new_tiles, before=self._counter)
+        for spec in specs:
+            self._update_tile(self.tiles[spec.key], spec)
         self.tile_keys = [spec.key for spec in specs]
         self._reorder_tiles(specs)
-        self.refresh(layout=True)
+        if geometry_changed:
+            self.refresh(layout=True)
 
     def _deferred_apply(self, token: int, specs: list[TileSpec], **kwargs) -> None:
         """Run a deferred apply unless a newer one superseded it."""
@@ -365,8 +413,9 @@ class MediaGroup(Widget):
 
     def _update_tile(self, tile: MessageWidget, spec: TileSpec) -> None:
         width, height = spec.outer_size
-        tile.styles.width = width
-        tile.styles.height = height
+        if _tile_outer_size(tile) != (width, height):
+            tile.styles.width = width
+            tile.styles.height = height
         tile.update(
             spec.message,
             selected=spec.selected,
@@ -380,11 +429,45 @@ class MediaGroup(Widget):
         box_width = spec.box[0]
         for child in tile.children:
             if child.has_class("media-hint") or child.has_class("reactions"):
-                child.styles.width = box_width
+                width_style = child.styles.width
+                if (
+                    width_style is None
+                    or not width_style.is_cells
+                    or width_style.value != box_width
+                ):
+                    child.styles.width = box_width
 
     def counter_text(self) -> str:
         content = self._counter.content
         return content.plain if isinstance(content, Text) else str(content)
+
+    async def _on_click(self, event: events.Click) -> None:
+        """A click on the reply quote jumps to the original message.
+
+        Everything else bubbles exactly as before: tiles stop their own
+        clicks already, and the group never selects on background clicks.
+        """
+        x = event.screen_x if event.screen_x is not None else self.region.x + event.x
+        y = event.screen_y if event.screen_y is not None else self.region.y + event.y
+        hit = self.reply_quote_hit(x, y)
+        if not self.tile_keys or hit is None:
+            return
+        first_tile = self.tiles.get(self.tile_keys[0])
+        if first_tile is None:
+            return
+        reply_to = first_tile.message.reply_to
+        if reply_to is None or not reply_to.id:
+            return
+        event.stop()
+        handler = getattr(self.app, "_handle_message_click", None)
+        if handler is not None:
+            handler(
+                first_tile.widget_key,
+                first_tile._album_index,
+                chain=event.chain,
+                click_target="reply",
+                reply_index=hit,
+            )
 
 
 def group_counter_text(specs: Iterable[TileSpec]) -> str:
