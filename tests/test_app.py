@@ -361,3 +361,65 @@ async def test_no_header_and_no_encrypted_labels() -> None:
             assert "ENCRYPTED" not in item.preview_text
         # Message log has no ENCRYPTED.
         assert "ENCRYPTED" not in log_text(app)
+
+
+@pytest.mark.asyncio
+async def test_return_to_same_chat_discards_first_load_and_late_paste(monkeypatch):
+    backend = FakeBackend()
+    backend.block_next_messages = True
+    app = make_app(backend)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        first = asyncio.create_task(app._open_conversation("alpha"))
+        await asyncio.wait_for(backend.message_started.wait(), timeout=2)
+        token = app._conversation_state.open_token
+        clipboard = app._controllers.clipboard
+        mark = app._composer_state.last_paste_handled_at
+        pasted = []
+        monkeypatch.setattr(clipboard, "_start_clipboard_paste", lambda **kw: pasted.append(kw))
+        validated = []
+        original = app._controllers.composer._validate_reply_target
+
+        def record(thread_id, messages):
+            validated.append(thread_id)
+            original(thread_id, messages)
+
+        monkeypatch.setattr(app._controllers.composer, "_validate_reply_target", record)
+        try:
+            second = asyncio.create_task(app._open_conversation("beta"))
+            await settle(pilot)
+            third = asyncio.create_task(app._open_conversation("alpha"))
+            await settle(pilot)
+            assert app._selected_id == "alpha"
+            clipboard._complete_windows_ctrl_v_fallback("alpha", mark, token)
+            assert pasted == []
+        finally:
+            backend.message_release.set()
+        await asyncio.wait_for(asyncio.gather(first, second, third), timeout=4)
+        await settle(pilot)
+        assert backend.message_calls == ["alpha", "alpha"]
+        assert validated == ["alpha", "alpha"]
+        assert app._rendered_thread_id == "alpha"
+        assert "alpha message" in log_text(app)
+        assert app.focused is app.query_one("#composer", Input)
+        assert backend.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_composer_across_responsive_breakpoints():
+    app = make_app(FakeBackend())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        await app._open_conversation("alpha")
+        composer = app.query_one("#composer", Input)
+        composer.value = "  [green]Việt Nam[/green]  "
+        for width in (75, 76, 77):
+            for height in (23, 24, 25):
+                await pilot.resize_terminal(width, height)
+                await settle(pilot)
+                assert app.screen.has_class("narrow") == (width < 76)
+                assert app.screen.has_class("tight") == (height <= 24)
+                assert composer.region.height > 0 and not composer.disabled
+                assert composer.value == "  [green]Việt Nam[/green]  "
+        await pilot.press("escape")
+        assert app._selected_id is None

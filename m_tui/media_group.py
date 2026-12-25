@@ -25,7 +25,7 @@ from .models import Message
 from .reply_thumb import ReplyThumbHost
 
 if TYPE_CHECKING:
-    from .app import MessageWidget
+    from .ui.widgets.message import MessageWidget
 
 # Generated attachment caption prefixes sent by the backend when there is no
 # real caption. These are hidden for image/video messages.

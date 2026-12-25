@@ -279,7 +279,8 @@ class ConfirmUnsendDialog(ModalScreen[str | None]):
         self.message = message
 
     def compose(self) -> ComposeResult:
-        from .app import _is_generated_caption, _kind_label
+        from .media_group import _is_generated_caption
+        from .rendering.labels import _kind_label
 
         preview = self.message.text
         kind = self.message.attachment_kind or "file"

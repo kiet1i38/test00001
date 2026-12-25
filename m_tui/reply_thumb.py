@@ -19,7 +19,7 @@ from textual.widgets import Static
 if TYPE_CHECKING:
     from textual.widget import Widget
 
-    from .app import ImageWidget
+    from .ui.widgets.image import ImageWidget
 
 REPLY_THUMB_MAX_WIDTH = 10
 REPLY_THUMB_PAIR_WIDTH = 7
@@ -120,7 +120,7 @@ class ReplyThumbStrip(Horizontal):
 
     def _build_children(self, spec: ReplyThumbSpec) -> list[Widget]:
         """Create the child widgets for ``spec``; the import is lazy."""
-        from .app import ImageWidget
+        from .ui.widgets.image import ImageWidget
 
         children: list[Widget] = []
         self._slots = []

@@ -29,7 +29,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Static
 
 if TYPE_CHECKING:
-    from .app import ImageWidget
+    from .ui.widgets.image import ImageWidget
 
 FOOTER_TEXT = "View-once photo | not saved | Esc close"
 HINT_COLOR = "#86aeb2"
@@ -117,7 +117,7 @@ class ViewOnceViewer(ModalScreen[None]):
         self._update_footer()
 
     def _mount_image(self) -> None:
-        from .app import ImageWidget  # local import: app imports this module
+        from .ui.widgets.image import ImageWidget  # local import: app imports this module
 
         image = self._image
         if image is None:
@@ -233,7 +233,7 @@ class ViewOnceViewer(ModalScreen[None]):
         image = self._image
         self._image = None
         if widget is not None:
-            from .app import _cleanup_image_widget  # local: app imports this
+            from .rendering.terminal_images import _cleanup_image_widget  # local: app imports this
 
             worker = getattr(widget, "_prepare_worker", None)
             widget._prepare_worker = None
